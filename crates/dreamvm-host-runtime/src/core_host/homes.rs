@@ -13913,7 +13913,7 @@ mod custody_unit_tests {
         impl TypedGenServer for TimedTypedSvc {
             type Calls = NoMessage;
             type Cast = i64;
-            type Info = ();
+            type Info = NoMessage;
             fn handle_cast(
                 &mut self,
                 _cast: i64,

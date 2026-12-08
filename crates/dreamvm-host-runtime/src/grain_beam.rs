@@ -11086,6 +11086,7 @@ mod forwarded_waiter_tests {
     use crate::grain_host::{
         GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, encode_grain_bytes,
     };
+    use crate::NoMessage;
 
     static TURNS: AtomicUsize = AtomicUsize::new(0);
     static RELEASE: Notify = Notify::const_new();
@@ -11102,7 +11103,7 @@ mod forwarded_waiter_tests {
         type State = ();
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 

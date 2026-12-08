@@ -23,6 +23,7 @@ use dreamvm_host_runtime::grain_host::{
     GrainCtx, GrainHost, GrainSpec, MergeFn, ReminderDelivery, SyncGrainCtx, SyncGrainSpec,
     decode_grain_bytes, encode_grain_bytes,
 };
+use dreamvm_host_runtime::NoMessage;
 
 use grain_support::{
     At, HookedStore, crash_after, crash_after_snapshot, crashed, fail_oversized_fallback,
@@ -432,7 +433,7 @@ impl GrainSpec for Gate {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -454,7 +455,7 @@ impl GrainSpec for Interleaved {
     type State = i64;
     type Call = (i64, bool);
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -521,7 +522,7 @@ impl GrainSpec for CtxProbe {
     type State = u64;
     type Call = u8;
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> u64 {
         0
@@ -639,7 +640,7 @@ impl GrainSpec for DiskUser {
     type State = ();
     type Call = ();
     type Reply = bool;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -781,7 +782,7 @@ impl SyncGrainSpec for Canceller {
     type State = u64;
     type Call = bool;
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> u64 {
         0
@@ -945,7 +946,7 @@ impl SyncGrainSpec for Cents {
     type State = u64;
     type Call = u64;
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> u64 {
         0
@@ -1302,7 +1303,7 @@ impl<const JOURNAL: bool> GrainSpec for Dropper<JOURNAL> {
     type State = i64;
     type Call = u8;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -1443,7 +1444,7 @@ impl SyncGrainSpec for Planner {
     type State = i64;
     type Call = u8;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -1496,7 +1497,7 @@ impl<const REENTRANT: bool> GrainSpec for AsyncPlanner<REENTRANT> {
     type State = i64;
     type Call = u8;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0

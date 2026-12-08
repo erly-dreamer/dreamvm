@@ -67,6 +67,7 @@ pub use dreamvm_core_actor::grain::{
     SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StorageError, StoreId, build_snapshot_record,
     checked_effect_ordinal, filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
+pub use crate::sdk::NoMessage;
 use dreamvm_core_actor::grain::{OwnedActivationPermit, PublishedClusterView, StatelessWorkerPool};
 use dreamvm_core_actor::instant_after;
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -12272,6 +12273,7 @@ mod purge_tests {
     use erly_symbols::Atom;
 
     use super::{GrainCtx, GrainHost, GrainSpec, SyncGrainCtx, SyncGrainSpec};
+    use super::NoMessage;
 
     struct Counter;
 
@@ -12285,7 +12287,7 @@ mod purge_tests {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             0
@@ -12314,7 +12316,7 @@ mod purge_tests {
         type State = ();
         type Call = bool;
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -12337,7 +12339,7 @@ mod purge_tests {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             0
@@ -12765,7 +12767,7 @@ mod purge_tests {
             type State = u64;
             type Call = u64;
             type Reply = u64;
-            type Cast = ();
+            type Cast = NoMessage;
 
             fn initial_state(_key: &String) -> u64 {
                 0
@@ -12802,7 +12804,8 @@ mod branch_failure_tests {
     use dreamvm_core_word::AtomTable;
 
     use super::{
-        GrainCtx, GrainEnvelope, GrainHost, GrainSpec, MergeFn, ReplyResponder, encode_grain_bytes,
+        GrainCtx, GrainEnvelope, GrainHost, GrainSpec, MergeFn, NoMessage, ReplyResponder,
+        encode_grain_bytes,
     };
 
     struct BranchCounter;
@@ -12818,7 +12821,7 @@ mod branch_failure_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -12910,8 +12913,8 @@ mod healed_branch_tests {
     use dreamvm_core_word::AtomTable;
 
     use super::{
-        ChainId, GrainEnvelope, GrainEpoch, GrainHost, ReplyResponder, SyncGrainCtx, SyncGrainSpec,
-        encode_grain_bytes, wait_sync_reply,
+        ChainId, GrainEnvelope, GrainEpoch, GrainHost, NoMessage, ReplyResponder, SyncGrainCtx,
+        SyncGrainSpec, encode_grain_bytes, wait_sync_reply,
     };
 
     struct Counter;
@@ -12926,7 +12929,7 @@ mod healed_branch_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<super::MergeFn<i64>> =
             Some(|main: &mut i64, branch: i64, _meta: &BranchMeta| {
@@ -13200,8 +13203,8 @@ mod merge_order_tests {
     use tokio::sync::Notify;
 
     use super::{
-        ChainId, GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, decode_grain_bytes,
-        encode_grain_bytes,
+        ChainId, GrainCtx, GrainEnvelope, GrainHost, GrainSpec, NoMessage, ReplyResponder,
+        decode_grain_bytes, encode_grain_bytes,
     };
 
     static HOLDING: AtomicBool = AtomicBool::new(false);
@@ -13220,7 +13223,7 @@ mod merge_order_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<super::MergeFn<i64>> =
             Some(|main: &mut i64, branch: i64, _meta: &BranchMeta| {
@@ -13381,6 +13384,7 @@ mod pending_passivation_tests {
     use tokio::sync::Notify;
 
     use super::{GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder};
+    use super::NoMessage;
 
     static HOLDING: AtomicBool = AtomicBool::new(false);
     static RELEASE: Notify = Notify::const_new();
@@ -13396,7 +13400,7 @@ mod pending_passivation_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -13604,6 +13608,7 @@ mod rewrite_lock_tests {
     use dreamvm_core_word::AtomTable;
 
     use super::{GrainHost, SyncGrainCtx, SyncGrainSpec, encode_grain_bytes};
+    use super::NoMessage;
 
     static HOST: OnceLock<Arc<GrainHost>> = OnceLock::new();
 
@@ -13619,7 +13624,7 @@ mod rewrite_lock_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -13683,6 +13688,7 @@ mod sync_dispatch_tests {
     use dreamvm_core_word::AtomTable;
 
     use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
+    use super::NoMessage;
 
     static HANDLER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
 
@@ -13696,7 +13702,7 @@ mod sync_dispatch_tests {
         type State = ();
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -13880,6 +13886,7 @@ mod eviction_overlap_tests {
     use dreamvm_core_word::AtomTable;
 
     use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
+    use super::NoMessage;
 
     static HOLDING: AtomicBool = AtomicBool::new(false);
     static OVERLAPPED: AtomicBool = AtomicBool::new(false);
@@ -13895,7 +13902,7 @@ mod eviction_overlap_tests {
         type State = ();
         type Call = bool;
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 

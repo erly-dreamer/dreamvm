@@ -14,6 +14,7 @@ use dreamvm_core_word::AtomTable;
 use dreamvm_host_runtime::grain_host::{
     GrainHost, MergeFn, ReminderDelivery, SyncGrainCtx, SyncGrainSpec,
 };
+use dreamvm_host_runtime::NoMessage;
 
 struct ReminderGrain;
 
@@ -204,7 +205,7 @@ impl SyncGrainSpec for BranchCounter {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<dreamvm_host_runtime::grain_host::MergeFn<i64>> =
         Some(|winner, branch, _meta| {
@@ -302,7 +303,7 @@ impl<const MODE: u8> SyncGrainSpec for HitCounter<MODE> {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -421,7 +422,7 @@ impl SyncGrainSpec for RefusingMerge {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<i64>> = Some(refuse_branch);
 
@@ -477,7 +478,7 @@ impl SyncGrainSpec for FlakyActivate {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -597,7 +598,7 @@ impl SyncGrainSpec for LeasedCounter {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -655,7 +656,7 @@ impl SyncGrainSpec for PersistOnPassivate {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -729,6 +730,7 @@ mod async_reconcile {
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, MergeFn};
 
     use super::{JOURNAL, NONE, SNAPSHOT, add_branch, durability, standalone_host};
+    use dreamvm_host_runtime::NoMessage;
 
     /// The async twin of [`super::HitCounter`].
     struct AsyncHitCounter<const MODE: u8>;
@@ -747,7 +749,7 @@ mod async_reconcile {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -779,7 +781,7 @@ mod async_reconcile {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -978,7 +980,7 @@ mod async_reconcile {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -1100,7 +1102,7 @@ mod async_reconcile {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -1237,7 +1239,7 @@ impl dreamvm_host_runtime::grain_host::GrainSpec for EpochWorker {
     type State = ();
     type Call = ();
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -1277,7 +1279,7 @@ impl dreamvm_host_runtime::grain_host::GrainSpec for AsyncWalGrain {
     type State = u64;
     type Call = u64;
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> u64 {
         0
@@ -1470,6 +1472,7 @@ mod fs_wal_schema_upcast {
     use dreamvm_nif::core_codec::{
         BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
     };
+    use dreamvm_host_runtime::NoMessage;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct LedgerStateV1 {
@@ -1650,7 +1653,7 @@ mod fs_wal_schema_upcast {
         type State = LedgerStateV2;
         type Call = LedgerCallV2;
         type Reply = LedgerReplyV2;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(key: &String) -> Self::State {
             LedgerStateV2 {
@@ -1851,7 +1854,7 @@ impl SyncGrainSpec for StaleReporter {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -2058,6 +2061,7 @@ mod retired_state_drop {
     };
 
     use super::standalone_host;
+    use dreamvm_host_runtime::NoMessage;
 
     static HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
 
@@ -2100,7 +2104,7 @@ mod retired_state_drop {
         type State = InspectsHostOnDrop;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<InspectsHostOnDrop>> = Some(|main, branch, _meta| {
             main.0 += branch.0;
@@ -2179,6 +2183,7 @@ mod reconcile_from_own_turn {
     use dreamvm_host_runtime::grain_host::{GrainHost, MergeFn, SyncGrainCtx, SyncGrainSpec};
 
     use super::{add_branch, standalone_host};
+    use dreamvm_host_runtime::NoMessage;
 
     static SYNC_HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
 
@@ -2195,7 +2200,7 @@ mod reconcile_from_own_turn {
         type State = i64;
         type Call = ();
         type Reply = usize;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -2244,6 +2249,7 @@ mod reconcile_from_own_turn {
         use dreamvm_host_runtime::grain_host::{GrainCtx, GrainHost, GrainSpec, MergeFn};
 
         use super::super::{add_branch, standalone_host};
+        use dreamvm_host_runtime::NoMessage;
 
         static ASYNC_HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
 
@@ -2259,7 +2265,7 @@ mod reconcile_from_own_turn {
             type State = i64;
             type Call = ();
             type Reply = usize;
-            type Cast = ();
+            type Cast = NoMessage;
 
             const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -2289,7 +2295,7 @@ mod reconcile_from_own_turn {
             type State = i64;
             type Call = ();
             type Reply = usize;
-            type Cast = ();
+            type Cast = NoMessage;
 
             const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -2676,6 +2682,7 @@ mod uncertain_effect_write {
     use dreamvm_host_runtime::grain_host::{SyncGrainCtx, SyncGrainSpec};
 
     use super::standalone_host;
+    use dreamvm_host_runtime::NoMessage;
 
     /// A payment whose first journal write fails.
     struct Payment {
@@ -2719,7 +2726,7 @@ mod uncertain_effect_write {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             0
@@ -2762,6 +2769,7 @@ mod uncertain_effect_write {
             Arc, DurabilityMode, GrainError, GrainOptions, LazyLock, Ordering, Payment,
             standalone_host,
         };
+        use dreamvm_host_runtime::NoMessage;
 
         static ASYNC: LazyLock<Payment> = LazyLock::new(Payment::new);
 
@@ -2776,7 +2784,7 @@ mod uncertain_effect_write {
             type State = u64;
             type Call = u64;
             type Reply = u64;
-            type Cast = ();
+            type Cast = NoMessage;
 
             fn initial_state(_key: &String) -> u64 {
                 0
@@ -2816,7 +2824,7 @@ mod uncertain_effect_write {
             type State = u64;
             type Call = u64;
             type Reply = u64;
-            type Cast = ();
+            type Cast = NoMessage;
 
             fn initial_state(_key: &String) -> u64 {
                 0
@@ -2854,7 +2862,7 @@ mod uncertain_effect_write {
             type State = Vec<u64>;
             type Call = Option<bool>;
             type Reply = Vec<u64>;
-            type Cast = ();
+            type Cast = NoMessage;
 
             fn initial_state(_key: &String) -> Vec<u64> {
                 Vec::new()
@@ -2914,6 +2922,7 @@ mod schema_rewrite {
     use dreamvm_host_runtime::grain_host::{
         GrainHost, SyncGrainCtx, SyncGrainSpec, decode_grain_bytes, encode_grain_bytes,
     };
+    use dreamvm_host_runtime::NoMessage;
 
     /// Schema 1 counted whole units; schema 2 counts hundredths.
     struct CentsCounter;
@@ -2928,7 +2937,7 @@ mod schema_rewrite {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             0
@@ -3041,6 +3050,7 @@ mod failed_journal_turns {
         DurabilityMode, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
         InMemoryGrainStore, JournalFilter, JournalRecord,
     };
+    use dreamvm_host_runtime::NoMessage;
     #[cfg(feature = "tokio")]
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
     use dreamvm_host_runtime::grain_host::{SyncGrainCtx, SyncGrainSpec};
@@ -3064,7 +3074,7 @@ mod failed_journal_turns {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -3095,7 +3105,7 @@ mod failed_journal_turns {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -3301,7 +3311,7 @@ impl SyncGrainSpec for BranchReminderGrain {
     type State = i64;
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -3345,6 +3355,7 @@ mod async_branch_reminders {
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, MergeFn};
 
     use super::{add_branch, standalone_host};
+    use dreamvm_host_runtime::NoMessage;
 
     /// The async twin of [`super::BranchReminderGrain`].
     struct AsyncBranchReminderGrain;
@@ -3359,7 +3370,7 @@ mod async_branch_reminders {
         type State = i64;
         type Call = ();
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<i64>> = Some(add_branch);
 
@@ -3401,7 +3412,7 @@ impl SyncGrainSpec for SyncCutOffTarget {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -3421,7 +3432,7 @@ impl SyncGrainSpec for SyncForwarder {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -3466,6 +3477,7 @@ mod async_outbound_outcomes {
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
 
     use super::standalone_host;
+    use dreamvm_host_runtime::NoMessage;
 
     /// A grain whose every call fails with `MinorityPartition`, as a target in a minority
     /// does.
@@ -3479,7 +3491,7 @@ mod async_outbound_outcomes {
         type State = ();
         type Call = ();
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -3502,7 +3514,7 @@ mod async_outbound_outcomes {
         type State = String;
         type Call = i64;
         type Reply = String;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> String {
             String::new()
@@ -3549,7 +3561,7 @@ mod async_outbound_outcomes {
         type State = i64;
         type Call = ();
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -3594,7 +3606,7 @@ mod async_outbound_outcomes {
         type State = ();
         type Call = ();
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -3616,7 +3628,7 @@ mod async_outbound_outcomes {
         type State = ();
         type Call = bool;
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -3793,7 +3805,7 @@ impl SyncGrainSpec for SyncOversizedReply {
     type State = ();
     type Call = bool;
     type Reply = String;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -3884,6 +3896,7 @@ mod async_oversized_reply {
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
 
     use super::{OVERSIZED_REPLY_LEN, standalone_host};
+    use dreamvm_host_runtime::NoMessage;
 
     /// The async twin of [`super::SyncOversizedReply`].
     struct OversizedReply;
@@ -3896,7 +3909,7 @@ mod async_oversized_reply {
         type State = ();
         type Call = bool;
         type Reply = String;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -3967,7 +3980,7 @@ impl SyncGrainSpec for SyncFencedEffect {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -4015,6 +4028,7 @@ mod async_fenced_effects {
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
 
     use super::standalone_host;
+    use dreamvm_host_runtime::NoMessage;
 
     static RUNS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
@@ -4040,7 +4054,7 @@ mod async_fenced_effects {
         type State = ();
         type Call = ();
         type Reply = ();
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -4133,6 +4147,7 @@ mod async_lifecycle {
     use tokio::sync::Notify;
 
     use super::standalone_host;
+    use dreamvm_host_runtime::NoMessage;
 
     static HOOK_ENTERED: LazyLock<Notify> = LazyLock::new(Notify::new);
     static HOOK_RELEASE: LazyLock<Notify> = LazyLock::new(Notify::new);
@@ -4152,7 +4167,7 @@ mod async_lifecycle {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -4308,7 +4323,7 @@ impl SyncGrainSpec for JournalPersister {
     type State = i64;
     type Call = (i64, bool);
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -4431,7 +4446,7 @@ impl SyncGrainSpec for SnapshotCounter {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -4492,7 +4507,7 @@ impl SyncGrainSpec for ForeignFencePassivate {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -4561,6 +4576,7 @@ mod async_deferred_snapshot {
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
 
     use super::{standalone_host, stored_snapshot};
+    use dreamvm_host_runtime::NoMessage;
 
     /// The async twin of [`super::JournalPersister`].
     struct AsyncJournalPersister;
@@ -4573,7 +4589,7 @@ mod async_deferred_snapshot {
         type State = i64;
         type Call = (i64, bool);
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -4657,7 +4673,7 @@ mod async_deferred_snapshot {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -4682,7 +4698,7 @@ mod async_deferred_snapshot {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -4834,7 +4850,7 @@ mod async_deferred_snapshot {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -4895,7 +4911,7 @@ mod async_deferred_snapshot {
         type State = Vec<u64>;
         type Call = ();
         type Reply = Vec<u64>;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Vec<u64> {
             Vec::new()
@@ -5004,7 +5020,7 @@ mod async_deferred_snapshot {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             0
@@ -5083,7 +5099,7 @@ macro_rules! counter_of_schema {
             type State = u64;
             type Call = u64;
             type Reply = u64;
-            type Cast = ();
+            type Cast = NoMessage;
 
             fn initial_state(_key: &String) -> u64 {
                 0
@@ -5255,7 +5271,7 @@ async fn async_grain_recovers_after_transient_wake_failure() {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             10
@@ -5347,7 +5363,7 @@ async fn async_and_blocking_resolvers_surface_wake_error_across_transient_failur
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             1
@@ -5462,7 +5478,7 @@ async fn handoff_forwarded_calls_surface_destination_wake_error() {
         type State = u64;
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> u64 {
             10

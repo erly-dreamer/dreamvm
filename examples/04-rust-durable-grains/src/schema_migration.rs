@@ -69,7 +69,7 @@ impl GrainSpec for LedgerGrainV1 {
     type State = LedgerStateV1;
     type Call = LedgerCallV1;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_account: &String) -> LedgerStateV1 {
         LedgerStateV1 { balance_cents: 0 }

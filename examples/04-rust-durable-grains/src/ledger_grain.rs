@@ -89,7 +89,7 @@ impl GrainSpec for LedgerGrain {
     type State = LedgerState;
     type Call = LedgerCall;
     type Reply = LedgerReply;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_account: &String) -> LedgerState {
         LedgerState::default()

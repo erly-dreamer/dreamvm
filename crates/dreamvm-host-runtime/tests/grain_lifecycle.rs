@@ -22,7 +22,7 @@ use dreamvm_host_runtime::grain_host::{
     GrainCtx, GrainHost, GrainSpec, MergeFn, SyncGrainCtx, SyncGrainSpec, decode_grain_bytes,
 };
 use dreamvm_host_runtime::home::AsyncTask;
-use dreamvm_host_runtime::{ProcessLimit, ProcessSpec, SpawnError, Vm, VmConfig};
+use dreamvm_host_runtime::{NoMessage, ProcessLimit, ProcessSpec, SpawnError, Vm, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
@@ -69,7 +69,7 @@ impl<const SAVES: bool> GrainSpec for Total<SAVES> {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -98,7 +98,7 @@ impl<const SAVES: bool> SyncGrainSpec for SyncTotal<SAVES> {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -183,7 +183,7 @@ impl GrainSpec for Holding {
     type State = i64;
     type Call = bool;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -260,7 +260,7 @@ impl GrainSpec for Leaving {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -322,7 +322,7 @@ impl SyncGrainSpec for Clinging {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -603,7 +603,7 @@ impl GrainSpec for OneWake {
     type State = i64;
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0

@@ -40,7 +40,7 @@ impl GrainSpec for ApiHitCounter {
     type State = HitsByNode;
     type Call = CounterCall;
     type Reply = HitsByNode;
-    type Cast = ();
+    type Cast = NoMessage;
 
     /// A branch starts from this empty map, so it holds only the hits
     /// recorded while its node was cut off. Adding each node's branch count

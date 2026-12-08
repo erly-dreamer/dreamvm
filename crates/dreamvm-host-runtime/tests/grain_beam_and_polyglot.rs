@@ -32,6 +32,7 @@ use dreamvm_host_runtime::grain_host::{
     DurabilityMode, GrainError, GrainHost, GrainKey, GrainOptions, InMemoryGrainStore,
     SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx, SyncGrainSpec,
 };
+use dreamvm_host_runtime::NoMessage;
 use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandboxBuilder};
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
@@ -1326,7 +1327,7 @@ mod polyglot_cluster_suite {
         type State = i64;
         type Call = PolyOrderCall;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             100
@@ -1368,7 +1369,7 @@ mod polyglot_cluster_suite {
         type State = ();
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -2445,7 +2446,7 @@ release() -> held_turn ! go, ok.
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -6302,7 +6303,7 @@ fn beam_caller_tells_a_call_timeout_from_a_grain_error() {
         type State = ();
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) {}
 
@@ -6388,7 +6389,7 @@ fn beam_sync_grain_call_offloads_off_single_scheduler_thread() {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0

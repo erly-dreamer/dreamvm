@@ -119,7 +119,7 @@ impl GrainSpec for WalletGrain {
     type State = WalletState;
     type Call = WalletCall;
     type Reply = Option<i64>;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> Self::State {
         WalletState {
@@ -366,7 +366,7 @@ impl SyncGrainSpec for CounterGrain {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &u64) -> i64 {
         0

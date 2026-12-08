@@ -21,6 +21,7 @@ use dreamvm::grain::{
     DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, MergeFn, PartitionPolicy,
     SyncGrainCtx, SyncGrainSpec,
 };
+use dreamvm::process::NoMessage;
 
 struct TokioFreeSyncAdder;
 
@@ -32,7 +33,7 @@ impl SyncGrainSpec for TokioFreeSyncAdder {
     type State = i64;
     type Call = i64;
     type Reply = (i64, u64);
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &u64) -> i64 {
         10
@@ -57,7 +58,7 @@ impl SyncGrainSpec for InvalidSyncAvailNoMerge {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &u64) -> i64 {
         0
@@ -83,7 +84,7 @@ impl SyncGrainSpec for SyncAvailCounter {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     const MERGE: Option<MergeFn<Self::State>> = Some(|winner, branch, _meta| {
         *winner += branch;
@@ -200,7 +201,7 @@ fn sync_primary_turn_rolls_back_state_on_handler_error() {
         type State = i64;
         type Call = (u8, i64, i64);
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             10
@@ -282,6 +283,7 @@ mod async_sdk_tests {
         InMemoryGrainStore, MergeFn, PartitionPolicy, ReentrancyPolicy, ReminderDelivery,
         ReminderId, ReminderSchedule, RequestId, SyncGrainCtx, SyncGrainSpec,
     };
+    use dreamvm::process::NoMessage;
 
     /// Bound on each wait for a held turn or for a caller that must run while it is held.
     const HOLD_WAIT: Duration = Duration::from_secs(10);
@@ -489,7 +491,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = (i64, u64);
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -590,7 +592,7 @@ mod async_sdk_tests {
         type State = WorkflowState;
         type Call = WorkflowCall;
         type Reply = WorkflowState;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Self::State {
             WorkflowState {
@@ -755,7 +757,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -846,7 +848,7 @@ mod async_sdk_tests {
         type State = ReentrantState;
         type Call = ReentrantCall;
         type Reply = ReentrantState;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Self::State {
             ReentrantState {
@@ -987,7 +989,7 @@ mod async_sdk_tests {
         type State = Vec<String>;
         type Call = YieldCall;
         type Reply = Vec<String>;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Vec<String> {
             Vec::new()
@@ -1025,7 +1027,7 @@ mod async_sdk_tests {
         type State = Vec<String>;
         type Call = YieldCall;
         type Reply = Vec<String>;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Vec<String> {
             Vec::new()
@@ -1116,7 +1118,7 @@ mod async_sdk_tests {
         type State = Vec<String>;
         type Call = AlarmCall;
         type Reply = u128;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Self::State {
             Vec::new()
@@ -1256,7 +1258,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -1283,7 +1285,7 @@ mod async_sdk_tests {
         type State = ProfileV3;
         type Call = CallV3;
         type Reply = ProfileV3;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<MergeFn<Self::State>> = Some(|winner, branch, meta| {
             winner.points += branch.points;
@@ -1603,7 +1605,7 @@ mod async_sdk_tests {
         type State = ();
         type Call = u64;
         type Reply = u64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &u64) {}
 
@@ -1626,7 +1628,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &u64) -> i64 {
             100
@@ -1698,7 +1700,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = ZombieQueueCall;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             1
@@ -1816,7 +1818,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = InterleaveJournalCall;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -1869,7 +1871,7 @@ mod async_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -2023,7 +2025,7 @@ mod async_sdk_tests {
             type State = i64;
             type Call = RollbackReq;
             type Reply = i64;
-            type Cast = ();
+            type Cast = NoMessage;
 
             fn initial_state(_key: &String) -> i64 {
                 10
@@ -2101,6 +2103,7 @@ mod cluster_sdk_tests {
         InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy, RequestId,
     };
     use dreamvm::prelude::NodeName;
+    use dreamvm::process::NoMessage;
 
     static HOLD_HANDOFF_PASSIVATE: AtomicBool = AtomicBool::new(false);
     static HANDOFF_PASSIVATE_ENTERED: AtomicBool = AtomicBool::new(false);
@@ -2143,7 +2146,7 @@ mod cluster_sdk_tests {
         type State = DistBlobState;
         type Call = DistGrainCall;
         type Reply = DistInspectReply;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Self::State {
             DistBlobState {
@@ -2649,7 +2652,7 @@ mod cluster_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -2832,7 +2835,7 @@ mod cluster_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         const MERGE: Option<dreamvm::grain::MergeFn<i64>> = Some(|main, branch, _meta| {
             *main += branch;
@@ -3184,7 +3187,7 @@ mod cluster_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> i64 {
             0
@@ -3531,7 +3534,7 @@ mod cluster_sdk_tests {
         type State = Vec<u64>;
         type Call = Option<u64>;
         type Reply = Vec<u64>;
-        type Cast = ();
+        type Cast = NoMessage;
 
         fn initial_state(_key: &String) -> Vec<u64> {
             Vec::new()

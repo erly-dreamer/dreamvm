@@ -57,7 +57,7 @@ impl GrainSpec for QuotaWallet {
     type State = u64;
     type Call = WalletCall;
     type Reply = WalletReply;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_tenant: &String) -> u64 {
         0

@@ -16,6 +16,7 @@ use super::{
     GrainCtx, GrainEnvelope, GrainHost, GrainSpec, MergeFn, ReplyResponder, SyncGrainCtx,
     SyncGrainSpec, SyncTypeEntry, TypeRegistration, encode_grain_bytes, run_sync_passivations,
 };
+use crate::NoMessage;
 
 const HANG: Duration = Duration::from_secs(10);
 
@@ -47,7 +48,7 @@ impl<const VARIANT: u8> GrainSpec for Held<VARIANT> {
     type State = i64;
     type Call = i64;
     type Reply = i64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) -> i64 {
         0
@@ -217,7 +218,7 @@ impl GrainSpec for Stuck {
     type State = ();
     type Call = bool;
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -293,7 +294,7 @@ impl SyncGrainSpec for StuckSync {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -415,7 +416,7 @@ impl SyncGrainSpec for Lone {
     type State = ();
     type Call = bool;
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -531,7 +532,7 @@ impl SyncGrainSpec for Worker {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -585,7 +586,7 @@ impl GrainSpec for Meeting {
     type State = ();
     type Call = bool;
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
@@ -655,7 +656,7 @@ impl SyncGrainSpec for Fragile {
     type State = ();
     type Call = ();
     type Reply = ();
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_key: &String) {}
 
