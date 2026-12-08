@@ -1,65 +1,48 @@
-# DREAM Documentation
+# DREAM documentation
 
-DREAM is a BEAM virtual machine written in Rust. It runs Erlang, Elixir, and
-Gleam applications and lets Rust code join the same VM as native processes,
-built-in functions, durable grains, and supervised services.
+Run a supervised process in Rust, or call Rust from an Erlang, Elixir, or
+Gleam application. If you're evaluating an existing application, the
+[feature overview](features.md) and [known limitations](reference/known-limitations.md)
+cover the capabilities and dependencies to check first.
 
-The documentation starts with a feature tour and splits into four areas. Start
-where your question lives:
+## Start here
 
-| Area | Answers | Start here |
-| --- | --- | --- |
-| **Features** | "What can DREAM do today?" | [features.md](features.md) |
-| **Guides** | "How do I get this done?" | [guides/README.md](guides/README.md) |
-| **Concepts** | "How does DREAM think about this?" | [concepts/README.md](concepts/README.md) |
-| **Reference** | "What is the exact contract?" | [reference/README.md](reference/README.md) |
+[Start with DREAM](guides/start/README.md) covers installation and the first
+working call. Choose [Start from Rust](guides/start/02-start-from-rust.md)
+to build a parcel counter, or [Start from BEAM](guides/start/03-start-from-beam.md)
+to run a test that calls Rust from your language.
 
-## Pick your starting point
+## Guides by topic
 
-- **Explore features:** [Features overview](features.md) gives a guided tour of
-  everything DREAM ships today, with small code excerpts and the best starting
-  links for each capability.
-- **New to DREAM:** [Install DREAM](guides/install.md), then walk through
-  [Getting started](guides/getting-started.md).
-- **Coming from Rust:** [Coming from Rust](guides/coming-from-rust.md)
-  introduces processes, mailboxes, and supervision in Rust terms, then points
-  into [Embedding DREAM](guides/embedding.md),
-  [Standalone `erly-*` crates](guides/standalone-erly-crates.md), and the
-  [Rust SDK reference](reference/rust-sdk/README.md).
-- **Coming from Erlang, Elixir, or Gleam:**
-  [Coming from BEAM](guides/coming-from-beam.md) covers running existing tools
-  and releases on DREAM, adding Rust functions, and testing against OTP, then
-  routes to [Elixir with Rust](guides/elixir-with-rust.md),
-  [Erlang with Rust](guides/erlang-with-rust.md), and
-  [Gleam with Rust](guides/gleam-with-rust.md).
-- **Operating DREAM in production:**
-  [Operations deployment](reference/operations/deployment.md),
-  [Distributed clusters](guides/distributed-clusters.md),
-  [Observability](guides/observability.md), and the
-  [Operations reference](reference/README.md#operations).
-- **Checking compatibility:** [Features overview](features.md),
-  [BEAM compatibility matrix](reference/beam-compat-matrix.md),
-  [OTP implementation differences](reference/otp-implementation-differences.md),
-  and [Known limitations](reference/known-limitations.md).
+| Task | Guide |
+| --- | --- |
+| Install the SDK or CLI and run a starter | [Getting started](guides/start/README.md) |
+| Design a mailbox protocol and restart a failed worker | [Actors](guides/actors/README.md) |
+| Call between languages and bring an existing Rustler extension | [Combine Rust and BEAM](guides/polyglot/README.md) |
+| Save state by key and recover it on the next call | [Durable grains](guides/grains/README.md) |
+| Connect nodes, choose a transport, and move a grain | [Distribution](guides/distribution/README.md) |
+| Compare results with OTP and replay failures | [Testing and simulation](guides/testing-and-sim/README.md) |
+| Find a slow worker or trace the messages behind a crash | [Observability and debugging](guides/observability-and-debugging/README.md) |
+| Package an executable, test its startup, and run a release | [Build and operations](guides/build-and-ops/README.md) |
+| Run a tenant's rules under resource limits | [Sandboxing](guides/sandboxing.md) |
+| Read BEAM files and wire formats without starting a VM | [Standalone erly crates](guides/standalone-erly-crates.md) |
+| Bound a queue, implement a store, or replay a failure in CI | [Cookbook](guides/cookbook/README.md) |
+| Mount a Phoenix LiveView written in Rust | [Rust LiveView guide](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/guides/liveview/README.md) |
 
-## Documentation map
+## Concepts and reference
 
-- **[Features overview](features.md):** a capability-by-capability tour of
-  everything DREAM ships today, paired with runnable excerpts and direct links
-  to examples, guides, and reference pages.
-- **[Guides](guides/README.md):** task-oriented walkthroughs for installation,
-  embedding, Rust/BEAM interop, supervision, durable grains, script sandboxes,
-  Phoenix LiveView, standalone `erly-*` crates, testing, performance, and
-  troubleshooting.
-- **[Concepts](concepts/README.md):** the mental models behind DREAM, including
-  the BEAM process model, scheduling, ownership and lifetimes, type systems,
-  trust and isolation, virtual actors, and BEAM compatibility.
-- **[Reference](reference/README.md):** exact contracts for the `dreamvm` CLI,
-  `dreamvm.toml` configuration, the Rust SDK, native lints, operations,
-  conformance suites (OTP, Elixir, Phoenix, Gleam), and the glossary.
-- **[Examples](../examples/README.md):** 14 progressive Rust, Erlang, Elixir,
-  Gleam, and LiveView projects that pair with the guides.
+The [concepts](concepts/README.md) explain what a process owns, how
+supervisors respond to failure, and where the isolation boundaries lie.
+Use the [reference](reference/README.md) for SDK contracts, CLI arguments,
+configuration keys, and compatibility details.
 
-For contributor setup, repository checks, and project stewardship, see
-[CONTRIBUTING.md](../CONTRIBUTING.md) and
-[docs/contributing/](contributing/README.md).
+## Examples
+
+The [example catalog](../examples/README.md) pairs each runnable project
+with its languages and the chapter that explains it.
+
+## Contributing
+
+Start with the [contributor setup](../CONTRIBUTING.md) to build the workspace
+and run its checks. The [contributor documentation](contributing/README.md)
+covers the architecture and how changes are reviewed.

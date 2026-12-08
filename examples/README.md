@@ -1,94 +1,43 @@
-# DREAM Examples
+# DREAM examples
 
-Each directory in `examples/` is a self-contained, runnable
-project written for someone evaluating or learning DREAM from scratch. Every
-example includes a `dreamvm.toml` manifest, so you can `cd` into any directory
-and run `dreamvm run` and `dreamvm test` without setting environment variables
-or running external databases.
+Pick a project to run a supervised worker, call across languages, or try a
+failure and watch the application recover. Each project includes its source,
+tests, and a guide to the files you'll change.
 
-Commands assume the toolchains from `mise install` are active in your shell. If
-you do not activate `mise` globally, prefix each command with `mise exec --`.
+From a DREAM checkout, run these commands to try the Rust rate limiter.
+Use the same commands inside another example's directory to run that project.
+The [installation guide](../docs/guides/start/01-install.md) covers the CLI
+and build tools. Mixed projects also need the toolchains for their source languages.
 
-## How Every Example Is Organized
+```sh
+cd examples/01-rust-rate-limiter
+dreamvm run
+dreamvm test
+```
 
-Every example `README.md` includes at least two required sections:
+The limiter spends one workspace's tokens until a request has to wait.
+A second workspace still has credits because its balance belongs to another
+process. The tests exercise that behavior with the same worker implementation.
 
-- **File Map:** Files in recommended reading order, separating **DREAM domain
-  code** from commented **host, web, cluster, and build support** files.
-- **Run and Test:** Zero-argument `dreamvm run` and `dreamvm test` commands,
-  plus an optional `### Try It Live` section with interactive commands such as
-  `dreamvm dev`, `dreamvm test --sim`, `dreamvm build`, and `dreamvm top`.
+| Project | Languages | What to try | Guide |
+| --- | --- | --- | --- |
+| [01 Rate limiter](01-rust-rate-limiter/README.md) | `Rust` | Spend a workspace's tokens with calls and replenish them with a cast. | [Your first actor](../docs/guides/actors/01-why-processes-and-first-actor.md) |
+| [02 Supervised workers](02-rust-supervised-workers/README.md) | `Rust` | Crash a webhook worker and reach its replacement by name. | [Supervision and failure](../docs/guides/actors/03-supervision-and-failure.md) |
+| [03 Process homes](03-rust-process-homes/README.md) | `Rust` | Download and hash a document using async, thread, and fiber workers. | [Process homes](../docs/guides/actors/04-process-homes.md) |
+| [04 Durable payment ledger](04-rust-durable-grains/README.md) | `Rust` | Transfer funds, evict the recipient, and recover the original receipt. | [Passivation, effects, and reminders](../docs/guides/grains/03-passivation-effects-and-reminders.md) |
+| [05 Sandboxed tenant rules](05-sandboxed-tenant-rules/README.md) | `Rust` `Erlang` | Evaluate a discount and stop a looping rule when its budget runs out. | [Evaluate a one-off rule](../docs/guides/sandboxing.md#evaluate-a-one-off-rule-with-scriptsandbox) |
+| [06 Inventory and checkout](06-rust-and-elixir-services/README.md) | `Rust` `Elixir` | Reserve stock from a Rust service supervised by the Elixir application. | [Elixir with Rust](../docs/guides/polyglot/04-elixir-with-rust.md) |
+| [07 Rust BIFs and Rustler NIFs](07-rust-bifs-and-rustler-nifs/README.md) | `Elixir` `Rust` | Verify a webhook signature with a Rust built-in function and a Rustler extension. | [Migrate a Rustler NIF](../docs/guides/polyglot/07-migrating-rustler-nifs.md) |
+| [08 Durable gift cards](08-elixir-durable-grains/README.md) | `Elixir` | Retry a top-up and restore a gift card after passivation. | [Elixir and Erlang grains](../docs/guides/grains/05-elixir-and-erlang-grains.md) |
+| [09 Search workers](09-gleam-and-rust-workers/README.md) | `Gleam` `Rust` `Erlang` | Send a query from Gleam to a supervised Rust scorer through an Erlang adapter. | [Erlang and Gleam with Rust](../docs/guides/polyglot/05-erlang-and-gleam-with-rust.md) |
+| [10 Multi-tenant isolates](10-multi-tenant-isolates/README.md) | `Rust` `Erlang` | Resume a tenant's calculation and send the result to another tenant with a smaller memory budget. | [Keep tenant workers in an isolate](../docs/guides/sandboxing.md#keep-tenant-workers-in-vmisolate) |
+| [11 Distributed wallets](11-distributed-cluster-and-grains/README.md) | `Rust` | Move a wallet between nodes and retry a spend without charging twice. | [Clustered grains and migration](../docs/guides/distribution/03-clustered-grains-and-migration.md) |
+| [12 Deterministic simulation and chaos](12-deterministic-sim-and-chaos/README.md) | `Erlang` `Rust` | Split the network during a job lease and replay a failing schedule. | [Chaos and shrinking](../docs/guides/testing-and-sim/03-chaos-and-shrinking.md) |
+| [13 Single binary and operations](13-single-binary-and-ops/README.md) | `Elixir` `Rust` | Package a token service, start its daemon, and check readiness. | [Production daemons and releases](../docs/guides/build-and-ops/03-production-daemons-and-releases.md) |
+| [14 Standalone inspector](14-standalone-erly-inspector/README.md) | `Rust` | Read a compiled module's exports and compare its audit report with an Erlang fixture. | [Standalone erly crates](../docs/guides/standalone-erly-crates.md) |
 
-Most examples also include introductory prose, new concepts, and a
-step-by-step walkthrough.
+## Phoenix LiveView
 
-## Where Should You Start?
-
-- **Rust developer new to BEAM (actors, supervision, and Tokio integration):**
-  Start at [`01-rust-rate-limiter`](01-rust-rate-limiter/README.md), continue to
-  [`02-rust-supervised-workers`](02-rust-supervised-workers/README.md), and read
-  [`03-rust-process-homes`](03-rust-process-homes/README.md) for mixing async
-  I/O, blocking threads, and sequential fibers.
-- **Elixir developer adding Rust or adopting DREAM:**
-  Start at [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md)
-  (Elixir `use DreamVM.Grain`), then read
-  [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) to
-  port an existing Rustler NIF or write `#[bif]` functions, and
-  [`06-rust-and-elixir-services`](06-rust-and-elixir-services/README.md) for a
-  Rust program embedding a Mix project with `dreamvm dev` live reload.
-- **Erlang / OTP developer:**
-  Start at [`12-deterministic-sim-and-chaos`](12-deterministic-sim-and-chaos/README.md)
-  (`rebar3` Erlang tested under deterministic simulation), read
-  [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) for
-  sandboxed `.erl` rule evaluation, and see `-behaviour(dreamvm_grain)` in the
-  [durable grains guide](../docs/guides/durable-grains.md).
-- **Gleam developer:**
-  Start at [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) to
-  supervise and call a typed `#[term(tuple)]` Rust service from Gleam.
-- **Stateful virtual actors ("grains") and multi-node clusters:**
-  Read [`04-rust-durable-grains`](04-rust-durable-grains/README.md) (Rust) or
-  [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) (Elixir) on a
-  single node first, then step up to the 3-node cluster in
-  [`11-distributed-cluster-and-grains`](11-distributed-cluster-and-grains/README.md).
-- **Sandboxed tenant plugins, single-binary ops, or standalone `erly-*` crates:**
-  Read [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) for
-  synchronous `ScriptSandbox` and
-  [`10-multi-tenant-isolates`](10-multi-tenant-isolates/README.md) for
-  resumable calls and ETF messages across `VmIsolate` tenants. Read
-  [`13-single-binary-and-ops`](13-single-binary-and-ops/README.md)
-  for `dreamvm build` (`build/ops_demo`), `dreamvm top`, and
-  `dreamvm inspect crashdump`, and
-  [`14-standalone-erly-inspector`](14-standalone-erly-inspector/README.md) for
-  parsing `.beam` and ETF bytes in pure Rust without linking the VM.
-
-## Examples at a Glance
-
-| Example | Track and Profile | What You Will Build and Learn | Commands |
-| :--- | :--- | :--- | :--- |
-| [`01-rust-rate-limiter`](01-rust-rate-limiter/README.md) | Track 1: Pure Rust (`actors` + Tokio) | Per-workspace token-bucket `TypedGenServer`: calls, casts, `ServiceSpec::typed`, and lending the host Tokio runtime | `dreamvm run` / `dreamvm test` |
-| [`02-rust-supervised-workers`](02-rust-supervised-workers/README.md) | Track 1: Pure Rust (`actors`) | Supervised webhook dispatcher: a stable registered name across crashes, `Transient` restart intensity, and dynamic children | `dreamvm run` / `dreamvm test` |
-| [`03-rust-process-homes`](03-rust-process-homes/README.md) | Track 1: Pure Rust (`actors, fiber`) | Document ingestion across `Async` I/O, bounded `Thread` hashing (`thread_ceiling(1)`), and `Fiber` orchestration (`trap_exit`) | `dreamvm run` / `dreamvm test` |
-| [`04-rust-durable-grains`](04-rust-durable-grains/README.md) | Track 1: Pure Rust (`actors, grains`) | Payment ledger `GrainSpec` on `FsWalGrainStore`: `RequestId` dedup, `CallChain` transfers, recorded effect replay, reminders, and `upcast` | `dreamvm run` / `dreamvm test` |
-| [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) | Track 2: Sandbox (`beam-core`) | Synchronous promo rules in `ScriptSandbox` (`PureScript`): an `ErlangApp` `build.rs`, reduction budgets, a memory quota, blocked BIFs, and `with_audit_sink` | `dreamvm run` / `dreamvm test` |
-| [`06-rust-and-elixir-services`](06-rust-and-elixir-services/README.md) | Track 3: Polyglot (Rust embedding Mix) | `VmConfig::from_project()` embedding `beam/`: `DreamVM.Native.spawn_link`, `#[beam_module]`, a shared catalog resource, `inspect_state`, and `dreamvm dev` | `dreamvm run` / `dreamvm test` / `dreamvm dev` |
-| [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) | Track 3: Polyglot (Mix + Rust BIFs + Rustler) | Webhook HMAC verification comparing `#[bif]` (`dirty_cpu`) side by side with an unchanged statically linked `#[rustler::nif]` crate | `dreamvm run` / `dreamvm test` |
-| [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) | Track 3: Elixir (`use DreamVM.Grain`) | Store gift card grains with `storage_dir`: lazy wake, retry dedup, recorded receipt replay, card-to-card transfers, and passivation | `dreamvm run` / `dreamvm test` |
-| [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) | Track 3: Polyglot (Gleam + Rust) | Typed Gleam search app supervising a `#[term(tuple)]` Rust BM25 scorer through `dreamvm_native` with clean OTP shutdown | `dreamvm run` / `dreamvm test` |
-| [`10-multi-tenant-isolates`](10-multi-tenant-isolates/README.md) | Track 2: Sandbox (`beam-core`) | Two `VmIsolate` tenants with independent memory and fuel caps, deterministic resumption, and an ETF bridge to a BEAM mailbox | `dreamvm run` / `dreamvm test` |
-| [`11-distributed-cluster-and-grains`](11-distributed-cluster-and-grains/README.md) | Track 4: Cluster (`actors, cluster, grains`) | 3-node pure-Rust `VmCluster`: per-member `NamedVm::enable_cluster_grains`, `migrate_to`, `Consistency` quorum, and branch merge after a heal | `dreamvm run` / `dreamvm test` |
-| [`12-deterministic-sim-and-chaos`](12-deterministic-sim-and-chaos/README.md) | Track 4: Simulation (`[[test.sim]]`) | `rebar3` distributed job leases under `net,vfs` chaos: virtual-time jumps, fault shrinking, `.sim.cbor` reproducers, and `--replay` | `dreamvm run` / `dreamvm test` / `dreamvm test --sim` |
-| [`13-single-binary-and-ops`](13-single-binary-and-ops/README.md) | Track 4: Ops (`dreamvm build` + `dreamvm top`) | Packaging Elixir + Rust into `build/ops_demo` (`aot-only`) plus `dreamvm top` and `dreamvm inspect crashdump` | `dreamvm run` / `dreamvm test` / `dreamvm build` |
-| [`14-standalone-erly-inspector`](14-standalone-erly-inspector/README.md) | Track 5: Standalone (`erly-beam` + `erly-etf`) | Pure-Rust tool parsing `.beam` chunks, MD5 digests, and ETF payloads without linking the DREAM VM | `dreamvm run` / `dreamvm test` |
-
-Run each command from inside the example directory, for example
-`cd examples/01-rust-rate-limiter`.
-
-## Related Projects
-
-- The [Rust LiveView example](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview) shows typed Phoenix views with
-  `dreamvm-liveview = "0.1"`.
-- The [Phoenix acceptance application](../acceptance/phoenix_app/README.md)
-  exercises BEAM-only Phoenix LiveView, Channels, PubSub, Presence, TLS, and
-  LiveDashboard.
-- The [Rustler NIF oracle](../acceptance/rustler_oracle/README.md) runs a stock
-  OTP Rustler conformance suite against DREAM.
+The [Phoenix application with Rust views](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview)
+lives with the LiveView SDK. Follow its [LiveView guide](https://github.com/erly-dreamer/dreamvm-liveview/blob/main/docs/guides/liveview/README.md)
+to mount a Rust view in your own Phoenix project.
