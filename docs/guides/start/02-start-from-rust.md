@@ -6,13 +6,14 @@ and see whether the VM drained its children on shutdown.
 
 Erlang, Elixir, and Gleam compile to a shared bytecode format called BEAM.
 If you already have an application in one of those languages, start with
-[Coming from BEAM](../coming-from-beam.md).
+[Start from BEAM](03-start-from-beam.md).
 
 | In Rust | In DREAM and on the BEAM |
 | --- | --- |
 | A task that owns its state | A **process** (or actor) owns the counter and handles one message at a time. |
 | A channel receiver | Each process has a **mailbox**. A *call* sends a request and waits for a reply. |
 | A handle to one task | A **pid** identifies one running process. A registered name can point to its replacement. |
+| A compile-time symbol | An **atom** is an interned symbolic name, such as `parcel_counter`. |
 | A factory and a retry policy | A **supervisor** starts child processes and decides which ones to restart. |
 
 ## Create the counter
@@ -34,6 +35,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 Replace `src/main.rs` with the following two blocks, in order. The request
 declares its reply type, so the caller gets a `u32` when the worker answers.
+`RestartType::Transient` tells the supervisor to restart the counter only
+after an abnormal exit.
 
 ```rust
 use dreamvm::prelude::*;
@@ -127,7 +130,7 @@ body returns.
   crash and answer again under the same name. [Supervision and failure](../actors/03-supervision-and-failure.md)
   explains how to choose which siblings restart with it.
 - To carry typed service state across edits in `dreamvm dev`, see how
-  [the reload guide](../dev-workflow-and-hot-reload.md#keep-state-across-rust-edits)
+  [the reload guide](../polyglot/06-dev-reload-lints-and-specs.md#describe-what-can-survive-a-rust-reload)
   pairs `dreamvm::dev::ReloadableService` with `#[reload_service(name = "quote_cache", migrate = true)]`.
 - If a new worker needs the old count after a restart, give it a stable address
   and persistent state in [What is a grain?](../grains/01-what-is-a-grain.md).

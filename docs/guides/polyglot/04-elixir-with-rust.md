@@ -91,7 +91,8 @@ The reply carries the remaining stock. Another checkout can send to the
 same registered name, even after a supervisor restart gives the cache a new
 PID and resets its stock to the factory's starting quantities.
 
-Run the order walkthrough and restart tests from the DREAM checkout.
+From a clone of the DREAM repository, run the order walkthrough and restart
+tests.
 
 ```sh
 cd examples/06-rust-and-elixir-services
@@ -112,10 +113,14 @@ same request ID, and read the balance after the worker wakes up.
 ## Mount a Rust view in Phoenix
 
 Add `dreamvm-liveview = "0.1"` under `[dependencies]` in your Phoenix
-project's linked Rust crate. Implement the `LiveView` trait with
-`const NAME: &'static str = "dashboard";` and register the type with
-`register_live_view!`. Phoenix uses that name to route events to the Rust
-callbacks through an Elixir view module.
+project's linked Rust crate. Implement its `LiveView` trait, a set of
+callbacks like an Elixir behaviour. Give the view a name with
+`const NAME: &'static str = "dashboard";`. The string literal is a
+compile-time constant valid for the life of the program. Register the type
+with `register_live_view!` (the `!` marks a Rust macro call).
+
+The crate bundles the Elixir bridge that provides `DreamVM.LiveView`. In
+your Phoenix view module, use the same name to route events to Rust.
 
 ```elixir
 defmodule MyAppWeb.DashboardLive do
@@ -127,4 +132,4 @@ Inside a browser scope that already aliases `MyAppWeb`, add
 `live "/dashboard", DashboardLive, :index`. Phoenix owns the socket and
 sends the browser diffs when Rust updates the assigns. To run a complete
 view and click through an update, use the dashboard example in the
-[Rust LiveView project](https://github.com/erly-dreamer/dreamvm-liveview).
+[Rust LiveView project](https://github.com/erly-dreamer/dreamvm-liveview/tree/main/examples/phoenix-rust-liveview).

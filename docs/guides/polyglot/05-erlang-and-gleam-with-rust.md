@@ -73,7 +73,9 @@ command reads declarations in the compiled modules, including `-spec`,
 exported types, and required behaviour callbacks. Exercise the function with
 both a binary and a charlist to test its actual decoding.
 
-**Supervise stateful Rust.** A factory registered in Rust can also be the
+### Supervise stateful Rust
+
+A factory registered in Rust can also be the
 start function in an OTP child specification. For instance, once the
 [fulfillment service](../../../examples/06-rust-and-elixir-services/src/stock_service.rs)
 is linked, return the cache child from the Erlang supervisor's `init/1` callback.
@@ -98,9 +100,9 @@ To replay message delivery across nodes, run a seeded scenario in
 
 ## Gleam with Rust
 
-You'll need DREAM, Gleam targeting Erlang, Erlang/OTP, Rust, and the
-[document search example](../../../examples/09-gleam-and-rust-workers/README.md)
-from the DREAM checkout. Start in the checkout root and run the search app.
+Install DREAM, Gleam targeting Erlang, Erlang/OTP, and Rust. From a clone
+of the DREAM repository, run the
+[document search example](../../../examples/09-gleam-and-rust-workers/README.md).
 
 ```sh
 cd examples/09-gleam-and-rust-workers
@@ -112,7 +114,9 @@ Gleam indexes three runbooks, then asks the Rust worker which ones match
 `"quorum lease timeout"`. The worker answers with scored documents and
 reports its final counts when its supervisor shuts it down.
 
-**Match the constructor.** A Gleam query carries the search text and
+### Match the constructor
+
+A Gleam query carries the search text and
 the maximum number of results.
 
 ```gleam
@@ -142,7 +146,9 @@ between 1 and 100 before sending `Search(RankQuery(text, limit))`, so an
 invalid limit returns `Error(InvalidLimit(limit))` without disturbing the
 index.
 
-**Start the worker from Gleam.** The example uses an Erlang supervisor in
+### Start the worker from Gleam
+
+The example uses an Erlang supervisor in
 `src/doc_search_ffi.erl`. Its child calls `dreamvm_native:spawn_link/3`
 with the registered Rust factory `bm25_scorer`, the startup tuple, and the
 process name `rust_bm25_scorer`. If your application already uses

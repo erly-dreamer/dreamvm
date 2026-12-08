@@ -1,11 +1,10 @@
 # Shared state
 
-Read a process-owned ETS price table and a rarely changed `persistent_term`
-setting from Rust with `#[beam_module]` and `#[import]`, or read them directly
-in Erlang and Elixir. Pass a `Resource<T>` when callers need a handle to
-one Rust value, choosing `new_owned` for required owner cleanup or `new` for
-best-effort binding. For a count that many workers update, use a lock-free
-Rust atomic behind an `Arc`, or share a BEAM `counters` reference.
+Let several workers look up a book's price while one catalog owner updates
+it. You can also share the currency for all prices or count how many lookups
+the workers have made. On the BEAM, ETS provides in-memory key-value tables,
+`persistent_term` stores read-optimized global constants, and `counters`
+provides atomic integer arrays.
 
 ## Let one process publish prices
 
@@ -27,7 +26,8 @@ ok = persistent_term:put(book_currency, <<"USD">>).
 <<"USD">> = persistent_term:get(book_currency).
 ```
 
-In IEx, the same library modules take the same terms.
+In IEx (Elixir's interactive shell), the same library modules take the same
+terms, the values passed between BEAM functions.
 
 ```elixir
 :ets.new(:book_prices, [:named_table, :set, :protected])
@@ -40,16 +40,25 @@ true = :ets.insert(:book_prices, {"book", 250})
 
 The first element of the stored tuple is the lookup key. A missing book
 returns an empty list. If the owner exits, the table goes away unless you
-gave it an heir, and a lookup on the missing table raises an error. The
-currency belongs to the VM and survives the writer's exit. Replacing large
+gave it an heir, a fallback process that inherits the table. Looking up
+a missing table raises an error. The currency belongs to the VM and
+survives the writer's exit. Replacing large
 persistent terms can make readers do garbage collection, so keep frequently
 updated prices in ETS.
 
 ## Read the same entries from Rust
 
-With the default `dreamvm = "0.1"` dependency, declare the BEAM functions
-your client uses. Each `#[beam_module]` names the Erlang module and each
-`#[import]` describes one exported function's arguments and return value.
+In a Rust binary, put these dependencies in `Cargo.toml`.
+
+```toml
+[dependencies]
+dreamvm = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Put the following blocks in `src/main.rs`. Each `#[beam_module]` names an
+Erlang module and each `#[import]` describes an exported function. An
+`Atom` is a symbolic name, such as the table name `book_prices`.
 
 ```rust
 use dreamvm::imports::{ImportError, beam_module};
@@ -84,10 +93,34 @@ async fn book_price(node: &Node) -> Result<Option<(u64, String)>, ImportError> {
 }
 ```
 
-Plain imports run in short-lived helper processes, which is fine for these
-reads. If a Rust process creates the table, use `#[import(process)]` or
-`ctx.apply` from its long-lived owner. Otherwise the helper that creates the
-table exits as soon as the import finishes, taking the table with it.
+A Rust host can create the catalog itself. `with_process` gives the owner a
+pid for the duration of its body. Use `ctx.apply` to create and seed the
+table under that pid, then call `book_price` while the owner is still alive.
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start(VmConfig::new()).await?;
+    let node = vm.node();
+    node.with_process(async |ctx| -> Result<(), Box<dyn std::error::Error>> {
+        let options = vec![atom("named_table"), atom("set"), atom("protected")];
+        let name = atom("book_prices");
+        let table = ctx.apply::<Atom>("ets", "new", (name, options)).await?;
+        let row = ("book", 250_u64);
+        assert!(ctx.apply::<bool>("ets", "insert", (table, row)).await?);
+        let currency = (atom("book_currency"), "USD");
+        ctx.apply::<Atom>("persistent_term", "put", currency).await?;
+        assert_eq!(book_price(node).await?, Some((250, "USD".into())));
+        Ok(())
+    }).await??;
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+Run `cargo run`. The lookup reads the owner's protected table from a
+short-lived helper process. When the `with_process` body returns, the owner
+exits and the table goes with it.
 
 ## Pass a handle to Rust data
 
@@ -96,15 +129,17 @@ If the catalog lives in a Rust index, callers can pass an opaque
 value alive. BEAM code can hold it or pass it to a Rust function for a lookup.
 
 ```rust
-use dreamvm::resources::{Resource, resource};
+use dreamvm::resources::{Resource, ResourceError, resource};
 
 #[resource(name = "catalog_index")]
 struct CatalogIndex {
     titles: Vec<String>,
 }
 
-let index = Resource::new(CatalogIndex { titles: vec!["book".into()] });
-let count = index.with_value(|catalog| catalog.titles.len())?;
+fn title_count() -> Result<usize, ResourceError> {
+    let index = Resource::new(CatalogIndex { titles: vec!["book".into()] });
+    index.with_value(|catalog| catalog.titles.len())
+}
 ```
 
 `Resource::new` attempts to bind to the current process owner when one is

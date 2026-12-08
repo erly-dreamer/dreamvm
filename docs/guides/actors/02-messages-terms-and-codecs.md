@@ -1,16 +1,15 @@
 # Messages, terms, and codecs
 
-Give a Rust catalog a protocol that Erlang and Elixir clients can pattern
-match, using structs and enums for maps and tagged tuples (`#[term(tuple)]`).
-Choose binary keys with `#[term(keys = "binary")]`, use `atom("ok")` for a
-fixed tag, and pick `Bytes` or `ByteList` to match what the caller sends.
-When an older service replies with a different shape, recover its value with
-`DecodeFailure::fallback_decode` without asking it to do the work twice.
+Let Erlang and Elixir customers ask a Rust catalog for a price and pick the
+quantity out of the reply. If an older catalog sends the same data in a
+different shape, Rust can read the original reply without placing the order
+again.
 
 ## Match a catalog item and a quote
 
-A BEAM **term** is a value either language can send, such as a number, map,
-or tuple. Rust's `Encode` writes a term and `Decode` reads one. A `Request`
+A **term** is any BEAM value. An **atom** names something symbolically, such
+as the tag identifying a quote. A **binary** holds a buffer of bytes, while a
+**charlist** holds a list of character code points. Rust's `Encode` writes a term and `Decode` reads one. A `Request`
 also names the type a caller expects back. Here a client sends a quantity and
 gets an integer number of cents.
 
@@ -45,7 +44,7 @@ Orders = [{#{sku => <<"book">>}, {quote, 3}}].
 [Qty || {#{sku := <<"book">>}, {quote, Qty}} <- Orders].
 ```
 
-In Elixir the leading colon marks an atom, a fixed symbolic name. The
+In Elixir the leading colon marks an atom. The
 shorthand `sku:` uses the atom `:sku` as a map key.
 
 ```elixir
@@ -107,7 +106,17 @@ Suppose a label printer used to return a byte list and now returns a binary.
 Ask for `Bytes` first. If result decoding fails, `DecodeFailure::fallback_decode`
 can try the older shape on the exact returned term.
 
+In the [Rust starter](../start/02-start-from-rust.md), keep the Tokio
+dependency and enable the interpreter alongside `actors` in `Cargo.toml`.
+
+```toml
+dreamvm = { version = "0.1", default-features = false, features = ["actors", "beam-core"] }
+```
+
+Replace `src/main.rs` with this helper and the entry point below.
+
 ```rust
+use dreamvm::prelude::*;
 use dreamvm::codec::ByteList;
 
 fn label_bytes(reply: Result<Bytes, EvalError>) -> Result<Bytes, Box<dyn std::error::Error>> {
@@ -124,13 +133,20 @@ fn label_bytes(reply: Result<Bytes, EvalError>) -> Result<Bytes, Box<dyn std::er
 
 To exercise the older shape on a running node with BEAM support, use
 Erlang's `binary_to_list(<<"hi">>)` or Elixir's `:erlang.binary_to_list("hi")`
-as the producer. Try it in an async Rust function that returns a `Result`.
+as the producer. This built-in function needs no additional module files.
 
 ```rust
-let input = Bytes::copy_from_slice(b"hi");
-let timeout = std::time::Duration::from_secs(2);
-let reply = node.eval::<Bytes>("erlang", "binary_to_list", (input,), timeout).await;
-assert_eq!(label_bytes(reply)?.as_slice(), b"hi");
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start(VmConfig::new()).await?;
+    let node = vm.node();
+    let input = Bytes::copy_from_slice(b"hi");
+    let timeout = std::time::Duration::from_secs(2);
+    let reply = node.eval::<Bytes>("erlang", "binary_to_list", (input,), timeout).await;
+    assert_eq!(label_bytes(reply)?.as_slice(), b"hi");
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+    Ok(())
+}
 ```
 
 The function returned a list, yet the caller recovered both bytes. In the

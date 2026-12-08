@@ -1,17 +1,17 @@
 # Supervision and failure
 
 Use a link to tie two workers' lifetimes together, or a monitor to learn why
-one stopped, including the detail in a `{shutdown, Detail}` exit from Rust's
-`ProcessExit`. Build a restart tree with `OneForOne`, `OneForAll`, or
-`RestForOne`, and set a restart intensity so a persistent fault can reach the
-parent supervisor.
+one stopped. Rust's `ProcessExit` can carry `{shutdown, Detail}`, a
+two-element Erlang tagged tuple. Its first element is an atom (a symbolic
+name) and its second explains the shutdown. A supervisor decides which
+workers to restart and when to hand a persistent fault to its own parent.
 
 ## Decide who needs to hear about an exit
 
 A client that watches a worker can survive its failure and report the reason.
 A session and its dedicated reader may need to fail together. In either
-case, the pid identifies one running worker, even if a replacement later
-takes its registered name.
+case, the pid (process ID) identifies one running worker, even if a replacement
+later takes its registered name.
 
 | What you need | Inside a Rust process | Erlang | Elixir |
 | --- | --- | --- | --- |
@@ -35,7 +35,9 @@ you can match the notification to the worker you meant to watch.
 A Rust process body returns `Ok(())` for normal completion. Use
 `Err(ProcessExit::shutdown())` for an orderly stop, or attach a detail when
 the observer needs to distinguish retirement from another planned shutdown.
-Here's a worker that waits for a retirement notice.
+Using the dependencies from [Start from Rust](../start/02-start-from-rust.md),
+put this worker and the observer below in `src/main.rs`. The worker waits
+for a retirement notice.
 
 ```rust
 use dreamvm::prelude::*;
@@ -50,15 +52,38 @@ fn shift_worker() -> Child {
             }
             Ok(())
         })
+        .registered(atom("shift_worker"))
     })
     .restart(RestartType::Transient)
 }
 ```
 
-From another Rust process, `let monitor = ctx.monitor(&worker_pid)?;` sets
-up the watch. Match `Delivery::Down { mref, reason, .. }` in its receive loop
-and compare `&mref` with `monitor.reference()`. Inspect `reason` for the whole
-tuple.
+The observer installs its monitor before asking the worker to retire. Run
+`cargo run` to check the reference and the full exit reason.
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start(VmConfig::new()).await?;
+    let node = vm.node();
+    node.spawn_supervisor(SupervisorSpec::new().child(shift_worker())).await?;
+    let pid = node.whereis("shift_worker").ok_or("worker missing")?.pid();
+    node.with_process(async |ctx| -> Result<(), Box<dyn std::error::Error>> {
+        let watch = ctx.monitor(&pid)?;
+        ctx.send(&pid, atom("retire"))?;
+        match ctx.recv_timeout::<Atom>(std::time::Duration::from_secs(2)).await? {
+            Delivery::Down { mref, reason, .. } if &mref == watch.reference() => {
+                let exit = reason.decode::<(Atom, Atom)>()?;
+                assert_eq!(exit, (atom("shutdown"), atom("retired")));
+            }
+            other => panic!("expected the worker's exit, got {other:?}"),
+        }
+        Ok(())
+    }).await??;
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+    Ok(())
+}
+```
 
 Try the same exit in an Erlang shell. This time the observer sends the
 reason to the worker using `exit/2` (the `/2` means it takes two arguments).
@@ -128,8 +153,9 @@ let supervisor = node.spawn_supervisor(tree).await?;
 ```
 
 For an Erlang application whose worker exports `shift_worker:start_link/0`,
-put the same policy in a supervisor module. The child spec gives OTP the
-worker's module, start function, and argument list.
+put the same policy in a supervisor module. `-behaviour(supervisor)` declares
+that the module implements the supervisor callbacks. The child spec tells
+OTP (Erlang's runtime and standard libraries) how to start the worker.
 
 ```erlang
 -module(shift_sup).
@@ -145,8 +171,8 @@ init([]) ->
     {ok, {Flags, [ChildSpec]}}.
 ```
 
-In Elixir, a `ShiftWorker` that uses `GenServer` already supplies a child
-specification. Override its restart policy and pass it to the supervisor
+In Elixir, a `ShiftWorker` that uses `GenServer`, the standard request/reply
+server process, already supplies a child specification. Override its restart policy and pass it to the supervisor
 with the same time window in seconds.
 
 ```elixir

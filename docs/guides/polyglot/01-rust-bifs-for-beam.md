@@ -8,8 +8,9 @@ and pattern-match on either the remaining capacity or an overweight parcel.
 
 If you're starting on the BEAM side, use the native crate in the
 [Erlang, Elixir, or Gleam starter](../start/03-start-from-beam.md).
-Add `mod parcel_bifs;` to `native/service/src/lib.rs` and put the Rust
-examples below in a new file beside it, `parcel_bifs.rs`. For a crate of
+Add `mod parcel_bifs;` to `native/service/src/lib.rs`. This declares a Rust
+module whose source file is `parcel_bifs.rs`. Create that file beside
+`lib.rs` and put the following definitions in it. For a crate of
 your own, the Cargo dependency is `dreamvm = "0.1"`.
 
 ```rust
@@ -43,15 +44,17 @@ starter's `dreamvm dev` shell.
 {:error, :overweight} = :parcel_math.remaining(10, 11)
 ```
 
-Both calls returned normally. The Rust `Result<T, E>` becomes an `ok` or
-`error` tuple because `CapacityError` derives `Encode`. Its unit variant
-becomes the atom `overweight`. A negative input raises `badarg` during
-decoding, before the weight calculation runs.
+Both calls returned normally. Rust's `pub enum` declares a public type
+with a choice of variants. `#[derive(...)]` generates trait implementations,
+including the encoder that turns `Overweight`, a unit variant (no fields),
+into the atom `overweight`, a symbolic name. DREAM wraps the Rust `Result`
+in an `ok` or `error` tuple. A negative input raises `badarg`, BEAM's
+invalid-argument error, before the weight calculation runs.
 
 ## Choose a byte representation and an exception
 
-Suppose a scanner sends a label as a binary, with the format version in its
-first byte. Older scanners send a list of byte integers. The `elixir` attribute
+Suppose a scanner sends a label as a binary (a byte buffer) with the format version
+in its first byte. Older scanners send a list of byte integers. The `elixir` attribute
 gives these functions the alias `MyApp.Native` in Elixir. Erlang uses its
 full module atom, quoted as `'Elixir.MyApp.Native'`.
 
@@ -85,14 +88,16 @@ returns `T` directly and failure raises an exception in the caller. An empty
 binary raises Erlang's `error:badarg`, which Elixir presents as `ArgumentError`.
 
 Use `Bytes` for a BEAM binary and `ByteList` for a proper list of integers
-from 0 through 255. A bare `Vec<u8>` in a BIF signature is rejected because
-the BEAM representation would be ambiguous.
+from 0 through 255 (the list ends in `[]`). A bare `Vec<u8>`, Rust's
+growable byte vector, leaves that choice ambiguous in a BIF signature.
 
 ## Move a long call off the scheduler
 
 A short calculation such as `remaining/2` runs on the BEAM scheduler thread.
-If scanning a whole label batch could keep that thread busy, use a dirty
-CPU worker. Here the Rust function counts newline bytes in an owned binary.
+For a whole batch, `dirty_cpu` moves the computation to a dedicated pool
+of OS threads outside the cooperative BEAM schedulers. The worker takes
+owned bytes, moved or copied out of the caller's heap, and returns a
+`usize`, Rust's unsigned type for lengths and indexes.
 
 ```rust
 #[bif(module = "parcel_math", schedule = "dirty_cpu")]
@@ -110,13 +115,12 @@ pub fn line_breaks(batch: Bytes) -> usize {
 ```
 
 The caller waits for the count while other processes can use its scheduler.
-Use `schedule = "dirty_io"` for bounded blocking I/O such as a file read.
-Both dirty schedules take owned inputs so the worker can retain them until
-the call finishes.
+Use `schedule = "dirty_io"` to send bounded blocking I/O, such as a file
+read, to its own OS thread pool.
 
 ## Inspect a raw term and test its failure
 
-Use a raw BIF when the original term matters. Here `field_count/1` reads a
+Use a raw BIF when you need the original term (any BEAM value). Here `field_count/1` reads a
 map's size without decoding its keys or values. If a caller passes anything
 else, the exception names the exact value it received.
 
@@ -143,9 +147,12 @@ pub fn field_count<'call>(
 1 = :fast.field_count(%{weight: 3})
 ```
 
-The slice holds all the arguments, so a raw declaration gives the arity
-explicitly. The lifetime `'call` ties the values to this invocation.
-To check that the error carries its input, put this test beside the BIF.
+The `&[...]` parameter borrows a slice of the arguments. The `&mut`
+parameter gives the function a mutable reference to the environment so
+it can encode the result. The lifetime `'call` ties these values to this
+invocation, and `?` returns early on error. To check the exception's value,
+put this test beside the BIF. The Rust type hint `::<i64>` tells the
+harness to decode a signed 64-bit integer.
 
 ```rust
 #[test]

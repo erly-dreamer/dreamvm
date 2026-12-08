@@ -45,7 +45,7 @@ while let Some(delivery) = ctx.recv::<FetchDocument>().await {
 During the download other actors can run. This fetcher handles its next
 message only when the download and reply finish. A cast or info send arrives
 as a different `Delivery` variant. Each receive removes the head of the
-mailbox, including a `Delivery::Foreign` that preserves an unexpected term.
+mailbox, including a `Delivery::Foreign` that preserves an unexpected term (any BEAM value).
 This call-only fetcher ignores other deliveries. Match those variants too
 if your worker needs to keep or forward them.
 
@@ -59,6 +59,10 @@ use dreamvm::prelude::*;
 let config = VmConfig::new().thread_ceiling(1);
 let vm = Vm::start_blocking(config)?;
 ```
+
+Use `*_blocking` on ordinary threads. Inside `#[tokio::main]` or
+`#[tokio::test]`, use `Vm::start(config).await?` and the other
+[async methods](../start/04-troubleshooting.md#a-_blocking-call-panics-in-tokiotest).
 
 The [hasher](../../../examples/03-rust-process-homes/src/blocking_hasher.rs)
 holds that permit for its lifetime, even between jobs. While hashing the
@@ -92,9 +96,10 @@ async fn check_identity(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The assertion compares two views of the same running process, so BEAM code
-called this way also sees its mailbox and process dictionary. The temporary
+called this way also sees its mailbox and process dictionary, a per-process
+key-value store. Think of thread-local storage scoped to the actor. The temporary
 process exits when the body returns. In `ctx.apply::<Resp>`, `Resp` is the
-Rust reply type. The last parameter implements `EvalArgs`. Use `()` for
+Rust reply type. For the arguments, use `()` for
 no arguments, `(value,)` for one argument, and `((x, y),)` for one tuple.
 
 From the repository root, run the pipeline to see why the coordinator keeps

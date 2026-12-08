@@ -7,11 +7,13 @@ fire-and-forget cast, and use a `ReplyTo` when the answer has to wait.
 
 ## Call the price desk
 
-A process owns its state and handles one mailbox message at a time. Erlang
-and Elixir clients can talk to the Rust actor using their usual server APIs.
-These calls run inside the application hosting the registered name
-`book_prices`. For an existing BEAM application, follow the
-[Erlang integration guide](../erlang-with-rust.md) or the
+A process owns its state and handles one mailbox message at a time.
+Erlang's `gen_server` and Elixir's `GenServer` are the standard BEAM
+interfaces for a request/reply server process. Both can call
+the Rust desk by its registered name, the atom `book_prices` (Elixir's
+`:book_prices`). An atom is an interned symbolic name. Run the calls on the
+node hosting that desk. For an existing BEAM application, follow the
+[Erlang integration guide](../polyglot/05-erlang-and-gleam-with-rust.md) or the
 [mixed Elixir and Rust example](../../../examples/06-rust-and-elixir-services/README.md).
 Either client can set the unit price to 250 cents and ask for three books.
 
@@ -41,9 +43,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 Put the next three Rust blocks in `src/main.rs`. A `TypedGenServer` is a
-server whose Rust types describe the messages it accepts. The tuple forms
-below give BEAM callers the tags and fields they used above. Only the call
-declares a reply type.
+server whose Rust types describe the messages it accepts. On a Rust tuple
+struct, `Encode` turns the type name into a snake_case atom and appends the
+fields in order. That's why `Quote(3)` reaches Erlang as `{quote, 3}` and
+Elixir as `{:quote, 3}`.
 
 ```rust
 use dreamvm::prelude::*;
@@ -61,9 +64,11 @@ struct PriceDesk {
 }
 ```
 
-Each handler borrows this desk's state for one turn. Another desk would own
-a different price, and only this one's handler can change its `cents` field.
-`NoMessage` marks the unused info channel for ordinary, unwrapped messages.
+Each handler borrows the desk's state for one turn. `Calls` describes
+requests that expect a reply, `Cast` describes fire-and-forget updates,
+and `Info` describes unwrapped messages such as a monitor notification
+when a watched process exits.
+This desk uses `NoMessage` for `Info` because it only handles prices.
 
 ```rust
 impl TypedGenServer for PriceDesk {
@@ -122,9 +127,10 @@ from the process that handled the cast. By the time you print the quote,
 while `quote?` checks the work done inside it. A separate shell has its
 own node and name registry.
 
-To try the Erlang client in this same program, use `VmConfig::with_otp()?`
-with Erlang installed. Replace the final `Ok(...)` in `quote_books` with
-these lines to call the standard library's `gen_server:call/2` (two arguments).
+To try the Erlang client in this program, install OTP (Erlang's runtime
+and standard libraries) and pass `VmConfig::with_otp()?` to `Vm::run`.
+Replace the final `Ok(...)` in `quote_books` with these lines to call the
+standard library's `gen_server:call/2` (two arguments).
 
 ```rust
 let args = (atom("book_prices"), Quote(3));
@@ -143,8 +149,18 @@ task fetching the price. Returning `NoReply` frees the desk to take the next
 message while the supplier is still working.
 
 The synchronous handler runs on a VM scheduler. To launch the lookup on
-your application's Tokio runtime, add a `tasks: tokio::runtime::Handle` field
-to `PriceDesk`. Capture the handle in `quote_books` when you build the spec.
+your application's Tokio runtime, replace the original desk definition
+with one that holds a handle to that runtime.
+
+```rust
+struct PriceDesk {
+    cents: u32,
+    tasks: tokio::runtime::Handle,
+}
+```
+
+Inside `quote_books`, replace the `let desk = ...;` statement with these
+lines so that each new desk gets a handle.
 
 ```rust
 let tasks = tokio::runtime::Handle::current();
@@ -155,9 +171,25 @@ let desk = ServiceSpec::typed(move || PriceDesk {
 .registered(atom("book_prices"));
 ```
 
-This helper takes the saved handle and a future that will produce the quote.
+Replace the original `impl HandleCall<Quote> for PriceDesk` with this block
+and its helper. The task yields once in place of waiting on a real supplier,
+so you can run it with the same dependencies.
 
 ```rust
+impl HandleCall<Quote> for PriceDesk {
+    fn handle_call(
+        &mut self,
+        qty: Quote,
+        ctx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        let unit_price = self.cents;
+        reply_when_ready(&self.tasks, ctx, async move {
+            tokio::task::yield_now().await;
+            u64::from(unit_price) * u64::from(qty.0)
+        })
+    }
+}
+
 fn reply_when_ready(
     tasks: &tokio::runtime::Handle,
     ctx: &mut ServiceContext<'_>,
@@ -175,12 +207,11 @@ fn reply_when_ready(
 }
 ```
 
-Once `handle_call` has the supplier's future, return
-`reply_when_ready(&self.tasks, ctx, quote)`. The task owns both the token and
-a handle to its originating VM. A different VM rejects the token with
-`SendError::ForeignReplyHandle`. If the caller
-times out, its reply address expires while the supplier's task can keep
-running. Retrying can therefore send the supplier a second request.
+Run `cargo run` again. The caller still receives 750 cents. This time the
+Tokio task sends the reply using the token it took from the handler.
+A different VM rejects the token with `SendError::ForeignReplyHandle`.
+If the caller times out, its reply address expires while the supplier's
+task can keep running. Retrying can send the supplier a second request.
 
 Try the [rate limiter](../../../examples/01-rust-rate-limiter/README.md) to
 see two independent actors spend and replenish their own credits. Continue

@@ -1,18 +1,17 @@
 # Call back on the same BEAM process
 
 Let a parcel handler pass a function to Rust that can read the handler's own
-process state. You'll call back into BEAM on the original PID, then reverse
-direction and give a BEAM list operation a Rust closure with a captured value.
+process state. You'll call back into BEAM on the original PID (process ID), then
+reverse direction and give a BEAM list operation a Rust closure with a captured value.
 
 ## Let the caller supply a function
 
-In an [Erlang or Elixir starter](../start/03-start-from-beam.md), put this BIF
-in a new `native/service/src/parcel_callbacks.rs` file and add
+In an [Erlang or Elixir starter](../start/03-start-from-beam.md), put this built-in function
+(BIF) in a new `native/service/src/parcel_callbacks.rs` file and add
 `mod parcel_callbacks;` to `native/service/src/lib.rs`. A *reentrant* BIF
 can enter BEAM code again before it returns. DREAM supplies the first Rust
-argument, a context for the process making the call. Its PID identifies
-that process throughout the VM. The BEAM caller supplies the weight and
-the callback.
+argument, a context for the process making the call. The BEAM caller supplies
+the weight and the callback.
 
 ```rust
 use dreamvm::bif::{BifAsyncCtx, BifCallError, bif};
@@ -32,9 +31,11 @@ pub async fn with_weight(
 ```
 
 Here `apply` calls a named export and `call_fun` invokes a function value.
-Both take `()` for zero arguments. `pdict_put` writes to the caller's
-process dictionary, a key-value store private to that PID. Try these in the
-development shell.
+Both take `()` for zero arguments. Rust's `::<Type>` syntax (the
+*turbofish*) specifies the result to decode. `pdict_put` writes to the
+caller's process dictionary, its private key-value store. Its `Option<T>`
+returns the previous entry as `Some(value)` or `None` if the key was
+absent. Try these in the development shell.
 
 ```erlang
 Me = self().
@@ -54,7 +55,7 @@ shell returned the very same value. All three steps used one process.
 
 An ordinary BEAM anonymous function can capture local variables. Receive it
 as an `OwnedTerm` so it can live across a Rust `.await`, then use `call_fun`
-with the arguments its arity requires. Returning a `BifCallError` with `?`
+with its arity (the number of arguments it accepts). Returning a `BifCallError` with `?`
 propagates an uncaught BEAM exception back to the caller.
 
 ## Pick where the Rust body runs
@@ -96,8 +97,8 @@ Use a thread when a synchronous Rust library needs to block an OS thread.
 ## Bound a request to another process
 
 Once dispatched, a same-PID `ctx.apply` runs to completion or exception
-while the caller lives. It shares the caller's mailbox, links, and process
-dictionary. Dropping a Rust wait doesn't give that BEAM call a deadline.
+while the caller lives. It shares the caller's mailbox, process
+dictionary, and links (connections that carry exit signals between processes). Dropping a Rust wait doesn't give that BEAM call a deadline.
 If a separate server owns the scale reading, bound the wait for its reply
 with `ctx.call`.
 
@@ -119,8 +120,9 @@ pub async fn read_scale(
 }
 ```
 
-The request is an ordinary `gen_server` call. For a server whose state is
-its current nonnegative weight, the matching callback in each language is:
+The request goes to a `gen_server`, the standard BEAM request/reply server.
+When the server keeps its current weight as a nonnegative integer, its
+callback can return that value directly.
 
 ```erlang
 handle_call(weight, _From, Weight) ->
@@ -140,8 +142,10 @@ a `Node` and needs to bound execution of a function in a fresh process, use
 ## Give BEAM a captured Rust closure
 
 Sometimes the collection belongs to BEAM and the per-item calculation belongs
-to Rust. On a node configured with OTP, turn a Rust closure into a BEAM
-function value with `node.fun`, then pass it to the standard list module.
+to Rust. Here the Rust host starts a VM with `Vm::start` and gets its
+`Node` from `vm.node()`, as in [Call BEAM from a Rust application](03-calling-beam-from-rust.md).
+Configure it with OTP (Erlang's runtime and standard libraries) to use the
+standard list module. Then pass that module a function created with `node.fun`.
 
 ```rust
 use dreamvm::prelude::*;
@@ -156,6 +160,12 @@ async fn add_tare(node: &Node, tare: i64) -> Result<Vec<i64>, Box<dyn std::error
     Ok(weights)
 }
 ```
+
+In `move |(net,): (i64,)|`, `move` captures the tare by value and the
+trailing comma forms a one-element tuple for the callback argument.
+`vec![...]` builds a Rust vector of weights. The return type uses
+`Box<dyn std::error::Error>` as a catch-all for errors from creating or
+calling the function.
 
 Calling `add_tare(node, 3).await` yields `[13, 23]`. The unary function
 carries the tare weight with it, so BEAM can apply the same adjustment to

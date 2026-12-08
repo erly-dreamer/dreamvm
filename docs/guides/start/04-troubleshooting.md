@@ -4,6 +4,13 @@ Match a failing test, BEAM call, or CLI command to its symptom below. Each
 fix gives you a way to check the runtime, the value, or the project setting
 involved before you change application code.
 
+| BEAM & CLI | Rust host SDK |
+| --- | --- |
+| [Unknown config key or missing manifest](#the-cli-reports-an-unknown-key-or-a-missing-rust-manifest) | [Blocking call panics](#a-_blocking-call-panics-in-tokiotest) |
+| [Missing OTP (Erlang's runtime and standard libraries) or Elixir](#the-build-or-test-cant-find-otp-or-elixir) | [BEAM execution unavailable](#a-beam-call-returns-evalerrorunavailable) |
+| [Function not found](#a-beam-call-returns-evalerrorundef) | [Text reply fails to decode](#a-text-reply-fails-to-decode-as-rust-string) |
+| | [Reloaded code can't access a host extension](#reloaded-rust-code-returns-extensionerrorunsupportedindevreload) |
+
 ## A `*_blocking` call panics in `#[tokio::test]`
 
 Tokio's default test runtime uses one thread. Use the async SDK methods in
@@ -22,7 +29,8 @@ async fn vm_drains() -> Result<(), Box<dyn std::error::Error>> {
 
 If the test specifically exercises a blocking API, use an ordinary
 `#[test]`, or use `#[tokio::test(flavor = "multi_thread")]` with Tokio's
-`rt-multi-thread` feature. Inside a DREAM scheduler callback, use the API
+`rt-multi-thread` feature. In a DREAM scheduler callback, such as a
+synchronous `TypedGenServer` handler or a `#[bif]` function, use the API
 for that process context.
 
 ## A BEAM call returns `EvalError::Unavailable`
@@ -56,13 +64,14 @@ async fn load(node: &Node, bytes: &[u8]) -> Result<Atom, EvalError> {
 
 On an ordinary host thread, use `node.load_beam_bytes_blocking(bytes)?`.
 For a whole application, configure its library directories or runtime bundle
-as described in [Embedding DREAM](../embedding.md).
+as described in [Embedding DREAM](../../reference/rust-sdk/embedding.md).
 
 ## A text reply fails to decode as Rust `String`
 
-The same two letters can reach Rust as a list of integers or as a binary.
-Rust's `String` decoder expects a binary containing UTF-8. Check the returned
-value's shape in either shell.
+The same two letters can reach Rust as a list of integers or as a binary
+(a byte buffer). Rust's `String` decoder expects a binary containing UTF-8.
+Check the returned value's shape in either shell, `dreamvm erl` or
+`dreamvm iex`.
 
 ```erlang
 is_list("hi").          % true: list of code points
@@ -75,8 +84,10 @@ is_binary("hi")        # true: binary
 ```
 
 Both list forms contain the integers 104 and 105. Return the binary form
-for a Rust `String`, or decode as `Vec<u32>` when the interface calls for a
-charlist (a list of Unicode code points).
+for a Rust `String`. For a charlist (a list of Unicode code points), decode
+as `Vec<u32>`, a growable vector of unsigned 32-bit integers. In a call
+such as `node.eval::<Vec<u32>>(...)`, Rust's `::<T>` syntax tells DREAM
+which type to decode.
 
 ## The CLI reports an unknown key or a missing Rust manifest
 
@@ -104,15 +115,16 @@ retry the original command.
 
 ## Reloaded Rust code returns `ExtensionError::UnsupportedInDevReload`
 
-A function reloaded by `dreamvm dev` called `try_extension::<T>()` to
-borrow a host-owned value such as a connection pool. A newly compiled Rust
-type can have a different memory layout, so the host can't share that value
-with the reloaded function.
+If `try_extension::<T>()` returns `ExtensionError::UnsupportedInDevReload`,
+a reloaded function tried to borrow a host value such as a connection pool.
+A borrow is a temporary reference to a value without copying it. A rebuilt
+Rust type can have a different memory layout, so the host can't share that
+value with the reloaded function.
 
 Link the crate that uses the extension into the host executable, rebuild,
 and run that executable to exercise the lookup. If the rest of the code
 needs live reload, keep the extension access in the host and pass the result
-across the boundary as a message. The [reload guide](../dev-workflow-and-hot-reload.md)
+across the boundary as a message. The [reload guide](../polyglot/06-dev-reload-lints-and-specs.md)
 covers the service state you can carry across an edit.
 
 ## The build or test can't find OTP or Elixir

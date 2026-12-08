@@ -1,42 +1,73 @@
 # Reload a mixed project and check its boundaries
 
-Edit a Rust function and call it again from the same Elixir shell to see
+Edit a Rust function and call it again from the same Elixir or Erlang shell to see
 which version is running. Before you ship the change, check the Rust code
 for operations that can block a scheduler and the compiled BEAM modules
 for mismatched types and missing callbacks.
 
-## Watch a Rust edit reach IEx
+## Watch a Rust edit reach IEx or the Erlang shell
 
-On a Unix development machine with DREAM, Rust, OTP, and Elixir installed,
-start the [webhook application](../../../examples/07-rust-bifs-and-rustler-nifs/README.md)
-in a dev session from the DREAM checkout.
+You'll need DREAM, Rust, and OTP (Erlang's runtime and standard libraries)
+on a Unix development machine. Choose the shell you want to keep open.
+
+**Elixir.** From a clone of the DREAM repository, start the
+[webhook application](../../../examples/07-rust-bifs-and-rustler-nifs/README.md).
+Install Elixir for Mix, its build tool. In a Mix app, `dreamvm dev` opens
+IEx.
 
 ```sh
 cd examples/07-rust-bifs-and-rustler-nifs
 dreamvm dev
 ```
 
-DREAM builds the Rust libraries and opens IEx, Elixir's interactive shell.
-Save the current digest in a variable so you can compare it after the edit.
+Save the current digest in IEx, Elixir's interactive shell.
 
 ```elixir
 [before] = :webhook_fast_bif.digest_batch(["mug"])
 ```
 
-In `native/webhook_bifs/src/lib.rs`, change `hex::encode` to
-`hex::encode_upper` inside `digest_batch` and save. Once the terminal reports
-the reload, compare the two digests in that shell.
+**Erlang.** To try the same function with rebar3 (Erlang's build tool),
+start in the root of a DREAM clone. Create a new `webhook` app beside the
+clone and give it the example's Rust source and dependencies.
+
+```sh
+webhook_src="$PWD/examples/07-rust-bifs-and-rustler-nifs/native/webhook_bifs/src/lib.rs"
+cd ..
+rebar3 new app webhook
+cd webhook
+cargo new --lib native/webhook_bifs
+cp "$webhook_src" native/webhook_bifs/src/lib.rs
+cargo add --manifest-path native/webhook_bifs/Cargo.toml dreamvm@0.1 hex@0.4 hmac@0.12 sha2@0.10
+dreamvm init
+dreamvm dev
+```
+
+Save the digest in the Erlang shell.
+
+```erlang
+[Before] = webhook_fast_bif:digest_batch([<<"mug">>]).
+```
+
+**In either project**, open `native/webhook_bifs/src/lib.rs` in your editor
+and change `hex::encode` to `hex::encode_upper` inside `digest_batch`.
+Save the file. Once the terminal reports the reload, compare the two
+digests and inspect the loaded generation in the shell you kept open.
 
 ```elixir
 [updated] = :webhook_fast_bif.digest_batch(["mug"])
 updated == String.upcase(before) and updated != before
 # true
+DreamVM.code_info("webhook_bifs")
+```
+
+```erlang
+[Updated] = webhook_fast_bif:digest_batch([<<"mug">>]),
+true = (Updated =:= string:uppercase(Before) andalso Updated =/= Before).
+dreamvm:code_info(<<"webhook_bifs">>).
 ```
 
 The shell still holds the first digest, while the second call ran the new
-Rust code. You can inspect the loaded generation with
-`DreamVM.code_info("webhook_bifs")`, or `dreamvm:code_info(<<"webhook_bifs">>).`
-in Erlang. Restore `hex::encode` and save to get the lowercase result back.
+Rust code. Restore `hex::encode` and save to get the lowercase result back.
 
 Edits to the Mix project's Elixir source also reload in this session.
 `dreamvm dev` recognizes rebar3 and Gleam projects too. In a project where
@@ -46,10 +77,10 @@ its sources. Editing the host itself requires a new process.
 ## Describe what can survive a Rust reload
 
 A *leaf* is a Rust library the dev session can rebuild separately from the
-host executable. For a service in a leaf, derive
-`dreamvm::dev::ReloadableService` on its state and use the registered service
-name. For example, a quote cache can declare that its state has a BEAM
-encoding for migration by deriving the codecs alongside the layout metadata.
+host executable. Collect the service's state in a Rust `struct` (a record
+with named fields). Use `#[derive(...)]` to generate the implementations
+that encode, decode, and describe that state for migration. The service
+name must match the one you registered.
 
 ```rust
 use dreamvm::dev::ReloadableService;
@@ -72,9 +103,11 @@ that value back through the service after the edit.
 ### Handle a host extension lookup in a leaf
 
 A VM extension is a Rust value the host makes available by type, such as a
-connection pool. In an async, fiber, or thread BIF, `cx.try_extension::<T>()`
-tells you why a lookup didn't yield a value. The shorter
-`cx.extension::<T>()` returns `None` in each of these cases.
+connection pool. In an async, fiber (suspendable stack), or thread BIF
+(native built-in function), `cx.try_extension::<T>()` looks up the Rust
+type named by `::<T>`. In a `Result<Option<T>, ...>`, success can mean
+`Ok(Some(value))` for a registered handle or `Ok(None)` for a missing one. The shorter
+`cx.extension::<T>()` returns `None` in each case below.
 
 | Lookup result | What the caller can do |
 | --- | --- |
@@ -82,10 +115,9 @@ tells you why a lookup didn't yield a value. The shorter
 | `Err(ExtensionError::UnsupportedInDevReload)` | This call is in a separately loaded leaf. Pass the needed data as a BEAM argument, or link the code that uses the extension into the host. |
 | `Err(ExtensionError::VmStopped)` | The VM released its extensions. Let the operation end. |
 
-On success, `Ok(Some(value))` gives you a shared Rust handle. The error type
-is `dreamvm::embed::ExtensionError`. A rebuilt library and its host can give
-the same Rust type name different memory layouts, so the leaf can't borrow
-the host's value by type.
+The error type is `dreamvm::embed::ExtensionError`. A rebuilt library and
+its host can give the same Rust type different memory layouts, so a leaf
+can't borrow the host value (take a temporary reference without copying it).
 
 ### Hand a listening socket to the new host
 
@@ -156,7 +188,8 @@ that promises a binary give the checker a mismatch to report.
 | Implementation | `-behaviour(pricing).` | `@behaviour :pricing` |
 | Implementation's return type | `-spec quote(binary()) -> integer().` | `@spec quote(binary()) :: integer()` |
 
-The verifier also resolves remote types a spec names. To check a particular
-build, pass its compiled `ebin` directory to `dreamvm check --specs`. An
+The verifier resolves remote types by looking up types defined in another
+module. To check a particular build, pass its `ebin` directory (the folder
+containing the compiled `.beam` modules) to `dreamvm check --specs`. An
 explicit path skips compilation, so rebuild after editing a spec. Use a
 test call to check the actual value your Rust or BEAM function returns.
