@@ -1,11 +1,18 @@
-//! Process-independent Erlang Term Storage (ETS) for DREAM.
+//! **Internal DREAM runtime crate for Erlang Term Storage (ETS).**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
 //!
-//! [`CoreEtsRegistry`] owns a VM's named and anonymous ETS tables, access
-//! policies, owner-exit heir transfers, `safe_fixtable/2` anchors, pagination
-//! continuations, and compiled match specifications. Table rows live in
-//! `SPACE_DETACHED` slabs backed by `dreamvm-core-heap::ets_full` and accounted
-//! under `OriginAlloc<Ets>`, keeping storage independent of individual process
-//! heaps.
+//! A [`CoreEtsRegistry`] holds a VM's named and anonymous tables. Each
+//! [`CoreEtsTable`] stores rows outside the owning process's heap, so other
+//! processes can read or write them according to the table's [`AccessMode`].
+//! When the owner exits, the registry transfers the table to its heir if
+//! one is available, or removes it.
+//!
+//! [`TableType`] selects a set, ordered set, bag, or duplicate bag.
+//! [`TableId`] identifies a table and [`WriteConcurrency`] configures
+//! concurrent writes. The runtime binds the registry with [`bind_core_ets_registry`]
+//! and selects it for a call with [`with_active_core_ets_registry`].
+//! [`CORE_ETS_BIF_TABLE`] and [`CORE_ETS_COMPAT_BIF_TABLE`] expose the
+//! built-in functions that OTP's `ets` module calls.
 //!
 //! # Example
 //!
@@ -61,33 +68,6 @@
 //!     "the inserted row is found by key"
 //! );
 //! ```
-//!
-//! # Background: ETS for a Rust reader
-//!
-//! In BEAM applications, ETS provides concurrent in-memory key-value and bag
-//! tables (`set`, `ordered_set`, `bag`, and `duplicate_bag`) owned by a
-//! spawning process rather than stored inside a single actor's garbage-collected
-//! heap. A named table is addressed by an atom; an anonymous table is addressed
-//! by an opaque reference (`tid`). When the owning process exits, the table is
-//! either transferred to a configured `heir` process or removed from the
-//! directory immediately, reclaiming its storage once the last [`CoreEtsTable`]
-//! handle drops.
-//!
-//! # Main entry points
-//!
-//! - [`CoreEtsRegistry`] and [`CoreEtsTable`]: VM-wide table directory, access
-//!   checks, heir handoff, `give_away/3`, and `safe_fixtable/2`.
-//! - [`CORE_ETS_BIF_TABLE`] and [`CORE_ETS_COMPAT_BIF_TABLE`]: DREAM's direct
-//!   entrypoints and `#[bif]` compatibility wrappers for the `ets:*` surface
-//!   (`ets:new/2`, `insert/2`, `lookup/2`, `select/2`, `match_spec_compile/1`,
-//!   `info/1,2`), plus selected `ets:internal_*` and `erts_internal:*` helpers.
-//! - [`bind_core_ets_registry`] and [`with_active_core_ets_registry`]: bind a
-//!   VM's registry for BIF execution.
-//! - [`TableType`], [`AccessMode`], [`WriteConcurrency`], and [`TableId`]:
-//!   table configuration and identity types.
-//!
-//! See `docs/reference/otp-implementation-differences.md` for storage
-//! guarantees and ordering differences.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

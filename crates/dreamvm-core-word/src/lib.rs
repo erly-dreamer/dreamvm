@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-word`
+//! **Internal DREAM runtime crate for BEAM term representation.**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
 //!
-//! Canonical 64-bit tagged word (`RawWord`), 2-bit `SpaceId` (`Young`, `Old`, `Literal`,
-//! `Detached`), `HeaderWord` (`HeaderSubtag` `0x0`, `0x2..=0xF`, `ERR_SENTINEL_TAG = 0x7D`),
-//! `TAG_FORWARD` (`0b110`), `TAG_OVERFLOW` (`0b111`), invariant `'turn`-branded `BrandWord`,
-//! remote-node `NodeIdentityTable`, and `erly-symbols` identity conversions.
+//! A [`RawWord`] holds an immediate value, such as a small integer, or
+//! identifies a heap object by its [`SpaceId`] and word offset. A
+//! [`HeaderWord`] describes a boxed object's layout. A [`BrandWord`] ties
+//! a word to the execution turn in which the runtime can use it.
+//!
+//! [`AtomTable`] interns Erlang atom names, and [`NodeIdentityTable`] maps
+//! remote node names and creation numbers to compact identifiers.
 
 use core::cmp::Ordering;
 use core::marker::PhantomData;

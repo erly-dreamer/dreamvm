@@ -1,15 +1,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Erlang External Term Format (ETF, version `131`) wire encoding and decoding
-//! directly on `dreamvm-core-heap` and `dreamvm-core-word`.
+//! **Internal DREAM runtime crate for Erlang External Term Format (ETF).**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
 //!
-//! [`term_to_binary`] and [`binary_to_term_to_heap_with_opts`] translate
-//! between live or detached `RawWord` heaps and version-131 ETF byte streams
-//! without allocating an intermediate AST. Optional zlib compression (`tag 80`),
-//! `LOCAL_EXT` (`tag 121`) lookup2 block hashing, safe atom/pid/port/reference
-//! admission, `used` byte-offset reporting, and `erts_internal:term_to_string/2`
-//! size bounds are supported directly on the wire codec.
+//! [`term_to_binary`] encodes a VM term as ETF version 131 bytes.
+//! [`binary_to_term_to_heap_with_opts`] decodes those bytes directly into a
+//! process heap. [`CoreTermToBinaryOpts`] controls compression and the ETF
+//! minor version. [`CoreBinaryToTermOpts`] configures safe decoding, and
+//! [`CoreDecodedTerm`] reports the root term and the number of bytes consumed.
 //!
 //! # Example
 //!

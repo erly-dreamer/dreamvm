@@ -1,40 +1,18 @@
-//! Track live requested heap bytes by allocation origin.
+//! **Internal DREAM runtime crate for allocation accounting.**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
 //!
-//! DREAM uses origin accounts for native actor allocation diagnostics.
-//! Embedders can also opt in to per-VM category snapshots. DREAM's
-//! `erlang:memory/0,1` reads the runtime's heap, process, and atom metrics
-//! separately from these snapshots.
+//! [`Allocator`] tracks the requested size of each live allocation made in
+//! an accounting scope. Freeing the block releases the charge from its
+//! original account, even on another thread. [`AccountingContext::enter`]
+//! and [`AccountingContext::with_scope`] select the account for new allocations.
+//! Allocator-aware containers can use [`capture_allocator`] to obtain an
+//! [`OriginAllocator`] for the current scope.
 //!
-//! # The model
-//!
-//! - An **account** is a counter of live requested bytes. [`VmAccounting`]
-//!   owns one account per [`AllocationCategory`].
-//! - A **scope** is the account that new allocations on the current thread
-//!   are charged to. [`AccountingContext::enter`] and
-//!   [`AccountingContext::with_scope`] set it and restore the previous scope
-//!   when they end. Allocations made with no scope set are host allocations
-//!   and are not counted.
-//! - [`Allocator`] wraps the process's real allocator and is installed as the
-//!   global allocator (the `dreamvm` CLI does this). When it allocates inside a
-//!   scope, it charges that scope's account and finds the block's origin again
-//!   when the block is freed, on any thread, whatever scope is active then. A
-//!   jemalloc backend (feature `jemalloc` on 64-bit Unix) can place blocks in
-//!   per-origin arenas on opted-in threads, so placed blocks skip the address
-//!   index and its shard locks. The other global paths use the index.
-//! - [`OriginAllocator`] is an allocator handle for allocator-aware
-//!   containers. After [`Allocator::observe_global`] confirms the installed
-//!   wrapper, a handle captures an active owned account when available and
-//!   charges it directly. When placement is unavailable it allocates directly
-//!   through the backend. A handle created before observation uses the ordinary
-//!   global allocator. See [`capture_allocator`] for raw scopes.
-//! - [`VmAccounting::snapshot`] reports the category totals. It refuses until
-//!   the embedder calls [`VmAccounting::certify_complete_contexts`], promising
-//!   that every allocating VM context enters a scope, with the
-//!   [`GlobalObservation`] that `observe_global` returns.
-//!
-//! Counting is exact: each allocation's requested size is charged once, and
-//! released once when it is freed. Sharing an existing allocation adds no
-//! charge. A copy that allocates its own storage is charged for that storage.
+//! [`VmAccounting`] keeps one account per [`AllocationCategory`]. To enable
+//! [`VmAccounting::snapshot`], the host obtains a [`GlobalObservation`] from
+//! [`Allocator::observe_global`] and calls [`VmAccounting::certify_complete_contexts`]
+//! once all allocating VM contexts enter a scope. The Erlang `erlang:memory/0,1`
+//! functions read separate runtime metrics.
 #![deny(unsafe_code)]
 
 mod account;

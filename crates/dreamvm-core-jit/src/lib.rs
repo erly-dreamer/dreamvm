@@ -1,24 +1,17 @@
 #![deny(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-jit` (Layer 14)
+//! **Internal DREAM runtime crate for native execution of BEAM code.**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
 //!
-//! Composable Cranelift register-pinned Tier-1/Tier-2 JIT compiler, offline `.text` AOT object
-//! emitter, and W^X / linked-`.text` native artifact loader over `dreamvm-core-code`'s
-//! `BytecodeStream`:
-//! - Base runtime (`helpers`, `runtime`, `safe_aot_entry`, always built and selected via the
-//!   `aot-runtime` marker feature): linked native entry, scheduler turn execution, and artifact
-//!   publication without Cranelift, executable mappings for the linked-entry seam, or runtime
-//!   compilation.
-//! - `jit`: enables `compiler`, `perf_jit` (`perf-<pid>.map` + `jitdump`), and W^X `safe_loader`.
-//! - `aot-emit`: enables `compiler` IR lowering + `aot` (`cranelift-object` `.o` emission for
-//!   supported `x86` and `arm64` targets with `0` `memmap2` or `cranelift-native` host JIT
-//!   required).
+//! The `jit` feature enables the Cranelift just-in-time compiler. Its
+//! `JitEngine` caches compiled code for the runtime to execute on a process's
+//! turn. The `aot-emit` feature compiles code ahead of time into relocatable
+//! object files. Both features are enabled by default.
 //!
-//! Compiled modules expose code size and compiler diagnostics. Native invocation stays
-//! in the runtime drivers, which supply the actor and module context. The host MFA
-//! convenience drivers accept immediate arguments. Scheduled host calls can pass
-//! compound terms by materializing them in the receiving actor's heap.
+//! [`AotRuntimeEngine`] can execute a [`StaticNativeArtifact`] linked into
+//! the executable at build time. This path can run with only the `aot-runtime`
+//! feature and does not require a compiler at runtime.
 
 #[cfg(feature = "aot-emit")]
 pub mod aot;

@@ -1,5 +1,15 @@
-//! Native `prim_file`, `erl_prim_loader`, `file`, `prim_socket`, `prim_net`,
-//! `inet`, `gen_tcp`, `gen_udp`, `os_mon`, and Erlang port drivers for DREAM.
+//! **Internal DREAM runtime crate for file, network, and port I/O.**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
+//!
+//! The `fs` module implements file operations behind OTP's `prim_file` and
+//! `erl_prim_loader`. The `net` module supplies socket operations and the
+//! drivers used by `gen_tcp` and `gen_udp`. Erlang ports connect BEAM
+//! processes to resources such as child processes and file descriptors.
+//! The `port` module manages those connections, while `os_mon` reads host
+//! monitoring data.
+//!
+//! The default build enables the `fs`, `net`, `ports`, and `os-mon` Cargo
+//! features. Enabling `ports` also enables `net` for the network drivers.
 
 #![deny(unsafe_code)]
 

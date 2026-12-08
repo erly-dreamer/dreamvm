@@ -1,6 +1,14 @@
-//! Core `erlang`, `erts_internal`, `lists`, `maps`, `binary`, `unicode`,
-//! `math`, `code`, `os`, `re`, `zlib`, `atomics`, `prim_buffer`, `asn1`, and
-//! `jiffy` BIF implementations on `dreamvm-core-bif`.
+//! **Internal DREAM runtime crate for Erlang standard library built-in functions.**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
+//!
+//! The VM calls these Rust implementations for operations such as
+//! `lists:reverse/1`, `maps:merge/2`, and `binary:split/2`. For large inputs,
+//! [`yielding_lists`], [`yielding_maps`], and [`yielding_binary`] divide work
+//! across scheduler turns so other processes can run.
+//!
+//! [`decode_packet`] implements the packet framing used by
+//! `erlang:decode_packet/3` and the network driver. The default `asn1` and
+//! `json` features also enable native ASN.1 and JSON operations.
 
 #[macro_use]
 mod stateless;

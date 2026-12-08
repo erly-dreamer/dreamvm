@@ -1,45 +1,18 @@
 #![deny(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-heap` (Layer 11)
+//! **Internal DREAM runtime crate for process heaps and garbage collection.**<br>
+//! For the public Rust SDK, use [`dreamvm`](https://docs.rs/dreamvm) (`dreamvm = "0.1"`).
 //!
-//! Generational per-actor memory subsystem and core term engines. Public modules and the
-//! boundaries they own:
-//! - `origin_alloc`: this crate's sole audited `unsafe impl Allocator` seam
-//!   (`OriginAlloc<Processes>`, `OriginAlloc<Ets>`, `OriginAlloc<Code>`,
-//!   `OriginAlloc<Binary>`), delegating 1:1 to `std::alloc::Global`; the workspace-wide
-//!   allocation-origin provider lives one layer down in `dreamvm-alloc`.
-//! - `region` (`#[forbid(unsafe_code)]`): `RegionOwner`, `TurnRead<'a, 'turn>`, `HeapMut<'a>`,
-//!   `OffHeapBinTable`, `bin_vheap`, `std::mem::DropGuard` transactional young allocation, and
-//!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
-//! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` with a shared keys tuple, chunked
-//!   atom lookup, and a single-slot `MapKeyIC`.
-//! - `hamt` (`#[forbid(unsafe_code)]`): Dual-bitmap 32-way CHAMP large-map trie (`datamap` +
-//!   `nodemap`, inline `(K, V)` pairs, zero `TAG_CONS` leaf cells) and `FlatMap(32) -> HAMT(33)`.
-//! - `portable_hash` (`#[forbid(unsafe_code)]`): `TurnReadHashSource` adapter onto
-//!   `erly-term-hash` (`erlang:phash2/1,2` and `erlang:phash/2`).
-//! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
-//!   4-word `SubBin` with zero-`unsafe` sub-binary windowing.
-//! - `bs_create` (`#[forbid(unsafe_code)]`): multi-segment bit-syntax construction.
-//! - `bs_match` (`#[forbid(unsafe_code)]`): 4-word inline `HDR_MATCH_CTX` (`0` `ColdSlot`s).
-//! - `bigint` (`#[forbid(unsafe_code)]`): normalized inline `HDR_BIG_INT` arithmetic.
-//! - `compare` / `term_cmp` (`#[forbid(unsafe_code)]`): BEAM total and exact term comparison.
-//! - `term_size` / `term_printer` (`#[forbid(unsafe_code)]`): physical word sizing and printing.
-//! - `etf_wire` (`#[forbid(unsafe_code)]`): zero-AST streaming ETF v131 encode/decode.
-//! - `clock` (`#[forbid(unsafe_code)]`): VM monotonic/unique/`now` sequences plus per-isolate
-//!   `ClockEntropyRealm` clock and entropy policy.
-//! - `quota` (`#[forbid(unsafe_code)]`): per-isolate memory quota accounting.
-//! - `cold_resources` (`#[forbid(unsafe_code)]`): cold-handle custody, byte-pin slabs, and
-//!   resource destructors.
-//! - `ets` (`#[forbid(unsafe_code)]`): per-VM `EtsRegistry` identity handle that `dreamvm-ets` re-hosts.
-//! - `ets_full` (`#[forbid(unsafe_code)]`): `128 B` cache-aligned lock-striped `DbTableHash` (`Set`,
-//!   `Bag`, `DuplicateBag`) with inline scalar keys, `64`-stripe `decentralized_counters`, and
-//!   contention-adapting `DbTableCATree` (`OrderedSet`) under `OriginAlloc<Ets>`.
-//! - `match_spec` (`#[forbid(unsafe_code)]`): compiled match specifications and their JIT hook.
-//! - `grain_snap` (`#[forbid(unsafe_code)]`): `DREAM_GRAIN_SNAP_V1` dual-lane grain snapshots.
-//! - `literal_pool` / `literal_release` / `persistent_term` / `app_env`
-//!   (`#[forbid(unsafe_code)]`): the global literal arena, its retirement collector,
-//!   the `persistent_term` table, and the `{App, Key}` fallback table.
+//! Each Erlang process has a generational heap managed by [`RegionOwner`].
+//! [`HeapMut`] allocates terms, while [`TurnRead`] reads them during an
+//! execution turn. [`literal_pool`] holds literals shared across processes.
+//!
+//! The [`binary`], [`flatmap`], and [`hamt`] modules implement binary and map
+//! storage. [`term_cmp`] orders terms according to Erlang's comparison rules,
+//! and [`etf_wire`] encodes and decodes heap terms in Erlang's external term
+//! format. [`origin_alloc`] attributes storage to runtime categories, and
+//! [`quota`] accounts for memory against an isolate's limits.
 
 #[allow(unsafe_code)]
 pub mod origin_alloc;
