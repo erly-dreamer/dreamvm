@@ -1,7 +1,12 @@
 # Production daemons and releases
 
-The [Parcel executable](01-single-binary-and-snapshots.md) has two useful
-ways to start. From the directory where you copied it, try them in turn.
+Run a packaged Erlang or Elixir application as a foreground service that
+systemd or Kubernetes can supervise. You'll give it a readiness probe to
+control when it receives traffic and a shutdown deadline so it can finish
+work when the service manager stops it.
+
+For the [single-file Parcel application](01-single-binary-and-snapshots.md),
+try these commands in turn from the directory where you copied it.
 
 ```sh
 ./parcel run
@@ -15,6 +20,23 @@ names `parcel` explicitly because a copied executable's daemon gets its
 start list from runtime configuration and repeatable `--start APP` options.
 It doesn't call Parcel's delivery function.
 
+**Already have a release directory?** For Elixir, follow the
+[Mix release and Phoenix steps](#serve-phoenix-assets-and-start-the-endpoint).
+For Erlang, if your `rebar.config` defines a release named `my_app`, build
+it from the project root and start it with the distribution CLI.
+
+```sh
+rebar3 as prod release
+release_dir="$PWD/_build/prod/rel/my_app"
+ERL_LIBS="$release_dir/lib" dreamvm daemon --release-root "$release_dir" \
+  --healthz-addr 127.0.0.1:9090
+```
+
+`--release-root` finds the release's boot script, `vm.args`, and `sys.config`.
+The boot script from rebar3 refers to applications under `$ROOT/lib`. Setting
+`ERL_LIBS` puts the libraries you shipped on DREAM's code path so it can start
+your application. You can use the same readiness probe with either release.
+
 ## See when the node is ready
 
 Leave the daemon running and open a second terminal on the same host.
@@ -24,7 +46,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/healthz
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/readyz
 ```
 
-Once Parcel has started, both requests should print `200`. They answer
+Once your application has started, both requests should print `200`. They answer
 different questions during boot. As soon as the probe listener is serving,
 `/healthz` can answer `200`, while `/readyz` answers `503` until OTP has
 finished booting and the requested applications have started. If the probe
@@ -129,14 +151,19 @@ the fingerprinted file that the page names, even on a host with no asset
 toolchain.
 
 For a single executable, supply the endpoint's production settings at
-startup, for example with an OTP `sys.config` containing the application's
-endpoint configuration. In that file, Erlang's `{server, true}` is the
-equivalent of Elixir's `server: true`. Supply the HTTP bind address, port,
-secret key base, and any database settings your application needs.
-An ordinary assembled Mix project carries the application archives. Booting
-a Mix release tree also runs the release's configuration providers, including
-the usual `config/runtime.exs` that reads `PHX_SERVER`. Setting that variable
-alone on a copied binary only helps if startup code actually reads it.
+startup. In an Erlang `sys.config`, put `{server, true}` in the options for
+the Phoenix endpoint. This example shows where the setting goes for
+`MyAppWeb.Endpoint`.
+
+```erlang
+[{my_app, [{'Elixir.MyAppWeb.Endpoint', [{server, true}]}]}].
+```
+
+In Elixir the same setting is `config :my_app, MyAppWeb.Endpoint, server: true`.
+Add the server option to your existing endpoint configuration so the HTTP
+bind address, port, and secret key base stay in effect. Supply any database
+settings your application needs, then pass the completed `sys.config` to the
+copied binary.
 
 ```sh
 ./build/my_app daemon --start my_app \
@@ -155,9 +182,11 @@ PHX_SERVER=true dreamvm daemon --release-root _build/prod/rel/my_app \
   --healthz-addr 127.0.0.1:9090
 ```
 
-The release supplies its boot script, `vm.args`, and `sys.config`. With
-the generated Phoenix runtime configuration, `PHX_SERVER=true` enables
-the endpoint. Once `/readyz` succeeds, fetch a real application route and
+The Mix release supplies its boot script, `vm.args`, and `sys.config`.
+Its configuration provider runs `config/runtime.exs`, where the generated
+Phoenix code reads `PHX_SERVER` and enables the endpoint. A copied binary
+only responds to `PHX_SERVER=true` if its startup code reads that variable.
+Once `/readyz` succeeds, fetch a real application route and
 one fingerprinted asset it references on the HTTP port you've configured.
 That checks routing and packaging together. The
 [Mix release reference](../../reference/operations/mix-releases.md) explains
@@ -194,9 +223,12 @@ units can wait for application startup. With the default signal handling,
 supervision trees shut down. During teardown DREAM clears readiness and sends
 `STOPPING=1`. A `SIGTERM` during boot cancels startup.
 
-Here `--shutdown-time 10000` gives OTP ten seconds before it forces the
-remaining processes to stop. Zero means an unbounded drain. Set the service
-manager's deadline longer so there's time to finish and exit. For a web
+Here `--shutdown-time 10000` gives OTP ten seconds to drain before it forces
+the remaining processes to stop. An explicit `--shutdown-time 0` allows an
+unbounded drain. If you omit the option, OTP uses `-shutdown_time` from the
+launch arguments when present and otherwise waits indefinitely. In a release's
+`vm.args`, OTP's own `-shutdown_time 0` starts an immediate timer. The unit's
+15-second stop deadline leaves time for the VM to finish and exit. For a web
 service, take the instance out of traffic and let its HTTP server finish
 in-flight requests within that budget. Try a stop under load with a request
 whose completion you can observe.

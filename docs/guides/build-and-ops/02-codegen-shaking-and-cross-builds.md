@@ -1,9 +1,9 @@
 # Code generation, tree-shaking, and cross-builds
 
-Parcel's `.beam` files contain portable instructions. The executable that
-runs them belongs to a particular operating system and CPU. That gives you
-two independent choices when you ship a service. You can decide when to
-compile functions to native code and which modules to carry to the target.
+Build a Parcel executable for the CPU and operating system where you'll
+deploy it. You'll compare just-in-time and ahead-of-time builds, keep
+handlers that only production configuration names, and run the smaller
+binary on its target.
 
 Try the following builds from the [Parcel project](01-single-binary-and-snapshots.md).
 If your entry point is a Rust `main`, you can also
@@ -31,7 +31,7 @@ rest.
 | `--codegen aot-only` | Link ahead-of-time code and omit the runtime JIT. Use this when the target restricts executable memory allocation. |
 | `--codegen aot-closed` | Allow direct native calls between modules in a fixed release. Rebuild and replace the executable when those modules change. |
 
-For an interpreter-only comparison on the Elixir-only Parcel project, add
+For an interpreter-only comparison on Parcel, add
 this profile to `dreamvm.toml`. Here `codegen = "jit"` skips ahead-of-time
 compilation, while the explicit feature list leaves the runtime compiler out
 of the binary. The interpreter is part of `beam-std`.
@@ -56,11 +56,12 @@ that both binaries can run. `--profile` selects DREAM settings (normally
 
 ## Keep a module that only production calls
 
-Suppose Parcel chooses a carrier adapter from a configuration file and calls
-`apply(module, :deliver, [parcel])`. With Erlang's `apply/3`, the caller
-supplies the module, function name, and argument list at runtime.
-If the carrier name exists only in deployment configuration, a build cannot
-follow that reference by reading Parcel's compiled code.
+Suppose Parcel chooses a delivery handler from a configuration file.
+In Erlang, `apply(Module, deliver, [Parcel])` calls that handler. In
+Elixir, the same call is `apply(module, :deliver, [parcel])`. Both pass the
+module, function name, and argument list at runtime, so the build can't
+tell which handler you'll need from a name that exists only in deployment
+configuration.
 
 Tree-shaking starts with roots such as the entry module, application start
 callbacks, and the applications in `start_apps`. It follows imports and
@@ -72,12 +73,13 @@ give the build another starting point.
 ```toml
 [build]
 shake = "modules"
-keep_modules = ["Elixir.Parcel.Carriers.*", "postal_adapter"]
+keep_modules = ["Elixir.MyApp.Handlers.*", "my_app_handler_*"]
 ```
 
-The trailing `*` keeps modules with that prefix. The second entry keeps one
-Erlang module by its exact name. Replace them with modules your application
-actually ships. DREAM follows their references too.
+The first prefix keeps Elixir modules such as `MyApp.Handlers.Postal` under
+their compiled names. The second keeps Erlang modules such as
+`my_app_handler_postal`. Use the prefixes your application ships, or name
+an individual module exactly. DREAM also follows its references.
 
 ```sh
 dreamvm build --shake none --output build/parcel-full
@@ -108,10 +110,9 @@ dreamvm build --target x86_64-unknown-linux-musl --output build/parcel-linux-mus
 
 `rustup target add` supplies Rust's target libraries. Install a linker and
 any C compiler, target libraries, or SDK your native dependencies need, and
-configure Cargo to use them. Mix still runs on the build machine. Native AOT
-object emission supports x86-64 and AArch64. A triple that Cargo recognizes
-alone doesn't establish that an application and all its dependencies support
-that target.
+configure Cargo to use them. Mix or rebar3 still runs on the build machine.
+Native AOT object emission supports x86-64 and AArch64. Check that the
+application and each native dependency support your chosen target.
 
 To keep a choice for Linux musl builds, add an overlay to the manifest. This
 one selects the system allocator for that target family.
@@ -166,8 +167,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Now let `src/main.rs` embed that archive and call the rule in a script
-sandbox. The one-element Rust tuple supplies the single Erlang argument.
+If you already have a project under `beam/parcel_rules/`, replace the
+`ErlangApp` call inside `main` with the builder for that project's tool.
+For a rebar3 application, put the same `fee.erl` in its `src/` directory.
+If it's a fresh project, create its asset directory with
+`mkdir -p beam/parcel_rules/priv` so rebar3's build has a valid `priv/` link.
+Point `RebarApp` at the directory containing `rebar.config`.
+
+```rust
+dreamvm_build::RebarApp::new("beam/parcel_rules")
+    .name("parcel_rules")
+    .pack_to_out_dir("parcel_rules.zip")?;
+```
+
+For a Mix application named `:parcel_rules` at version `0.1.0`, save the
+equivalent rule in its `lib/fee.ex`.
+
+```elixir
+defmodule Fee do
+  def total(items), do: 2 * items
+end
+```
+
+Point `MixApp` at the directory containing `mix.exs`. Both builders write
+the same archive filename, so the Rust embedding step works for either one.
+
+```rust
+dreamvm_build::MixApp::new("parcel_rules", "0.1.0")
+    .project_dir("beam/parcel_rules")
+    .pack_to_out_dir("parcel_rules.zip")?;
+```
+
+Let `src/main.rs` embed the archive and call the rule in a script sandbox.
+Use `"fee"` for the Erlang module or `"Elixir.Fee"` for the compiled Elixir
+module. The one-element Rust tuple supplies the single argument.
 
 ```rust
 use dreamvm::sandbox::ScriptSandbox;
@@ -181,11 +214,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`cargo run` should print `6`. Change the rate in `fee.erl` and run it
-again. Cargo reruns the build script, so the value you see comes from the
-new Erlang code inside your Rust executable. For larger projects,
-`RebarApp`, `GleamApp`, and `MixApp` package applications built with their
-own tools. The [tenant rules example](../../../examples/05-sandboxed-tenant-rules/README.md)
+`cargo run` should print `6`, the fee for three items. Change the rate in
+`fee.erl` or `fee.ex` and run it again. Cargo reruns the build script, so
+the fee now comes from the updated rule inside your Rust executable.
+For a Gleam project, `GleamApp` packages the compiled application as well.
+The [tenant rules example](../../../examples/05-sandboxed-tenant-rules/README.md)
 shows the same handoff with multiple modules.
 
 For a CLI-assembled service, you can now take the binary you tested on its

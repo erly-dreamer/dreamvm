@@ -1,20 +1,19 @@
 # Single binaries and boot snapshots
 
-If you deploy Elixir with `mix release`, you're used to copying a directory
-tree that holds your application, its libraries, and the Erlang runtime. If
-you deploy a Rust command with `cargo build --release`, you're used to
-picking up an executable. With `dreamvm build`, you can pick up an Elixir
-application the same way, even when it has templates to read or Rust
-services to start.
+Use `dreamvm build` to ship an Elixir or Erlang application and its data
+files as one executable. You'll run Parcel from an empty directory to check
+that it can read its bundled message, then measure how a boot snapshot
+changes startup time and file size.
 
-Let's give a small Mix application called Parcel a message to carry. You'll
-copy just the executable into an empty directory and ask it to deliver that
-message. On the build machine you'll need Mix, the Rust toolchain, and the
+Choose Mix for Elixir or rebar3 for Erlang. On the build machine you'll
+need Erlang/OTP, your chosen project tool, the Rust toolchain, and the
 distribution CLI from the [DREAM installation guide](../install.md).
-Cargo links the native executable even when all your code is Elixir. A
+Cargo links the native executable even when all your code runs on the BEAM. A
 compatible target host can run it without installing those tools.
 
 ## Give Parcel something to deliver
+
+**Elixir (Mix).** Create the application and its message file.
 
 ```sh
 mix new parcel
@@ -60,7 +59,50 @@ snapshot = true
 When you ask the executable to `run`, it starts `parcel` and its OTP
 dependencies, then calls `Parcel.Delivery.run()`. The manifest uses the
 compiled module name, `Elixir.Parcel.Delivery`, and `/0` means the function
-takes no arguments. Build it and take it out of the project directory.
+takes no arguments.
+
+**Erlang (rebar3).** For the same delivery in Erlang, start from a separate
+directory and create an OTP application with its own message file.
+
+```sh
+rebar3 new app parcel
+cd parcel
+mkdir -p priv
+printf 'Delivered by Parcel.\n' > priv/message.txt
+```
+
+Save the entry function in `src/parcel.erl`. Like the Elixir function, it
+looks up the application's `priv/` directory by name.
+
+```erlang
+-module(parcel).
+-export([deliver/0]).
+
+deliver() ->
+    Path = filename:join(code:priv_dir(parcel), "message.txt"),
+    {ok, Message} = file:read_file(Path),
+    io:put_chars(Message).
+```
+
+Save this `dreamvm.toml` beside `rebar.config`. The `entry` belongs to the
+project, and the `beam_projects` table tells DREAM to compile it with rebar3.
+
+```toml
+[project]
+name = "parcel"
+runtime = "otp"
+start_apps = ["parcel"]
+entry = "parcel:deliver/0"
+
+[[project.beam_projects]]
+kind = "rebar3"
+
+[build]
+snapshot = true
+```
+
+**Build either version.** From the project directory, copy the executable
+to a fresh directory and ask it to deliver the message.
 
 ```sh
 dreamvm build
@@ -74,10 +116,10 @@ Delivered by Parcel.
 ```
 
 The only file you put in that directory was `parcel`, yet it found the message
-you wrote before the build. The same `File.read!` call you use during
-development read it straight from the embedded archive. You can ship a whole
-directory of templates this way and keep files that change, such as uploads,
-in writable storage on the host.
+you wrote before the build. The application's ordinary file read found the
+copy in the embedded archive. You can ship a whole directory of templates
+this way and keep files that change, such as uploads, in writable storage
+on the host.
 
 ## What travels in the executable
 
@@ -100,8 +142,8 @@ files separately from the executable you copied.
 
 ## What the boot snapshot saves
 
-The archive gives Parcel its files. Before it can call `run/0`, the VM also
-needs to turn compiled `.beam` modules into instructions it can execute.
+The archive gives Parcel its files. Before it can call the entry function,
+the VM also needs to turn compiled `.beam` modules into instructions it can execute.
 A **boot snapshot** lets each instance reuse module preparation that DREAM
 did once on the build machine. It carries prepared instructions, constants,
 and boot heap data in read-only pages that the operating system can share
