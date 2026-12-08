@@ -1,0 +1,42 @@
+error: `elixir_struct` requires an atom-keyed map
+ --> tests/ui-selected/term_elixir_struct_invalid.rs:4:24
+  |
+4 | #[term(elixir_struct = "MyApp.User", tuple)]
+  |                        ^^^^^^^^^^^^
+
+error: `elixir_struct` requires an atom-keyed map
+  --> tests/ui-selected/term_elixir_struct_invalid.rs:10:41
+   |
+10 | #[term(keys = "binary", elixir_struct = "MyApp.User")]
+   |                                         ^^^^^^^^^^^^
+
+error: `__struct__` is reserved for the Elixir module tag
+  --> tests/ui-selected/term_elixir_struct_invalid.rs:18:5
+   |
+18 |     __struct__: String,
+   |     ^^^^^^^^^^^^^^^^^^
+
+error: `__struct__` is reserved for the Elixir module tag
+  --> tests/ui-selected/term_elixir_struct_invalid.rs:24:5
+   |
+24 | /     #[term(rename = "__struct__")]
+25 | |     name: String,
+   | |________________^
+
+error: `elixir_struct` requires a named struct
+  --> tests/ui-selected/term_elixir_struct_invalid.rs:29:24
+   |
+29 | #[term(elixir_struct = "MyApp.User")]
+   |                        ^^^^^^^^^^^^
+
+error: invalid Elixir module name
+  --> tests/ui-selected/term_elixir_struct_invalid.rs:33:24
+   |
+33 | #[term(elixir_struct = "my_app.User")]
+   |                        ^^^^^^^^^^^^^
+
+error: a BEAM atom is at most 255 characters
+  --> tests/ui-selected/term_elixir_struct_invalid.rs:37:24
+   |
+37 | ... = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")]
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

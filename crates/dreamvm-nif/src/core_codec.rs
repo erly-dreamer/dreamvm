@@ -47,8 +47,8 @@ use dreamvm_core_heap::binary::{
     read_binary_bytes_any_offset, try_alloc_binary_raw,
 };
 use dreamvm_core_heap::cold_resources::{
-    ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
-    alloc_untracked_cold_handle_in_heap, decode_cold_handle,
+    ColdHandleId, ColdKind, ColdRef, ColdResourceTable, SharedColdResourceTable,
+    alloc_cold_handle_in_heap, alloc_untracked_cold_handle_in_heap, decode_cold_handle,
 };
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::etf_wire::{collect_map_pairs_iter, local_ref_wire_numbers};
@@ -154,6 +154,13 @@ pub enum CoreDecodeError {
         /// Observed BEAM shape description.
         actual: &'static str,
     },
+    /// An Elixir struct carried a missing or different module tag.
+    ElixirStructMismatch {
+        /// Expected module atom.
+        expected: &'static str,
+        /// Observed module atom or a description of the invalid tag.
+        observed: Box<str>,
+    },
     /// Required map field was absent.
     MissingField {
         /// Missing wire key name.
@@ -186,6 +193,9 @@ impl fmt::Display for CoreDecodeError {
             Self::WrongType { expected, actual } => {
                 write!(f, "expected {expected}, got {actual}")?;
                 write_wrong_type_hint(f, expected, actual)
+            }
+            Self::ElixirStructMismatch { expected, observed } => {
+                write!(f, "expected Elixir struct `{expected}`, got {observed}")
             }
             Self::MissingField { field } => write!(f, "missing map field `{field}`"),
             Self::DuplicateField { field } => write!(f, "duplicate map field `{field}`"),
@@ -1045,6 +1055,38 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         ic.get_atom_field(self.read, map_word, atom_id)
     }
 
+    /// Check the module tag of an Elixir struct.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the input is not a map or its tag differs.
+    #[doc(hidden)]
+    pub fn ensure_elixir_struct(
+        &self,
+        word: BrandWord<'turn>,
+        module: &CachedAtomKey,
+    ) -> Result<(), CoreDecodeError> {
+        static STRUCT_KEY: CachedAtomKey = CachedAtomKey::new("__struct__");
+        static CACHE: FlatMapFieldCache = FlatMapFieldCache::new();
+        let tag = self.get_cached_map_field(word, &STRUCT_KEY, &CACHE)?;
+        if let Some(id) = tag.and_then(BrandWord::as_atom)
+            && module.lookup_existing(self.atoms, self.vm_atom_domain) == Some(id)
+        {
+            return Ok(());
+        }
+        let observed = match tag {
+            None => "a map without __struct__".into(),
+            Some(tag) => match tag.as_atom().and_then(|id| self.atoms.resolve(id)) {
+                Some(name) => format!("`{name}`").into_boxed_str(),
+                None => describe_word_kind(self.read, tag).into(),
+            },
+        };
+        Err(CoreDecodeError::ElixirStructMismatch {
+            expected: module.name(),
+            observed,
+        })
+    }
+
     /// Look up a binary-keyed map field, returning `Ok(None)` when the key is
     /// absent and `Err(WrongType)` when `map_word` is not a map or is corrupt.
     ///
@@ -1196,7 +1238,7 @@ fn tuple_element<'turn>(
 
 /// The `(key, value)` pairs of a map, or the shape error for a map whose storage cannot be
 /// walked: an unreadable map is not an empty one.
-fn checked_map_pairs(
+pub(crate) fn checked_map_pairs(
     read: &TurnRead<'_, '_>,
     map: RawWord,
 ) -> Result<Vec<(RawWord, RawWord)>, CoreDecodeError> {
@@ -1328,6 +1370,12 @@ pub trait TermSink {
     #[inline(always)]
     fn shared_cold_table(&self) -> Option<&SharedColdResourceTable> {
         None
+    }
+
+    /// Whether this detached sink refuses to demote a resource to a plain reference.
+    #[doc(hidden)]
+    fn rejects_detached_resources(&self) -> bool {
+        false
     }
 
     /// Identity of the sink's attached [`SharedColdResourceTable`], if any.
@@ -1782,6 +1830,7 @@ pub struct HeapMutSink<'a, 'h> {
     local_node: Option<&'a str>,
     local_creation: u32,
     vm_atom_domain: u32,
+    reject_resources: bool,
 }
 
 impl<'a, 'h> HeapMutSink<'a, 'h> {
@@ -1797,6 +1846,7 @@ impl<'a, 'h> HeapMutSink<'a, 'h> {
             local_node: None,
             local_creation: 0,
             vm_atom_domain: 0,
+            reject_resources: false,
         }
     }
 
@@ -1900,7 +1950,14 @@ impl TermSink for HeapMutSink<'_, '_> {
     }
 
     #[inline]
+    fn rejects_detached_resources(&self) -> bool {
+        self.reject_resources
+    }
+
     fn write_detached_slab(&mut self, slab: &DetachedTermSlab) -> Result<RawWord, CoreEncodeError> {
+        if self.reject_resources && slab_has_resources(slab) {
+            return Err(CoreEncodeError::MissingResourceTable);
+        }
         copy_detached_slab_into_heap(slab, self.heap)
     }
 
@@ -2582,10 +2639,23 @@ pub fn encode_to_detached_slab_with_node<T: BeamEncode>(
     local_node: &Atom,
     creation: u32,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
+    encode_detached(value, atoms, resources, nodes, local_node, creation, false)
+}
+
+fn encode_detached<T: BeamEncode>(
+    value: &T,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+    nodes: Option<&NodeIdentityTable>,
+    local_node: &Atom,
+    creation: u32,
+    reject_resources: bool,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
     let mut owner = RegionOwner::with_capacity(128, 0);
     let mut err = None;
     let out = owner.with_heap_mut(|h| {
         let mut sink = HeapMutSink::new(h, &atoms).with_local_node(local_node.as_str(), creation);
+        sink.reject_resources = reject_resources;
         if let Some(ref shared) = resources {
             sink = sink.with_shared_cold_table(shared.as_ref());
         }
@@ -4389,7 +4459,15 @@ impl OwnedTerm {
     /// Returns [`CoreEncodeError`] if `value` fails validation (such as a non-finite float).
     pub fn encode<T: BeamEncode>(value: &T) -> Result<Self, CoreEncodeError> {
         let atoms = off_vm_atom_table();
-        let slab = encode_to_detached_slab(value, Arc::clone(&atoms), None)?;
+        let slab = encode_detached(
+            value,
+            Arc::clone(&atoms),
+            None,
+            None,
+            default_local_node_atom(),
+            0,
+            true,
+        )?;
         let root_atom_cache = slab
             .root
             .as_atom()
@@ -4487,20 +4565,7 @@ impl OwnedTerm {
         if let Some(ref cached) = self.inner.root_atom_cache {
             return Some(cached.clone());
         }
-        let id = self.inner.slab.root.as_atom()?;
-        if let Some(ref atoms) = self.inner.atoms
-            && let Some(name) = atoms.resolve(id)
-        {
-            return Atom::from_utf8(name.as_bytes()).ok();
-        }
-        match id {
-            ATOM_OK => Some(Atom::known("ok")),
-            ATOM_ERROR => Some(Atom::known("error")),
-            ATOM_TRUE => Some(Atom::known("true")),
-            ATOM_FALSE => Some(Atom::known("false")),
-            ATOM_UNDEFINED => Some(Atom::known("undefined")),
-            _ => None,
-        }
+        resolve_erly_atom(self.atoms(), self.inner.slab.root).ok()
     }
 
     /// Inspect as an `i64` when the root term is an integer within `i64` range.
@@ -4510,6 +4575,114 @@ impl OwnedTerm {
             return Some(small);
         }
         self.decode::<i64>().ok()
+    }
+
+    fn atoms(&self) -> &Arc<AtomTable> {
+        static BOOTSTRAP: OnceLock<Arc<AtomTable>> = OnceLock::new();
+        self.inner
+            .atoms
+            .as_ref()
+            .unwrap_or_else(|| BOOTSTRAP.get_or_init(|| Arc::new(AtomTable::with_bootstrap())))
+    }
+
+    /// Inspect the detached term in place. Child words and views are scoped
+    /// to this callback.
+    ///
+    /// ```compile_fail
+    /// use dreamvm_nif::OwnedTerm;
+    /// let term = OwnedTerm::from(42);
+    /// let escaped = term.with_view(|cursor| cursor.root());
+    /// ```
+    pub fn with_view<R>(
+        &self,
+        inspect: impl for<'a, 'call> FnOnce(crate::TermCursor<'a, 'call>) -> R,
+    ) -> R {
+        self.with_decoder(|decoder, root| inspect(crate::TermCursor::new(decoder, root)))
+    }
+
+    fn with_decoder<R>(
+        &self,
+        inspect: impl for<'a, 'call> FnOnce(&TurnDecoder<'a, 'call>, BrandWord<'call>) -> R,
+    ) -> R {
+        let scratch = TurnByteScratch::new();
+        self.inner.slab.with_turn_read(&[], |read, root| {
+            let atoms = self.atoms();
+            let nodes = self.inner.nodes.as_ref();
+            let resources = self.inner.resources.as_ref();
+            let mut decoder = TurnDecoder::new(read, atoms, &scratch)
+                .with_local_node(&self.inner.local_node, self.inner.creation);
+            if !self.inner.off_vm_atoms {
+                decoder = decoder.with_vm_arcs(atoms, resources, nodes);
+            }
+            if let Some(nodes) = nodes {
+                decoder = decoder.with_node_table(nodes);
+            }
+            if let Some(resources) = resources {
+                decoder = decoder.with_shared_cold_table(resources);
+            }
+            inspect(&decoder, root)
+        })
+    }
+
+    /// Classify the root term, including improper lists and bitstrings.
+    #[must_use]
+    pub fn kind(&self) -> crate::TermKind {
+        self.with_view(|cursor| cursor.kind(cursor.root()))
+    }
+
+    /// Read the `true` or `false` atom as a Rust boolean.
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
+        self.decode().ok()
+    }
+
+    /// Read a BEAM float.
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        self.decode().ok()
+    }
+
+    /// Read a local or remote BEAM process identifier.
+    #[must_use]
+    pub fn as_pid(&self) -> Option<ErlyPid> {
+        self.decode().ok()
+    }
+
+    /// Borrow a byte-aligned reference-counted binary or copy packed bytes.
+    #[must_use]
+    pub fn as_bytes_cow(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let slab = &self.inner.slab;
+        let read = TurnRead::new([&[], &[], &[], &slab.words], &slab.bins);
+        let bytes = BinBytes::in_turn(&read, read.brand(slab.root))?;
+        Some(crate::term_cursor::BytesView::new(bytes).into_cow())
+    }
+
+    /// Read a binary as UTF-8, borrowing when the binary backing allows it.
+    #[must_use]
+    pub fn as_str_cow(&self) -> Option<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        match self.as_bytes_cow()? {
+            Cow::Borrowed(bytes) => std::str::from_utf8(bytes).ok().map(Cow::Borrowed),
+            Cow::Owned(bytes) => String::from_utf8(bytes).ok().map(Cow::Owned),
+        }
+    }
+
+    /// Convert to a value in the Erlang external term format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the term has no detached ETF representation.
+    pub fn to_etf(&self) -> Result<erly_etf::Term, CoreDecodeError> {
+        self.decode()
+    }
+
+    /// Detach an external term for typed decoding or inspection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the external term cannot be encoded in the detached slab.
+    pub fn from_etf(term: &erly_etf::Term) -> Result<Self, CoreEncodeError> {
+        Self::encode(term)
     }
 
     /// Decode this [`OwnedTerm`] into `T` using its retained VM tables (or a bootstrap
@@ -4522,26 +4695,13 @@ impl OwnedTerm {
     where
         T: for<'a> BeamDecode<'a>,
     {
-        static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
-        let atoms_arc = self.inner.atoms.as_ref().unwrap_or_else(|| {
-            FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap()))
-        });
-        self.decode_with_tables(
-            atoms_arc,
-            self.inner.resources.as_ref(),
-            self.inner.nodes.as_ref(),
-            &self.inner.local_node,
-            self.inner.creation,
-        )
+        self.with_decoder(|decoder, word| T::decode_beam(decoder, word))
     }
 
     /// `term_to_binary(Term, [deterministic])`: atoms as text, map keys in
     /// term order, the smallest integer form, and exact float bits.
     fn canonical_bytes(&self) -> Option<Vec<u8>> {
-        static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
-        let atoms = self.inner.atoms.as_ref().unwrap_or_else(|| {
-            FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap()))
-        });
+        let atoms = self.atoms();
         let nodes = self
             .inner
             .nodes
@@ -4624,36 +4784,16 @@ impl OwnedTerm {
     where
         T: for<'a> BeamDecode<'a>,
     {
-        static FALLBACK_ATOMS: OnceLock<Arc<AtomTable>> = OnceLock::new();
-        let atoms = self.inner.atoms.as_ref().unwrap_or_else(|| {
-            FALLBACK_ATOMS.get_or_init(|| Arc::new(AtomTable::with_bootstrap()))
-        });
-        let resources = self.inner.resources.as_ref();
-        let nodes = self.inner.nodes.as_ref();
-        let scratch = TurnByteScratch::new();
-        self.inner.slab.with_turn_read(&[], |read, root| {
-            let mut dec = TurnDecoder::new(read, atoms, &scratch)
-                .with_local_node(&self.inner.local_node, self.inner.creation);
-            if !self.inner.off_vm_atoms {
-                dec = dec.with_vm_arcs(atoms, resources, nodes);
-            }
-            if let Some(res) = resources {
-                dec = dec.with_shared_cold_table(res.as_ref());
-            }
-            if let Some(nds) = nodes {
-                dec = dec.with_node_table(nds.as_ref());
-            }
-            match T::decode_beam(&dec, root) {
-                Ok(val) => Ok(val),
-                Err(error) => {
-                    let (path, observed) = dec.take_err_summary(root, &error);
-                    Err(DecodeFailure {
-                        raw_term: self.clone(),
-                        path,
-                        observed,
-                        error,
-                    })
-                }
+        self.with_decoder(|dec, root| match T::decode_beam(dec, root) {
+            Ok(val) => Ok(val),
+            Err(error) => {
+                let (path, observed) = dec.take_err_summary(root, &error);
+                Err(DecodeFailure {
+                    raw_term: self.clone(),
+                    path,
+                    observed,
+                    error,
+                })
             }
         })
     }
@@ -5550,8 +5690,17 @@ pub(crate) fn write_foreign_slab_to_sink<S: TermSink>(
     sink.write_detached_slab(&remapped)
 }
 
+fn slab_has_resources(slab: &DetachedTermSlab) -> bool {
+    slab.cold_refs
+        .iter()
+        .any(|cold| cold.id().kind == ColdKind::Resource)
+}
+
 impl BeamEncode for OwnedTerm {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        if sink.rejects_detached_resources() && slab_has_resources(&self.inner.slab) {
+            return Err(CoreEncodeError::MissingResourceTable);
+        }
         // A term without its own node table keeps its node slots in the codec's.
         let own_nodes = self
             .inner

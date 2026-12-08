@@ -38,6 +38,33 @@ enums, and request protocols, start with
 - **Generic derives** infer trait bounds from converted field types rather than
   every type parameter, supporting marker types and recursive protocols.
 
+### Elixir structs
+
+Match a compiled Elixir `defstruct` with `#[term(elixir_struct = "...")]` on a
+named Rust struct.
+
+```rust
+use dreamvm::codec::{Decode, Encode, OwnedTerm};
+
+#[derive(Encode, Decode)]
+#[term(elixir_struct = "MyApp.User")]
+struct User {
+    name: String,
+    note: Option<String>,
+}
+
+let term = OwnedTerm::encode(&User { name: "Ada".into(), note: None })?;
+assert!(term.decode::<User>()?.note.is_none());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+This represents `%MyApp.User{name: "Ada", note: nil}`. The encoder writes
+every declared atom key, including `note: nil`, and sets `__struct__` to the
+atom `Elixir.MyApp.User`. The decoder checks that exact module tag, ignores
+unknown keys, and accepts a missing field only with `#[term(default)]`.
+The module can be written with or without the `Elixir.` prefix. The derive
+reserves `__struct__` and requires atom keys.
+
 ### Binary-keyed maps (`#[term(keys = "binary")]`)
 
 Named structs default to atom keys. When a protocol uses binary (string) keys,
@@ -113,6 +140,32 @@ When inspecting `erly_etf::Term` values directly, `Term::SmallInteger(u8)`,
 whose numeric ranges can overlap when external encoders emit non-minimal tags.
 Prefer `erly_etf::term_to_i64` or `erly_etf::term_to_u64` instead of matching
 one integer variant.
+
+## Inspect a detached term
+
+Use `OwnedTerm::with_view` to inspect children in place. The cursor and its
+child words are usable inside the callback. Use `OwnedTerm::decode` when you
+know the Rust type of the whole term.
+
+```rust
+use dreamvm::codec::{OwnedTerm, TermView};
+
+let value = OwnedTerm::encode(&(42_i64, "ready"))?;
+let status = value.with_view(|cursor| {
+    let TermView::Tuple(tuple) = cursor.view(cursor.root()) else {
+        return None;
+    };
+    cursor.decode::<String>(tuple.get(1)?).ok()
+});
+assert_eq!(status.as_deref(), Some("ready"));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`kind()` distinguishes proper and improper lists, the empty list and the
+atom `nil`, and whole-byte binaries and bitstrings. `as_bytes_cow` and
+`as_str_cow` borrow contiguous reference-counted binaries and copy packed
+or bit-shifted bytes. Use `from_etf` and `to_etf` to exchange external term
+values.
 
 ## Binary data (`Bytes` vs `Vec<u8>`)
 

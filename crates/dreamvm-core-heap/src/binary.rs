@@ -927,7 +927,7 @@ impl<'a> WholeByteWindow<'a> {
     }
 
     #[inline]
-    fn in_turn(read: &'a TurnRead<'a, '_>, word: BrandWord<'_>) -> Option<Self> {
+    fn in_turn(read: &TurnRead<'a, '_>, word: BrandWord<'_>) -> Option<Self> {
         let boxed_tail = |raw: RawWord| read.object_slice(raw, TAG_BOXED);
         Self::decode(boxed_tail(word.raw())?, boxed_tail)
     }
@@ -1104,7 +1104,7 @@ impl<'a> BinBytes<'a> {
     /// The binary `word`, when [`read_binary_any_offset`] accepts it.
     #[inline]
     #[must_use]
-    pub fn in_turn<'turn>(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+    pub fn in_turn<'turn>(read: &TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
         Self::new(WholeByteWindow::in_turn(read, word)?, read.bins())
     }
 

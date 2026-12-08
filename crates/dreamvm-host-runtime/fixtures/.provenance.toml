@@ -16,6 +16,9 @@ generated_at     = "2026-12-08T11:58:47Z"
 git_commit       = "5df123c78d43d18c5123975d4a74aa96025b16c4"
 
 [sources]
+"Elixir.DreamTest.Exchange" = "acdb0a6cebbcce999c0cfaaae8264d86de837db6db7d58446f0f5e14090d6fa9"
+"Elixir.DreamTest.User" = "acdb0a6cebbcce999c0cfaaae8264d86de837db6db7d58446f0f5e14090d6fa9"
+"Elixir.DreamTest.Wide" = "acdb0a6cebbcce999c0cfaaae8264d86de837db6db7d58446f0f5e14090d6fa9"
 "Elixir.DreamVM" = "e80a82b4b3601f21ddd7a6e33623d3211df53a34ee98e5afa69b1db7ab7413de"
 "Elixir.DreamVM.Debug" = "e80a82b4b3601f21ddd7a6e33623d3211df53a34ee98e5afa69b1db7ab7413de"
 "Elixir.DreamVM.Grain" = "67feb966909d663712feb4604c9d15fff9cd97a1c5677d77229dd617af36e4fd"

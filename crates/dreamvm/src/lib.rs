@@ -377,6 +377,9 @@ pub mod codec {
         BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
         CoreEncodeError as EncodeError, DecodeFailure,
     };
+    pub use dreamvm_nif::term_cursor::{
+        AtomView, BytesView, TermCursor, TermKind, TermView, TupleView,
+    };
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, EvalArgs, ExceptionClass, OwnedTerm,
     };

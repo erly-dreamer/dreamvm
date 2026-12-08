@@ -105,7 +105,27 @@ fn beam_encode_struct_body(
             let id = field.ident.as_ref().expect("named field");
             let attrs = parse_term_attrs(&field.attrs)?;
             let key = wire_name_for_key(&attrs, id, binary_keys)?;
-            entries.push((key, field, quote!(&self.#id)));
+            let value = quote!(&self.#id);
+            let omit_none = container.elixir_struct.is_none() && option_inner(&field.ty).is_some();
+            let value = if omit_none {
+                quote!(dreamvm_nif::__private::BeamEncode::encode_beam(
+                    __val, __sink
+                )?)
+            } else {
+                quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#value, __sink)?)
+            };
+            entries.push((key, value, omit_none.then(|| quote!(&self.#id))));
+        }
+        if let Some(module) = &container.elixir_struct {
+            entries.push((
+                "__struct__".to_owned(),
+                quote!({
+                    static __MODULE: dreamvm_nif::__private::CachedAtomKey =
+                        dreamvm_nif::__private::CachedAtomKey::new(#module);
+                    __sink.intern_cached_atom(&__MODULE)?
+                }),
+                None,
+            ));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(beam_encode_map_block(entries, None, binary_keys))
@@ -113,7 +133,7 @@ fn beam_encode_struct_body(
 }
 
 fn beam_encode_map_block(
-    entries: Vec<(String, &syn::Field, TokenStream2)>,
+    entries: Vec<(String, TokenStream2, Option<TokenStream2>)>,
     wrap_tagged_tuple: Option<TokenStream2>,
     binary_keys: bool,
 ) -> TokenStream2 {
@@ -128,28 +148,46 @@ fn beam_encode_map_block(
     if cap == 0 {
         return finish(quote!(&[]));
     }
-    if cap <= 32 {
-        let slots = entries.into_iter().map(|(key, field, val_expr)| {
-            beam_encode_map_stack_slot(field, &key, val_expr, binary_keys)
-        });
-        let end = finish(quote!(&__pairs[..__len]));
-        return quote! {
-            let mut __pairs = [(
-                dreamvm_nif::__private::RawWord::NIL,
-                dreamvm_nif::__private::RawWord::NIL,
-            ); #cap];
-            let mut __len = 0usize;
-            #(#slots)*
-            #end
+    let stack = cap <= 32;
+    let slots = entries.into_iter().map(|(key, value, optional)| {
+        let key = beam_encode_key_expr(&key, binary_keys);
+        let write = if stack {
+            quote! { __pairs[__len] = (__k, __v); __len += 1; }
+        } else {
+            quote! { __pairs.push((__k, __v)); }
         };
-    }
-    let pushes = entries
-        .into_iter()
-        .map(|(key, field, val_expr)| beam_encode_map_push(field, &key, val_expr, binary_keys));
-    let end = finish(quote!(&__pairs));
+        let entry = quote! {
+            let __k = #key;
+            let __v = #value;
+            #write
+        };
+        match optional {
+            Some(source) => quote! {
+                if let ::core::option::Option::Some(__val) = #source { #entry }
+            },
+            None => quote! { { #entry } },
+        }
+    });
+    let (storage, end) = if stack {
+        (
+            quote! {
+                let mut __pairs = [(
+                    dreamvm_nif::__private::RawWord::NIL,
+                    dreamvm_nif::__private::RawWord::NIL,
+                ); #cap];
+                let mut __len = 0usize;
+            },
+            finish(quote!(&__pairs[..__len])),
+        )
+    } else {
+        (
+            quote!(let mut __pairs = ::std::vec::Vec::with_capacity(#cap);),
+            finish(quote!(&__pairs)),
+        )
+    };
     quote! {
-        let mut __pairs = ::std::vec::Vec::with_capacity(#cap);
-        #(#pushes)*
+        #storage
+        #(#slots)*
         #end
     }
 }
@@ -164,60 +202,6 @@ fn beam_encode_key_expr(key: &str, binary_keys: bool) -> TokenStream2 {
                 dreamvm_nif::__private::CachedAtomKey::new(#key);
             __sink.intern_cached_atom(&__KEY)?
         }}
-    }
-}
-
-fn beam_encode_map_stack_slot(
-    field: &syn::Field,
-    key: &str,
-    value_expr: TokenStream2,
-    binary_keys: bool,
-) -> TokenStream2 {
-    let key_expr = beam_encode_key_expr(key, binary_keys);
-    if option_inner(&field.ty).is_some() {
-        quote! {
-            if let ::core::option::Option::Some(__val) = #value_expr {
-                let __k = #key_expr;
-                let __v = dreamvm_nif::__private::BeamEncode::encode_beam(__val, __sink)?;
-                __pairs[__len] = (__k, __v);
-                __len += 1;
-            }
-        }
-    } else {
-        quote! {
-            {
-                let __k = #key_expr;
-                let __v = dreamvm_nif::__private::BeamEncode::encode_beam(#value_expr, __sink)?;
-                __pairs[__len] = (__k, __v);
-                __len += 1;
-            }
-        }
-    }
-}
-
-fn beam_encode_map_push(
-    field: &syn::Field,
-    key: &str,
-    value_expr: TokenStream2,
-    binary_keys: bool,
-) -> TokenStream2 {
-    let key_expr = beam_encode_key_expr(key, binary_keys);
-    if option_inner(&field.ty).is_some() {
-        quote! {
-            if let ::core::option::Option::Some(__val) = #value_expr {
-                let __k = #key_expr;
-                let __v = dreamvm_nif::__private::BeamEncode::encode_beam(__val, __sink)?;
-                __pairs.push((__k, __v));
-            }
-        }
-    } else {
-        quote! {
-            {
-                let __k = #key_expr;
-                let __v = dreamvm_nif::__private::BeamEncode::encode_beam(#value_expr, __sink)?;
-                __pairs.push((__k, __v));
-            }
-        }
     }
 }
 
@@ -303,7 +287,16 @@ fn beam_encode_enum_body(container: &TermAttrs, data: &syn::DataEnum) -> syn::Re
                         let f_id = field.ident.as_ref().expect("named field");
                         let f_attrs = parse_term_attrs(&field.attrs)?;
                         let key = wire_name_for_key(&f_attrs, f_id, variant_binary_keys)?;
-                        entries.push((key, field, quote!(#var)));
+                        let (value, optional) = if option_inner(&field.ty).is_some() {
+                            (quote!(__val), Some(quote!(#var)))
+                        } else {
+                            (quote!(#var), None)
+                        };
+                        entries.push((
+                            key,
+                            quote!(dreamvm_nif::__private::BeamEncode::encode_beam(#value, __sink)?),
+                            optional,
+                        ));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
                     let map_block =
@@ -531,9 +524,22 @@ fn beam_decode_struct_body(
             unreachable!("map-shaped structs have named fields")
         };
         validate_unique_map_fields(&named.named, binary_keys)?;
-        let (stmts, field_inits) =
-            beam_decode_named_map_fields(&named.named, "__word", turn_lt, binary_keys)?;
+        let tag_check = container.elixir_struct.as_ref().map(|module| {
+            quote! {
+                static __MODULE: dreamvm_nif::__private::CachedAtomKey =
+                    dreamvm_nif::__private::CachedAtomKey::new(#module);
+                __dec.ensure_elixir_struct(__word, &__MODULE)?;
+            }
+        });
+        let (stmts, field_inits) = beam_decode_named_map_fields(
+            &named.named,
+            "__word",
+            turn_lt,
+            binary_keys,
+            container.elixir_struct.is_some(),
+        )?;
         Ok(quote! {
+            #tag_check
             #stmts
             ::core::result::Result::Ok(Self { #(#field_inits),* })
         })
@@ -546,6 +552,7 @@ fn beam_decode_named_map_fields(
     map_var_ident: &str,
     turn_lt: &Lifetime,
     binary_keys: bool,
+    require_optional_keys: bool,
 ) -> syn::Result<(TokenStream2, Vec<TokenStream2>)> {
     let map_var = Ident::new(map_var_ident, Span::call_site());
     let mut stmts = Vec::with_capacity(named.len() + 1);
@@ -579,7 +586,7 @@ fn beam_decode_named_map_fields(
             quote!(__dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)?)
         };
 
-        let extract = if option_inner(ty).is_some() {
+        let extract = if !require_optional_keys && option_inner(ty).is_some() {
             quote! {
                 let #var: #ty = match #lookup {
                     ::core::option::Option::Some(__fw) => {
@@ -759,6 +766,7 @@ fn beam_decode_enum_body(
                         "__payload_map",
                         turn_lt,
                         variant_binary_keys,
+                        false,
                     )?;
                     let payload_element = tuple_element("__word", 2);
                     tuple_checks.push(quote! {

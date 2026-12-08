@@ -16,6 +16,8 @@ extern crate self as dreamvm_nif;
 mod bif_env;
 pub mod core_codec;
 pub mod imports;
+pub mod term_cursor;
+pub use term_cursor::{AtomView, BytesView, TermCursor, TermKind, TermView, TupleView};
 pub mod typed_bif;
 pub mod types;
 
@@ -51,10 +53,7 @@ macro_rules! mfa {
 #[doc(hidden)]
 pub use inventory;
 
-pub use dreamvm_core_bif::{
-    AtomMapSchema, AtomView, BytesView, FlatMapValues, IntView, ListIter, ListView, MapView,
-    TermView, TupleView,
-};
+pub use dreamvm_core_bif::{AtomMapSchema, FlatMapValues, IntView, ListIter, ListView, MapView};
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{
     BeamDecode, BeamEncode, Decode, Encode, Inspect, Request, beam_module, resource,

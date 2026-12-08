@@ -37,6 +37,11 @@
 //! encodes as the atom `nil` and the key is required on decode. Spell the
 //! field `Option<T>` to make it optional on the wire.
 
+//! An Elixir struct uses `#[term(elixir_struct = "MyApp.User")]` on a named
+//! struct. Every declared field is written, including `nil` for
+//! `Option::None`. Decode requires the exact module atom and every declared
+//! key except fields annotated `#[term(default)]`.
+
 mod beam_codec;
 mod inspect_derive;
 
@@ -146,6 +151,7 @@ struct TermAttrs {
     default: bool,
     byte_list: bool,
     keys: Option<MapKeyKind>,
+    elixir_struct: Option<LitStr>,
 }
 
 const MAX_ATOM_CHARACTERS: usize = 255;
@@ -200,6 +206,20 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                     return Err(meta.error("duplicate `tag` option"));
                 }
                 out.tag = Some(parse_wire_name(&meta)?);
+            } else if meta.path.is_ident("elixir_struct") {
+                if out.elixir_struct.is_some() {
+                    return Err(meta.error("duplicate `elixir_struct` option"));
+                }
+                let lit = meta.value()?.parse::<LitStr>()?;
+                let mut module = lit.value();
+                if !module.starts_with("Elixir.") {
+                    module.insert_str(0, "Elixir.");
+                }
+                check_atom_length(&module, &lit)?;
+                if !is_valid_module(&module) {
+                    return Err(syn::Error::new_spanned(lit, "invalid Elixir module name"));
+                }
+                out.elixir_struct = Some(LitStr::new(&module, lit.span()));
             } else if meta.path.is_ident("keys") {
                 if out.keys.is_some() {
                     return Err(meta.error("duplicate `keys` option"));
@@ -219,7 +239,7 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                 return Err(meta.error(
                     "unknown `#[term(...)]` option; recognized options are `tuple`, \
                      `tag = \"...\"`, `rename = \"...\"`, `keys = \"...\"`, `default`, \
-                     and `byte_list`, each valid only where the derive supports it",
+                     `byte_list`, and `elixir_struct = \"...\"`, each valid only where the derive supports it",
                 ));
             }
             Ok(())
@@ -288,6 +308,37 @@ fn validate_unique_variant_tags(
 
 fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
     let container = parse_term_attrs(&input.attrs)?;
+    if let Some(module) = &container.elixir_struct {
+        let Data::Struct(syn::DataStruct {
+            fields: Fields::Named(fields),
+            ..
+        }) = &input.data
+        else {
+            return Err(syn::Error::new_spanned(
+                module,
+                "`elixir_struct` requires a named struct",
+            ));
+        };
+        if container.tuple || container.tag.is_some() || container.keys == Some(MapKeyKind::Binary)
+        {
+            return Err(syn::Error::new_spanned(
+                module,
+                "`elixir_struct` requires an atom-keyed map",
+            ));
+        }
+        for field in &fields.named {
+            let ident = field.ident.as_ref().expect("named field");
+            let attrs = parse_term_attrs(&field.attrs)?;
+            if rust_identifier(ident) == "__struct__"
+                || wire_name_for_key(&attrs, ident, false)? == "__struct__"
+            {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "`__struct__` is reserved for the Elixir module tag",
+                ));
+            }
+        }
+    }
     match &input.data {
         Data::Struct(data) => {
             if container.rename.is_some() || container.default || container.byte_list {
@@ -337,7 +388,11 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
             }
             for variant in &data.variants {
                 let attrs = parse_term_attrs(&variant.attrs)?;
-                if attrs.tag.is_some() || attrs.default || attrs.byte_list {
+                if attrs.tag.is_some()
+                    || attrs.default
+                    || attrs.byte_list
+                    || attrs.elixir_struct.is_some()
+                {
                     return Err(syn::Error::new_spanned(
                         variant,
                         "an enum variant supports `#[term(rename = \"...\")]`, `#[term(keys = \"...\")]`, and, for a named variant, `#[term(tuple)]`",
@@ -375,6 +430,12 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
 fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> syn::Result<()> {
     for field in fields {
         let attrs = parse_term_attrs(&field.attrs)?;
+        if attrs.elixir_struct.is_some() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`elixir_struct` belongs on the struct",
+            ));
+        }
         if attrs.keys.is_some() {
             return Err(syn::Error::new_spanned(
                 field,
