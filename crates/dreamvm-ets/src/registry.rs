@@ -2312,7 +2312,7 @@ const SELECT_ROUND: usize = 1_000;
 /// An `ordered_set` select page between rounds (`db_select_chunk_tree_common`,
 /// `db_select_continue_tree_common`).
 ///
-/// A round walks up to [`SELECT_ROUND`] objects after the cursor key and appends
+/// A round walks up to `SELECT_ROUND` objects after the cursor key and appends
 /// its matches to the page's results in the call's roots, so earlier rounds are
 /// never copied again. The scan is the work of a [`CoreYieldingBif`]: one round
 /// per slice, billed by the objects evaluated, as OTP bumps reductions by the
