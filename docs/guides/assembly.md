@@ -1,178 +1,178 @@
-# Application assembly
+# Ship an application as one executable
 
-`dreamvm build` packages your BEAM applications, linked Rust crates, and
-runtime libraries from `dreamvm.toml` into one standalone executable at
-`build/<project.name>` that you can copy to a server and run directly:
+If you've deployed a Mix release, you've copied a directory of application
+code, libraries, and runtime files to a server. If you've shipped a Rust
+command, you've probably copied a single executable. With DREAM you can ship
+an Elixir application that second way, even when it needs a directory of
+templates or a Rust service.
 
-```console
-$ dreamvm build --locked
-$ ./build/my_app daemon
+Let's give a Mix application called Parcel a message to carry. You'll copy
+one file into an empty directory, then ask Parcel to read the message there.
+You'll need [DREAM](install.md), Mix, and the Rust toolchain on your build
+machine. Cargo links the executable even if all your code is Elixir. A
+compatible deployment host can run it without installing those tools.
+
+## Give Parcel something to deliver
+
+From a shell on the build machine, create the application and its message.
+
+```sh
+mix new parcel
+cd parcel
+mkdir -p lib/parcel priv
+printf 'Delivered by Parcel.\n' > priv/message.txt
 ```
 
-Pass `--output PATH` or set `[build] output` to write the binary elsewhere.
-The assembled binary bundles the configured runtime (`none`, `minimal`, `otp`,
-or `elixir`), compiled OTP applications and `priv` assets, linked Rust
-services, `#[bif]` modules, and supported Rustler crates into a single
-deployment artifact without workstation build tools.
+An OTP application is a named group of compiled modules, dependencies, and
+assets. It keeps private assets such as templates in `priv/`. Give Parcel a
+function that looks up that directory by application name, so it can find its
+message from any working directory. Save this as `lib/parcel/delivery.ex`.
 
-For the complete `dreamvm.toml` schema and precedence rules, see the
-[configuration reference](../reference/configuration.md) and
-[building a mixed application](../reference/rust-sdk/assembly.md).
+```elixir
+defmodule Parcel.Delivery do
+  def run do
+    path = Path.join(:code.priv_dir(:parcel), "message.txt")
+    IO.write(File.read!(path))
+  end
+end
+```
 
 ## Describe the application in `dreamvm.toml`
 
-Run `dreamvm init` in an existing Mix, rebar3, Gleam, or Cargo repository to
-generate a starter `dreamvm.toml`, or write one directly at the project root:
+Create `dreamvm.toml` beside `mix.exs` with these settings.
 
 ```toml
 [project]
-name = "my_app"
-runtime = "otp"
-beam = { kind = "rebar3" }
-start_apps = ["my_app"]
-
-[build]
-codegen = "jit"
-snapshot = true
-allocator = "jemalloc"
+name = "parcel"
+runtime = "elixir"
+beam = { kind = "mix" }
+start_apps = ["parcel"]
+entry = "Elixir.Parcel.Delivery:run/0"
 ```
 
-How `dreamvm build` resolves a `dreamvm.toml` project:
+Mix compiles the modules and DREAM packs them with their assets and the Erlang
+and Elixir libraries. When you invoke `run`, the executable starts
+`parcel` and its OTP dependencies, then calls `Parcel.Delivery.run()`. The
+`Elixir.` prefix is part of the compiled module name, and `/0` means the
+function takes no arguments.
 
-1. **`[project]`** selects `runtime` (`"none"`, `"minimal"`, `"otp"`, or
-   `"elixir"`), a single BEAM producer (`beam = { kind = "mix" | "rebar3" | "gleam" }`)
-   or multiple producers (`[[project.beam_projects]]`), any pre-built OTP
-   application trees (`[[project.applications]]` with `name`, `path`, and
-   optional `version`), and the applications to start at boot (`start_apps`).
-2. **`[rust]`** auto-discovers `native/Cargo.toml`, `native/service/Cargo.toml`,
-   or root `Cargo.toml` (unless `manifest` is set explicitly) and links
-   workspace library crates that depend on `dreamvm`, `dreamvm-liveview`, or
-   `rustler`. Workspace members are the ones Cargo reports (`members` globs,
-   `exclude`, and path dependencies inside the workspace), read with that
-   workspace's own `.cargo/config.toml`, wherever `dreamvm build` runs from.
-   When a crate depends on `rustler`, DREAM automatically patches in its
-   safe-Rust Rustler compatibility shim; the BEAM wrapper's `load_nif/2`
-   call activates those linked callbacks for its exact loaded module version.
-   List pure-Rust `#[bif]` module names under `[rust] companion_modules` to
-   synthesize discoverable `.beam` stubs. Each name must be unique and must not
-   match a module the application already ships; `dreamvm build` stops and
-   names the conflict instead of replacing a `.beam` file.
-3. **`--locked`** enforces committed `Cargo.lock` and BEAM lockfiles
-   (`mix.lock`, `rebar.lock`, `manifest.toml`) in CI so builds stay
-   reproducible.
-4. **`--eject DIR`** writes out the generated Cargo workspace for inspection or
-   building on a separate build host with plain Cargo.
-
-## Package OTP applications and boot order
-
-An OTP application bundles a set of modules, a root supervision tree, a live
-configuration environment, and a list of prerequisite applications. Because
-each `.app` file declares its dependencies, listing your top-level application
-in `[project] start_apps` (or passing `--start my_app` on the command line)
-starts `kernel`, `stdlib`, and every required dependency in order and stops
-them in reverse on shutdown. If any declared application fails to start, boot
-aborts cleanly instead of serving traffic from a half-started node.
-
-`dreamvm.toml` packages applications in two ways:
-
-- **Source producers:** `[project] beam` (or `[[project.beam_projects]]`) runs
-  Mix, rebar3, or Gleam and embeds the compiled application trees and their
-  `priv` files.
-- **Pre-built application trees:** `[[project.applications]]` embeds an
-  existing directory containing `ebin` and optional `priv` assets without
-  running a BEAM build tool:
-
-```toml
-[[project.applications]]
-name = "my_app"
-version = "1.0.0"
-path = "path/to/my_app"
+```sh
+dreamvm build
+release_dir=$(mktemp -d)
+cp build/parcel "$release_dir/"
+(cd "$release_dir" && ./parcel run)
 ```
 
-When embedding BEAM code from a custom Rust `build.rs`, `dreamvm-build` provides
-lightweight builders (`ErlangApp`, `RebarApp`, `MixApp`, and `GleamApp`) that
-compile sources and pack `.zip` archives (`Deflated` compression by default)
-without pulling the CLI's AOT or JIT assembler crates into your build script.
+```text
+Delivered by Parcel.
+```
 
-Embedded `priv` assets remain readable through ordinary `file:open/2`,
-`file:consult/1`, `file:sendfile/2,5`, and `socket:sendfile/5` calls directly
-from the immutable bundled archive, so web servers and asset pipelines serve
-them without extracting temporary files to disk. See
-[coming from Rust](coming-from-rust.md) for a plain-English comparison of Rust
-crates and OTP applications.
+The only file you copied was `parcel`, yet it found the message you wrote
+before the build. The same `File.read!` call that reads a file during
+development can read it straight from the bundled archive. You can ship a
+directory of templates this way and keep files that change, such as uploads,
+in writable storage on the host.
+
+## What a boot snapshot carries
+
+The archive gives Parcel its files. The VM also has to turn compiled
+`.beam` modules into instructions it can execute. A **boot snapshot** lets
+DREAM do some of that work on the build machine and embed the prepared code,
+constants, and boot heap in read-only pages of the executable. The operating
+system can share those pages across instances while each instance keeps its
+own processes and mailboxes.
+
+Boot snapshots are enabled by default for this build. If capture fails, DREAM
+can still build Parcel from its bundled modules. Set `[build] snapshot = true`
+or pass `--snapshot` when you want a capture failure to stop the build.
+`dreamvm init` writes that explicit setting in its generated manifest. Omit
+the setting to keep the default fallback.
+
+A snapshot can carry the code that opens a connection. The connection itself
+belongs to the host where Parcel runs, so open listening sockets, files, and
+database pools at application startup. A module load hook that leaves a live
+OS resource open can prevent capture.
+
+### Measure startup on your host
+
+Build a copy with capture required and another with it disabled. Run the same
+entry in both so you can compare the cost of starting the VM and delivering a
+message on your machine.
+
+```sh
+dreamvm build --snapshot --output build/parcel-snapshot
+dreamvm build --no-snapshot --output build/parcel-no-snapshot
+ls -lh build/parcel-snapshot build/parcel-no-snapshot
+time ./build/parcel-snapshot run
+time ./build/parcel-no-snapshot run
+```
+
+Both deliver the same message. Compare the sizes and the elapsed (`real`)
+times, then reverse the order and try again. For a service, time the first
+successful request on the target host to include work such as opening the
+database pool.
 
 ## Choose codegen, tree-shaking, and feature presets
 
-Configure `[build]` in `dreamvm.toml` (or per-target `[targets.<t>.build]`, or
-CLI flags `--codegen`, `--shake`, `--snapshot`/`--no-snapshot`, and
-`--strip`/`--no-strip` on `dreamvm build`) to match
-your deployment target:
+| When you need to... | Set this in `dreamvm.toml` |
+| --- | --- |
+| Compile hot functions as a service runs | Under `[build]`, use `codegen = "jit"` (the default). The `runtime_features = ["server"]` preset includes distribution, TLS, and ports. |
+| Ship to a host that restricts runtime code generation | Use `codegen = "aot-only"` for ahead-of-time native code. The `mobile-aot` preset and `allocator = "system"` suit hosts with a system allocator. Use `aot` to retain the JIT for newly loaded code, or `aot-closed` for direct calls across a fixed module set. |
+| Reduce the download | Set `shake = "modules"` to follow references from roots such as start applications and the entry module. List modules selected by name at runtime in `keep_modules`. The `deep` mode also removes debug and documentation chunks. |
+| Ship a Rust-only actor service | Set `runtime = "none"` under `[project]`. DREAM stages your Cargo binary with the SDK features you chose in `Cargo.toml`. |
 
-- **Server (`codegen = "jit"`, `runtime_features = ["server"]`):** Tiered
-  Cranelift JIT compilation (compiling hot functions and hot loops on the fly),
-  `jemalloc`, Erlang distribution, TLS, ports, and read-only boot snapshots
-  embedded in the binary's `.rodata` section (`snapshot = true`) for fast cold
-  starts. The production binary omits development-only build code such as
-  `dreamvm-build` and the `dreamvm dev` hot reload.
-- **AOT and W^X-locked targets (`codegen = "aot-only"`, `runtime_features = ["mobile-aot"]`, `allocator = "system"`):**
-  Emits and links static `.text` `.o` objects ahead of time so the executable
-  runs without a runtime JIT compiler or writable executable memory mappings.
-  Use `codegen = "aot"` when static AOT should keep the JIT compiler available
-  for dynamically loaded code, or `codegen = "aot-closed"` for direct
-  cross-module call relocations and pure leaf inlining across a closed module
-  set. A module left out of native compilation still runs; a module DREAM
-  cannot load at all is named in a build warning.
-- **Whole-program dead-code elimination (`--shake=modules|deep`):** Prunes
-  `.beam` modules that nothing can reach from the applications' start
-  callbacks, the `[project] entry` module, `[project] start_apps`, and
-  `[build] keep_modules` (`modules`), and also strips debug and documentation
-  chunks (`deep`) before embedding. A module counts as reachable when another
-  reachable module names it, including through `apply/3` with a constant
-  module atom or a `fun Module:Function/Arity` value, and modules with an
-  `-on_load` hook stay with their application. If a `.beam` file cannot be
-  decoded, the build stops and names it instead of guessing what it uses.
-- **Rust-only actor services (`[project] runtime = "none"`):** Compiles your
-  Cargo binary directly to `build/<project.name>`, linking only the `dreamvm`
-  Cargo features declared in `Cargo.toml` (such as `features = ["actors"]`,
-  adding `"cluster"` for TCP Erlang distribution or `"grains"` for durable
-  virtual actors).
+For a one-off comparison, try `dreamvm build --shake modules --output
+build/parcel-small`. To keep settings for one target, put them in
+`[targets.<triple>.build]` as described in the
+[configuration reference](../reference/configuration.md).
+
+## Package OTP applications and boot order
+
+For an existing repository, `dreamvm init` detects Mix, rebar3, Gleam, or
+Cargo. List the top-level OTP applications in `start_apps`. Each application's
+`.app` file names its prerequisites, so DREAM can start them in order.
+Use `[[project.beam_projects]]` for multiple source projects, or
+`[[project.applications]]` with a name and path for an already compiled
+application containing `ebin/` and optional `priv/` files.
+
+If a Rust binary owns the build, you can invoke `ErlangApp`, `RebarApp`,
+`GleamApp`, or `MixApp` from its `build.rs`. These builders from
+`dreamvm-build` compile and package the application when Cargo builds the
+binary. For an already compiled OTP application, the [build script example](../reference/rust-sdk/assembly.md#explicit-otp-application-trees-and-archive-limits)
+shows how to produce the archive. For a Mix application with Rust services
+or native functions, follow the [native crate linking rules](../reference/rust-sdk/assembly.md#link-native-rust-crates).
+
+## Build for another host
+
+Build with `--locked` in CI to enforce the project's Rust and BEAM lockfiles.
+Once you've installed the target's Rust libraries and linker, select the
+target explicitly, for example on a build machine set up for Linux musl.
+
+```sh
+dreamvm build --locked --target x86_64-unknown-linux-musl
+```
+
+To inspect or rebuild the generated Cargo project, run
+`dreamvm build --eject build/assembled`. The
+[build command reference](../reference/cli/project-and-dev.md#assemble-an-executable-dreamvm-build)
+covers output paths, compiler options, and dependency caches.
 
 ## Run and inspect the assembled binary
 
-Run the assembled binary as a supervised daemon with health probes and
-structured JSON logging:
+Parcel's `run` command exits after delivery. For a service manager, start the
+application explicitly from the directory where you copied the executable.
 
-```console
-$ DREAMVM_CONFIG=/etc/my_app/dreamvm.toml \
-  DREAMVM_COOKIE="$CLUSTER_COOKIE" \
-  ./build/my_app daemon
+```sh
+(cd "$release_dir" && ./parcel daemon --start parcel)
 ```
 
-- Set `[observability] health_bind = "0.0.0.0:9090"` (or `DREAMVM_HEALTH_BIND`)
-  to expose `GET /healthz` and `GET /readyz`.
-- `SIGTERM` and `SIGINT` trigger clean OTP `init:stop/0` supervision-tree
-  shutdown; configure service-manager stop ceilings (such as `systemd`'s
-  `TimeoutStopSec=`) as described in the
-  [deployment reference](../reference/operations/deployment.md).
-- Run `./build/my_app doctor` inside the deployment image to verify archive
-  digests and runtime prerequisites before traffic cutover.
+The daemon keeps Parcel running in the foreground. Press Ctrl-C to stop it.
+Use `daemon --healthz-addr 127.0.0.1:9090` alongside `--start parcel` to
+expose `/healthz` and `/readyz`. The [deployment reference](../reference/operations/deployment.md)
+covers shutdown deadlines and supplying configuration on the target host.
 
 ## Worked examples
 
-- [Single-binary packaging and operations](../../examples/13-single-binary-and-ops/README.md):
-  assembles an Elixir and Rust application into `build/ops_demo` with `.rodata`
-  snapshots, tree-shaking, `dreamvm top`, and `dreamvm inspect crashdump`.
-- [Rust BIFs and Rustler NIFs](../../examples/07-rust-bifs-and-rustler-nifs/README.md):
-  assembles a Mix application with `#[bif(typed)]` companion modules and a
-  statically linked Rustler crate.
-- [Rust and Elixir services](../../examples/06-rust-and-elixir-services/README.md):
-  a Rust-outer binary embedding a Mix application via `dreamvm.toml`.
-- [Phoenix acceptance application](../../acceptance/phoenix_app/): full
-  BEAM-only Phoenix assembly with HTTP, LiveView, Channels, PubSub, Presence,
-  and cluster tests.
-
-## Related reading
-
-- [Configuration reference](../reference/configuration.md)
-- [Building a mixed application (SDK reference)](../reference/rust-sdk/assembly.md)
-- [Deployment and operations reference](../reference/operations/deployment.md)
+- [Single-binary packaging and operations](../../examples/13-single-binary-and-ops/README.md) ships a Rust service alongside an Elixir supervision tree.
+- [Rust functions in Mix](../../examples/07-rust-bifs-and-rustler-nifs/README.md) links native functions and a Rustler crate into the application.
+- [Rust and Elixir services](../../examples/06-rust-and-elixir-services/README.md) starts from a Rust binary that embeds a Mix project.

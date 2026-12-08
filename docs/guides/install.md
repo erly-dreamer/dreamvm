@@ -1,188 +1,93 @@
-# Installing DREAM
+# Install DREAM
 
-Building DREAM from source produces a single `dreamvm` executable that runs
-Erlang, Elixir, Gleam, and Rust applications, builds standalone binaries from
-`dreamvm.toml`, and provides drop-in `erl`, `elixir`, `iex`, `mix`, and OTP
-utility entry points. DREAM is currently pre-1.0 (`0.1.0-dev`) and built from
-source; prebuilt binaries and crates.io packages are not published yet.
-
-## Build requirements
-
-A source checkout requires:
-
-- the DREAM repository checkout (which contains both the standalone `erly-*`
-  crates and the `dreamvm-*` runtime crates under `crates/`);
-- [`mise`](https://mise.jdx.dev) to install the toolchains pinned in `mise.toml`
-  and `rust-toolchain.toml` (Rust `1.100.0`, Erlang/OTP `29.1.2`, Elixir
-  `1.20.5-otp-29`, Gleam `1.19.2`, `rebar3`, `just`, and `cargo-nextest`);
-- a C compiler toolchain and standard native build utilities used by Cargo.
-
-The default `dreamvm-cli` build compiles and embeds the Erlang and Elixir
-standard libraries into the executable. Erlang/OTP and Elixir are used at build
-time; the resulting `dreamvm` binary runs on its own.
+The `dreamvm` executable runs Erlang and Elixir code, starts Rust services,
+and builds applications you can copy to another machine. Download a release
+binary from [GitHub Releases](https://github.com/erly-dreamer/dreamvm/releases)
+or build the CLI from source below. The CLI crate itself is not published to
+crates.io, so `cargo install dreamvm-cli` is not used.
 
 ## Build from source
 
-Clone the repository, trust `mise.toml`, and install the pinned toolchains:
+On the build machine you'll need Git, a C compiler and linker, and
+[mise](https://mise.jdx.dev/) to install the checkout's pinned toolchains.
+For this version they include Rust 1.100.0, Erlang/OTP 29.1.2, Elixir
+1.20.5 built for OTP 29, Gleam 1.19.2, and rebar3 3.25.1.
+The commands below use a Unix shell.
 
-```console
+```sh
 git clone https://github.com/erly-dreamer/dreamvm.git
 cd dreamvm
 mise trust
 mise install
 mise current
-```
-
-`mise current` prints the active toolchain versions and is the first check to
-run if a build reports a compiler mismatch.
-
-To verify a Rust-only actor service right away, run the rate-limiter example:
-
-```console
-mise exec -- cargo run --manifest-path examples/01-rust-rate-limiter/Cargo.toml
-```
-
-To build the full `dreamvm` executable with embedded OTP and Elixir standard
-libraries:
-
-```console
-mise exec -- cargo build --release -p dreamvm-cli
-TARGET_DIR="$(mise exec -- bash scripts/cargo-target-dir.sh)"
-"$TARGET_DIR/release/dreamvm" --version
-"$TARGET_DIR/release/dreamvm" doctor
-```
-
-`scripts/cargo-target-dir.sh` prints the Cargo target directory, which is not
-`target/` when you build from a linked worktree or set a custom target.
-
-`dreamvm doctor` validates the embedded runtime and host prerequisites.
-Contributors working inside the repository can also verify the pinned external
-OTP installation against `mise.toml`:
-
-```console
-"$TARGET_DIR/release/dreamvm" doctor --mise-toml mise.toml
-```
-
-If a build fails on a toolchain mismatch (such as `RUSTUP_TOOLCHAIN` overriding
-`rust-toolchain.toml`), see [Troubleshooting](troubleshooting.md).
-
-## Put the binary on PATH
-
-Install `dreamvm` into a directory on your `PATH`:
-
-```console
-TARGET_DIR="$(mise exec -- bash scripts/cargo-target-dir.sh)"
-install -Dm755 "$TARGET_DIR/release/dreamvm" "$HOME/.local/bin/dreamvm"
+mise exec -- cargo install --locked --path crates/dreamvm-cli --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 dreamvm --version
 ```
 
-Run `dreamvm link` to install the BEAM-tool compatibility launchers beside
-`dreamvm`:
+Cargo, Rust's build tool, has installed the executable in `$HOME/.local/bin`.
+Keep that directory on your shell's `PATH` so you can use `dreamvm` outside
+the checkout. If a compiler reports a version mismatch, compare `mise current`
+with the pins above and follow the [troubleshooting guide](troubleshooting.md).
+Repository development and test setup are in the [contributor guide](../../CONTRIBUTING.md).
+
+## Try the installed runtime
 
 ```console
+$ dreamvm elixir -e 'IO.puts(Enum.sum([1, 2, 3]))'
+6
+```
+
+That sum used the Elixir standard library inside the executable. Erlang and
+Elixir were needed to build it, but a compatible host can run that same
+command with just the binary. To see the versions bundled in your copy, run
+`dreamvm doctor --compat`. For a check of the installation and its host,
+run `dreamvm doctor`.
+
+If a script expects commands named `erl`, `iex`, or `mix`, you can give it
+those names too. Preview the entries before installing them alongside
+`dreamvm`.
+
+```sh
+dreamvm link --list "$HOME/.local/bin"
 dreamvm link "$HOME/.local/bin"
 ```
 
-`dreamvm link` creates entries for `erl`, `erlc`, `escript`, `ct_run`,
-`dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, and `heart`, plus
-`run_erl` and `to_erl` on Unix and `erl_call` in builds with the
-`distribution` feature (relative symlinks on Unix, hard links or copies with
-`.exe` suffixes on Windows). Dispatch inspects the executable basename, so shell
-wrapper scripts are not equivalent. The command is idempotent: on Unix it
-refuses to overwrite regular files or directories even with `--force`, while
-`--force` replaces existing symlinks pointing to another target (on Windows,
-`--force` replaces only entries matching its DREAM ownership record).
+With this directory first on `PATH`, typing `iex` now opens DREAM's Elixir
+shell. The [launcher reference](../reference/cli/beam-launchers.md#compatibility-command-names-dreamvm-link)
+lists the available names and explains how existing entries are handled.
 
-Verify the launchers:
+## Use the Rust SDK crates
 
-```console
-dreamvm --version
-erl -version
-iex --version
-```
+For standalone Rust applications, add `dreamvm` directly from crates.io in
+`Cargo.toml` (for example `dreamvm = { version = "0.1", default-features = false, features = ["actors"] }`,
+or `dreamvm = "0.1"` for the full BEAM and Rust runtime). Standalone format
+crates such as `erly-beam` and `erly-etf` can also be added directly from
+crates.io without linking the VM.
 
-On Unix, you can also install the checkout through the
-[local mise plugin](../../mise-dream/README.md).
+For mixed BEAM and Rust projects, use the SDK version that matches your
+installed `dreamvm` CLI. A Rust library scaffolded by `dreamvm new --elixir`
+declares `dreamvm = "=0.1.0"` in `Cargo.toml`, extracts the matching SDK into
+`.dreamvm/source`, and writes a `.cargo/config.toml` patch so offline builds
+and `rust-analyzer` resolve the exact bundled SDK without extra setup. In an
+existing mixed project, run `dreamvm init` to generate `dreamvm.toml` and set
+up those SDK patches automatically.
 
-## Build a binary with native crates
+## Build your application
 
-A default `dreamvm` build carries the DREAM and `erly-*` Cargo sources required
-by `dreamvm build`, outputting assembled executables to `build/<project.name>`
-by default. Ejecting an assembly project writes a self-contained Cargo workspace
-referring to `.dreamvm/source`, so it can be built in another directory with
-Rust alone:
-
-```console
-dreamvm build --eject build/ejected-app
-cargo check --manifest-path build/ejected-app/Cargo.toml
-```
-
-A native crate can instead depend on the SDK by path into the DREAM checkout
-that built `dreamvm`, as the repository's examples do
-(`dreamvm = { path = "../../../../crates/dreamvm" }`). The generated workspace
-then builds against that checkout rather than `.dreamvm/source`, so an ejected
-copy needs the checkout at the same path and is not self-contained. Depend on
-`dreamvm = "=0.1.0-dev"` for an eject that builds anywhere.
-
-Assembled application binaries (`build/<name>`) carry only the configured runtime
-and application bundles; keep the workstation `dreamvm` binary on `PATH` for
-subsequent `dreamvm build` runs.
+From a Mix, rebar3, Gleam, or Cargo project, run `dreamvm init` once to
+create `dreamvm.toml`. Use `dreamvm test` while you work and `dreamvm build`
+to create `build/<project.name>`. Keep the workstation CLI for future builds.
+For a first application, try [a Rust service](getting-started.md) or
+[package a Mix project and run it from an empty directory](assembly.md).
 
 ## Mix release trees and distributed nodes
 
-- **Running `mix release` artifacts:** pass `dreamvm daemon --release-root <path>`
-  for existing releases, or run `mise exec -- cargo xtask install` (writes under
-  `$HOME/.local/share/dream/<version>/` by default) when testing OTP-shaped
-  `bin/` and `erts-*/bin/` layouts with `include_erts: false`. See
-  [Mix releases](../reference/operations/mix-releases.md) for the complete
-  release contract. `--vsn <label>` replaces the default (the workspace
-  version) and must be a single token without `/`, `\`, or whitespace, because
-  it names the install directory and the release field in `start_erl.data`. The
-  command checks the release binary, the `epmd` shim, and the pinned versions
-  before writing anything. A failure after that reports the step that failed
-  and that the tree may be partially populated; fix the cause and rerun it.
-  It leaves a regular `bin/erl` it did not install alone, and `dreamvm link`
-  then reports it.
-- **Running `epmd`:** the installed `bin/epmd` forwards to an external daemon.
-  It uses `$ERL_EPMD_PATH` when set, then the first `epmd` on `PATH`, then the
-  newest Erlang that mise has installed. It never selects itself.
-- **Starting distributed nodes:** pass `--name` and `--cookie` (or configure
-  `[node]` in `dreamvm.toml` and validate with
-  `dreamvm daemon --config dreamvm.toml --check`). Without an explicit cookie,
-  DREAM follows its cookie policy using `$HOME/.erlang.cookie`. See
-  [Distributed clusters](distributed-clusters.md) and
-  [Operations deployment](../reference/operations/deployment.md).
+If you already deploy a Mix release directory, start it with
+`dreamvm daemon --release-root PATH`. The [Mix release reference](../reference/operations/mix-releases.md)
+explains the release tree, boot scripts, and runtime configuration.
 
-## Add application code
-
-To package your own Mix, `rebar3`, Gleam, or Rust project, place a
-`dreamvm.toml` manifest at the project root (or generate one with
-`dreamvm init`) and run `dreamvm run`, `dreamvm dev`, `dreamvm test`, or
-`dreamvm build`. See [Application assembly](assembly.md) and the
-[configuration reference](../reference/configuration.md).
-
-For loose `.beam` directories outside a `dreamvm.toml` project, pass `-pa <dir>`,
-`-pz <dir>`, or `ERL_LIBS`. When embedding `Vm` directly in Rust, use
-`VmConfig::from_project()`, `VmConfig::with_otp()`, `VmConfig::with_elixir()`,
-`VmConfig::library_dir(...)`, or a `RuntimeBundle`; see
-[Embedding DREAM](embedding.md).
-
-## What to do next
-
-- Run your first example with zero flags:
-  `cd examples/01-rust-rate-limiter && dreamvm run && dreamvm test`
-- Scaffold a new project: `dreamvm new --native my_service` for pure Rust, or
-  `dreamvm new --elixir my_app` for mixed Elixir and Rust.
-- Follow [Your first DREAM service](getting-started.md),
-  [Coming from Rust](coming-from-rust.md), or
-  [Coming from Erlang, Elixir, or Gleam](coming-from-beam.md).
-- Browse all 14 runnable projects in [`examples/`](../../examples/README.md).
-
-## Current pre-release limits
-
-- `cargo install dreamvm-cli` and `cargo add dreamvm` are unavailable until the
-  crates are published to crates.io; use a local `path` or `git` dependency in
-  `Cargo.toml`.
-- See [known limitations](../reference/known-limitations.md) before planning a
-  production deployment.
+To connect named nodes, configure a name and a shared distribution cookie
+on each host. Check the configuration with `dreamvm daemon --check` before
+starting the service, then follow the [distributed cluster guide](distributed-clusters.md)
+to connect and probe the nodes.
