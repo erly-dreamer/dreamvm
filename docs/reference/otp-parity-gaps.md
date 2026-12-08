@@ -16,27 +16,23 @@ documentation.
 
 OTP pin: **29.1.2**.
 
-> **Four crash-avoidance deviations**, each where OTP crashes rather than answering.
-> `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode
-> segfaults pinned OTP 29.1.2; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
-> that OTP's own encoder built and stays up. A hand-assembled `bs_init_writable`
-> with a valid OTP-small hint above DREAM's binary limit
-> enters OTP's fatal binary allocator; DREAM raises catchable
-> `error:system_limit` before allocating. When dynamic atom creation reaches
-> the configured `+t` atom-table cap, pinned OTP 29.1.2 aborts the entire emulator via
-> `erts_exit(ERTS_DUMP_EXIT, "no more index entries in atom_tab ...")` whereas
-> DREAM raises catchable `error:system_limit` in the creating process (fails the
-> module load, or drops the peer connection on inbound distribution decode) and
-> stays up. When a
-> message match specification clears a process's last active trace flag without
-> `{message, false}`, pinned OTP 29.1.2 dereferences a freed/NULL tracer ref in
-> `trace_send_session` / `trace_receive_session` and crashes with `SIGSEGV`;
-> DREAM drops trace emission cleanly and completes the send/receive. These choices favour
-> resilience over bug-for-bug replication of an upstream crash. The strongest
-> safe evidence for each deviation is named below; the fatal huge-allocation
-> case is source-locked rather than executed against OTP. All remain
-> reversible pre-1.0. See
-> [Intentional deviations](#intentional-deviations) below.
+> **Crash avoidance and memory safety.** The [intentional deviations](#intentional-deviations)
+> include four cases where pinned OTP can terminate the emulator and two where
+> native code can read uninitialized memory.
+>
+> - For a flag map that `socket:ioctl(S, sifflags, Name, Flags)` cannot encode,
+>   DREAM returns `{error, {invalid, {ioctl_flag, _}}}`.
+> - For a valid OTP-small `bs_init_writable` hint above DREAM's binary limit,
+>   DREAM raises `error:system_limit` before allocating.
+> - At the atom-table cap, the creating process gets `error:system_limit`, a
+>   module load fails, or an incoming distribution connection closes, according
+>   to which operation needed the atom.
+> - If a message match specification removes the last trace flag during a send
+>   or receive, DREAM skips that session's trace event and completes the operation.
+> - For custom native tracers, DREAM calls the enable probe with three arguments
+>   and the trace callback with five, so each receives the arguments it declares.
+> - For an incomplete frame header, `zstd:get_frame_header/1` returns
+>   `{error, <<"Src size is incorrect">>}` before exposing any header fields.
 
 ## Taxonomy
 
@@ -407,11 +403,12 @@ Not parity gaps, but durable ownership boundaries:
   `erts_internal:create_dist_channel/3` returns `badarg` as OTP does when no
   true `net_kernel` runs. The distribution BIF differential test compares all
   of this behavior with pinned OTP.
-- SCTP through the classic inet driver: DREAM links in `tcp_inet` and
-  `udp_inet` but not `sctp_inet`, so `gen_sctp:open/0,1,2` answers
-  `{error, eprotonosupport}` and `open_port({spawn_driver, "sctp_inet"}, _)`
-  raises `badarg`. That is what OTP does on a host whose kernel lacks SCTP; on
-  a host with SCTP, OTP opens the socket.
+- Opening the classic SCTP driver directly with
+  `open_port({spawn_driver, "sctp_inet"}, _)` raises `badarg` because DREAM
+  does not link that driver. On hosts with kernel SCTP support,
+  `gen_sctp:open/0,1,2` uses native socket callbacks. The
+  [compatibility matrix](beam-compat-matrix.md) lists the supported association,
+  send, receive, and socket option operations.
 - C-BEAM internal observability: run-queue edges of port work the host runs
   on its own, lock counting, and DTrace/SystemTap probes.
 - Ephemeral mid-turn GC status: OTP's `process_info(Pid, status)` can observe
