@@ -12,7 +12,7 @@ While the slowdown is happening, take a snapshot on the affected DREAM node.
 From the Erlang shell, give the file a path on that node's filesystem.
 
 ```erlang
-dreamvm:snapshot(#{path => <<"slow.dump.cbor">>, tier => section}).
+dreamvm:snapshot(#{'path' => <<"slow.dump.cbor">>, tier => section}).
 ```
 
 In IEx, pass the path and the level of detail as keyword options.
@@ -89,9 +89,11 @@ keep it inside the profiled function, then check that the count drops to one.
 
 For your own workload, narrow the pattern to its module and set the type to
 `call_time` in Erlang or `:call_time` in Elixir to measure microseconds. For
-heap words allocated by bytecode, use `call_memory` or `:call_memory`.
-Allocations inside built-ins can leave an empty report even when the
-workload allocated memory.
+words allocated on the profiled process's heap, use `call_memory` or
+`:call_memory`. A native built-in that builds a list on that heap counts
+too. Off-heap allocations add no words, and `tprof` omits zero-word rows.
+If a function is missing, repeat the profile with the same pattern and
+`call_count` to check whether it ran.
 
 Use `cprof` for inexpensive call counts across functions. In the same shell,
 run the steps in your language's column.

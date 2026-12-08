@@ -49,9 +49,12 @@ $ DREAMVM_LOG='info,dreamvm_code_server::load=trace' \
     dreamvm daemon --manifest dreamvm.toml
 ```
 
-These directives filter events that reach the host subscriber. They cannot
-restore an OTP or native event already rejected by its VM-local primary
-threshold.
+The loader emits directly to host tracing, as do the distribution and
+scheduler fairness targets. The example works at the default VM level.
+For OTP logger events or Rust `log` records emitted in a VM, both filters
+matter. For example, `DREAMVM_LOG_LEVEL=debug DREAMVM_LOG=debug` admits
+debug messages at startup and prints them at the host. A host filter alone
+cannot recover messages the VM discarded.
 
 Trace-level runtime targets can emit an event per dispatch or message. Enable
 them for bounded investigations, not steady-state production logging. The
@@ -109,9 +112,19 @@ $ systemctl kill --kill-whom=main -s USR1 my_app.service
 $ journalctl -u my_app.service -n 20
 ```
 
+In Kubernetes, if the daemon runs as PID 1 and the container includes
+`kill`, request a dump from a specific pod and check that pod's log.
+
+```console
+$ kubectl exec my-app-0 -- kill -USR1 1
+$ kubectl logs my-app-0 --tail=20
+```
+
 Use the reported path in `dreamvm inspect crashdump`. If the path is
 relative, resolve it against the service's working directory. A previous
-dump can already exist there when you request a new one.
+dump can already exist there when you request a new one. If the working
+directory is read-only, set `[observability.crashdump] path` to an absolute
+file in a writable state directory or mounted volume.
 
 Set `--crashdump-format`, `DREAMVM_CRASHDUMP_FORMAT`, or
 `[observability.crashdump] format` to `text`, `cbor`, or `both`.
@@ -196,8 +209,10 @@ Operational caveats:
 
 Enable HTTP probes with `dreamvm daemon --healthz-addr IP:PORT`,
 `DREAMVM_HEALTH_BIND`, or `[observability] health_bind`. Once the listener
-binds, `GET /healthz` returns `200`. During boot `GET /readyz` returns
-`503`, then `200` after the requested applications and distribution are ready.
+binds, `GET /healthz` returns `200` for as long as it serves, including
+during teardown. It checks only that the listener can answer. During boot
+`GET /readyz` returns `503`, then `200` after the requested applications and
+distribution are ready.
 It returns to `503` during teardown while the listener is still serving.
 Use `dreamvm cluster ping PEER` for a separate check that distribution
 accepts a connection with the probe's cookie.

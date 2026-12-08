@@ -83,7 +83,7 @@ BEAM=checkout.beam
 dreamvm erl -noshell -pa . -eval "
   {Pid, Ref} = spawn_monitor(checkout, capture, []),
   receive {'DOWN', Ref, process, Pid, _} -> ok end,
-  ok = dreamvm:snapshot(#{path => <<\"checkout.dump.cbor\">>, tier => full}),
+  ok = dreamvm:snapshot(#{'path' => <<\"checkout.dump.cbor\">>, tier => full}),
   halt()."
 ```
 
@@ -152,10 +152,11 @@ you need to know where a ring or query stopped.
 
 ## Replay the exchange
 
-Give the exporter the dump, the selected incident, and the compiled code that
-can reproduce it. In this example you know the entry function. For an
-application, supply its compiled modules with `--pa` and either let DREAM
-infer the entry or name an exported zero-argument reproducer.
+Pass the incident ID after `export`, or omit it to use the latest incident
+in the dump. Each `--pa` accepts a compiled `.beam` file or a directory
+containing those files, such as an application's `ebin/`. Repeat `--pa` for
+additional paths. DREAM can infer the entry function from the dump. Here
+you know the zero-argument reproducer, so you can name it explicitly.
 
 ```sh
 dreamvm debug export "$INCIDENT" --dump checkout.dump.cbor --pa "$BEAM" \

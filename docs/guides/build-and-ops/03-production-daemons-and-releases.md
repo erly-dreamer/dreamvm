@@ -10,15 +10,17 @@ try these commands in turn from the directory where you copied it.
 
 ```sh
 ./parcel run
-./parcel daemon --start parcel --healthz-addr 127.0.0.1:9090 --shutdown-time 10000
+./parcel daemon --healthz-addr 127.0.0.1:9090 --shutdown-time 10000
 ```
 
 `run` delivers the message and exits when the configured function returns.
 `daemon` starts the named OTP application and stays in the foreground, so
-your service manager can track the process it actually started. The command
-names `parcel` explicitly because a copied executable's daemon gets its
-start list from runtime configuration and repeatable `--start APP` options.
-It doesn't call Parcel's delivery function.
+your service manager can track the process it actually started. In a directory
+without a manifest, this command starts `parcel` from the `[project] start_apps`
+list embedded at build time. Loading a manifest or runtime overlay, or passing
+`--start APP`, disables that fallback. With runtime configuration, the daemon
+starts its configured applications plus any repeatable `--start` entries.
+The delivery function is the entry point for `run` only.
 
 **Already have a release directory?** For Elixir, follow the
 [Mix release and Phoenix steps](#serve-phoenix-assets-and-start-the-endpoint).
@@ -49,9 +51,10 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/readyz
 Once your application has started, both requests should print `200`. They answer
 different questions during boot. As soon as the probe listener is serving,
 `/healthz` can answer `200`, while `/readyz` answers `503` until OTP has
-finished booting and the requested applications have started. If the probe
-port is already occupied, DREAM can continue running after logging the bind
-error, so check the listener as well as the process.
+finished booting and the requested applications have started. During teardown
+`/readyz` goes back to `503` while `/healthz` stays `200` until the listener
+closes. If the probe port is already occupied, DREAM can continue running
+after logging the bind error, so check the listener as well as the process.
 
 Press Ctrl-C in the first terminal when you're done. For a web service, also
 make a request on the application's own port. A ready VM and a working
@@ -98,7 +101,10 @@ Follow it with a real start and a request to check that the application works.
 `dreamvm.toml` in its working directory. To layer a site-specific runtime file
 over the base, use `--config FILE` or `DREAMVM_CONFIG`. Recognized environment
 variables override that file, and explicit options such as `--log-level` and
-`--healthz-addr` take priority. The daemon defaults to the `prod` profile.
+`--healthz-addr` take priority. For settings such as the node name, OTP
+flags in `vm.args` take priority over environment and TOML settings, and
+an explicit DREAM option such as `--name` wins over both. The daemon
+defaults to the `prod` profile.
 Keep application settings such as database credentials in the application's
 runtime configuration. For all supported keys and their sources, use the
 [configuration reference](../../reference/configuration.md).
@@ -118,14 +124,18 @@ holding the binary.
 ```
 
 Here `9100` is the distribution listener and `4370` is the registry.
-Configure peers to use the same registry port and cookie. Use `--sname` for
-a short node name with an undotted host, or `--name` for long names as above.
+The default registry address is `127.0.0.1:4369`. For this local test,
+pass `--epmd-address 127.0.0.1:4370` to `dreamvm cluster ping` or
+`dreamvm top --node` as well. Leave `ERL_DIST_PORT` unset for this example
+so the node registers with EPMD. Setting it selects a fixed port for both
+listening and dialing. Use `--sname` for a short node name with an undotted host, or
+`--name` for long names as above.
 The [daemon and cluster command reference](../../reference/cli/daemon-and-cluster.md)
 covers cookie sources, Erlang launch arguments, and how to ping a named node.
 
 | `--epmd-mode` | What happens when the node needs EPMD |
 | --- | --- |
-| `auto` (default) | Reuse a registry that answers at the configured address, or start one on that port. |
+| `auto` (default) | Reuse a registry that answers at the configured address, or bind that port on all interfaces in the address family. |
 | `embedded` | Start a registry on all interfaces in the address family at the selected port. |
 | `external` | Use a separately managed registry at the configured address. |
 | `private` | Start a registry bound to the exact address supplied. A loopback address keeps it local. |
@@ -150,8 +160,11 @@ resulting application and its `priv/` files. This order lets a browser fetch
 the fingerprinted file that the page names, even on a host with no asset
 toolchain.
 
-For a single executable, supply the endpoint's production settings at
-startup. In an Erlang `sys.config`, put `{server, true}` in the options for
+The single executable from `dreamvm build` does not run Mix's
+`config/runtime.exs`. If that file normally reads `SECRET_KEY_BASE`,
+`DATABASE_URL`, or `PORT`, supply the corresponding application settings in
+`sys.config` at deployment time, or use the Mix release below to read the
+variables. In an Erlang `sys.config`, put `{server, true}` in the options for
 the Phoenix endpoint. This example shows where the setting goes for
 `MyAppWeb.Endpoint`.
 
@@ -207,7 +220,8 @@ Description=Parcel delivery service
 Type=notify
 NotifyAccess=main
 User=parcel
-WorkingDirectory=/opt/parcel
+StateDirectory=parcel
+WorkingDirectory=/var/lib/parcel
 ExecStartPre=/opt/parcel/bin/parcel daemon --manifest /etc/parcel/dreamvm.toml --check
 ExecStart=/opt/parcel/bin/parcel daemon --manifest /etc/parcel/dreamvm.toml --shutdown-time 10000
 Restart=on-failure
@@ -217,44 +231,55 @@ TimeoutStopSec=15s
 WantedBy=multi-user.target
 ```
 
-DREAM sends `READY=1` to systemd when it marks the node ready, so dependent
-units can wait for application startup. With the default signal handling,
+The service account can write crashdumps in its state directory even if
+`/opt/parcel` is read-only. DREAM sends `READY=1` to systemd when it marks
+the node ready, so dependent units can wait for application startup.
+With the default signal handling,
 `SIGTERM` after boot asks OTP to stop its applications and lets their
 supervision trees shut down. During teardown DREAM clears readiness and sends
 `STOPPING=1`. A `SIGTERM` during boot cancels startup.
 
 Here `--shutdown-time 10000` gives OTP ten seconds to drain before it forces
 the remaining processes to stop. An explicit `--shutdown-time 0` allows an
-unbounded drain. If you omit the option, OTP uses `-shutdown_time` from the
-launch arguments when present and otherwise waits indefinitely. In a release's
-`vm.args`, OTP's own `-shutdown_time 0` starts an immediate timer. The unit's
-15-second stop deadline leaves time for the VM to finish and exit. For a web
-service, take the instance out of traffic and let its HTTP server finish
+unbounded drain. Without the option, the daemon honors OTP's `-shutdown_time`
+in milliseconds from the launch arguments. If that too is absent, it uses an
+explicit `[vm] shutdown_timeout` in TOML (integer seconds or a string such as
+`"10s"` or `"500ms"`). With all three unset, the drain is unbounded. In a
+release's `vm.args`, OTP's own `-shutdown_time 0` starts an immediate timer.
+The unit's 15-second stop deadline leaves time for the VM to finish and exit.
+For a web service, take the instance out of traffic and let its HTTP server finish
 in-flight requests within that budget. Try a stop under load with a request
 whose completion you can observe.
 
 In a container, copy a binary built for the image's CPU and C library and
 start the daemon directly so it receives `SIGTERM`. This Kubernetes pod spec
 fragment assumes a `parcel` image containing `/opt/parcel/bin/parcel`.
-It supplies the start application and probe address on the command line.
+The image includes `sleep` for the shutdown hook.
 
 ```yaml
 spec:
-  terminationGracePeriodSeconds: 15
+  terminationGracePeriodSeconds: 20
   containers:
     - name: parcel
       image: parcel:0.1
       command: ["/opt/parcel/bin/parcel"]
       args: ["daemon", "--start", "parcel", "--healthz-addr", "0.0.0.0:9090", "--shutdown-time", "10000"]
+      lifecycle:
+        preStop:
+          exec: {command: ["sleep", "5"]}
       readinessProbe:
         httpGet: {path: /readyz, port: 9090}
       livenessProbe:
         httpGet: {path: /healthz, port: 9090}
 ```
 
-The kubelet reaches the probe on the pod's IP, which is why this listener
-binds beyond loopback. Keep the probe port off the public Service. If your
-builder runs on a different platform, install the target's linker and native
+The five-second hook gives routing changes time to propagate before
+`SIGTERM`. It counts toward the pod's 20 seconds, leaving ten seconds for
+the OTP drain and five for exit. The kubelet reaches the probe on the pod's
+IP, which is why this listener binds beyond loopback. Keep the probe port
+off the public Service. The [deployment reference](../../reference/operations/deployment.md#kubernetes)
+includes a Dockerfile and a StatefulSet with peer discovery. If your builder
+runs on a different platform, install the target's linker and native
 dependencies and [test the cross-build](02-codegen-shaking-and-cross-builds.md#build-for-the-host-that-will-run-it)
 inside the intended image.
 

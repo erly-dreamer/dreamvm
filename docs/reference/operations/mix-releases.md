@@ -70,9 +70,11 @@ installed elsewhere needs `--release-root` or `DREAMVM_RELEASE_ROOT`.
 
 ## Configuration and overrides
 
-Normal DREAM precedence still applies. Explicit CLI options win, followed by
-environment settings, `dreamvm.toml`, release defaults, and built-in defaults.
-Common overrides are:
+For the node name and cookie, explicit `--name` or `--cookie` options win
+over OTP flags such as `-name` and `-setcookie` in the release's `vm.args`.
+Those flags in turn override `DREAMVM_NODE` and `DREAMVM_COOKIE`, which
+override `dreamvm.toml`. If `vm.args` leaves the name and cookie unset,
+you can supply both from the service environment.
 
 ```bash
 DREAMVM_NODE=my_app@node.example.com \
@@ -229,8 +231,7 @@ equivalents remain available:
 
 ```bash
 # Attach a remote Erlang shell.
-dreamvm erl --name console@host --cookie "$DREAMVM_COOKIE" \
-  -- -remsh my_app@host
+dreamvm erl -setcookie "$DREAMVM_COOKIE" -remsh my_app@host
 
 # Make a simple RPC call.
 dreamvm cluster rpc my_app@host erlang system_info --arg schedulers_online \
@@ -255,6 +256,7 @@ copy it into `dreamvm.toml`.
 | `-boot`, `-boot_var` | Selects and configures a boot script. |
 | `-mode embedded\|interactive` | Selects code loading mode. |
 | `+P`, `+Q`, `+S`, `+A` | Applies the corresponding supported capacity setting. |
+| `-shutdown_time MS` | Sets the OTP drain timer in milliseconds. An explicit `--shutdown-time MS` wins. With neither flag, an explicit `[vm] shutdown_timeout` supplies integer seconds or a duration string such as `"500ms"`. Otherwise the drain is unbounded. |
 | `+K true` | Accepted as a no-op; DREAM uses Tokio for host I/O. |
 | `-heart` | Supported on Unix (runs DREAM's `{packet, 2}` watchdog and `HEART_COMMAND`); withheld with a warning on non-Unix platforms. |
 

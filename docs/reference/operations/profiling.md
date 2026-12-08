@@ -60,7 +60,8 @@ group their results by process by default.
 
 ### Allocation totals under `:call_memory`
 
-`Words` measures heap words allocated on the profiled process. For example,
+`Words` counts allocations on the profiled process's heap by both BEAM
+bytecode and native built-ins. For example,
 `lists:duplicate(4, a)` builds a list on that heap, so the call records
 allocation even when DREAM handles it in native code. Returning an existing
 atom from `persistent_term:get/1` can record a call with zero words.

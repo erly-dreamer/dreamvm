@@ -116,7 +116,8 @@ curl -i http://127.0.0.1:9090/readyz
 
 A 200 from `/healthz` means the daemon's listener answers. Readiness can
 still be 503 while applications start. Once boot completes, `/readyz`
-returns 200, and it returns to 503 when shutdown begins.
+returns 200. During teardown, `/readyz` returns 503 while `/healthz` keeps
+returning 200 until the listener closes.
 
 **Which requests are slow?** In an application using the BEAM `telemetry`
 library, emit an event when a token request completes. With a duration
@@ -152,16 +153,16 @@ by default. If you suspect a native function is holding up a scheduler,
 the fairness log target lets you see which calls overrun their time slice.
 
 ```sh
-DREAMVM_LOG_LEVEL=debug DREAMVM_LOG='info,dreamvm::fairness=debug' \
-  dreamvm daemon --config dreamvm.toml
+DREAMVM_LOG='info,dreamvm::fairness=warn' \
+  dreamvm daemon --manifest dreamvm.toml
 ```
 
-The startup level lets debug events through the VM's primary filter.
-`RUST_LOG` is the environment variable Rust's tracing subscriber reads
-for its output filter. `DREAMVM_LOG` overrides it. A tracing target names
-the source of an event, so `dreamvm::fairness=debug` shows debug events
-for scheduler fairness while `info` sets the level elsewhere.
-Match the overrun's timestamp to the slow request.
+Fairness overruns emit warnings directly to host tracing. Look for the
+function name and CPU time at the timestamp of the slow request. Here
+`dreamvm::fairness=warn` selects those warnings and `info` sets the host
+level elsewhere. `DREAMVM_LOG` takes priority over `RUST_LOG`. To see debug
+messages from the VM logger too, set both `DREAMVM_LOG_LEVEL=debug` and a
+host filter that admits debug events, such as `DREAMVM_LOG=debug`.
 
 Try the same burst twice. If the vault's counter advances but latency keeps
 climbing, take its pid and the slow input into [Profiling and tuning](02-profiling-and-tuning.md).

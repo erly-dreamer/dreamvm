@@ -30,8 +30,8 @@ keeps private files such as templates in `priv/`. Save this function in
 ```elixir
 defmodule Parcel.Delivery do
   def run do
-    path = Path.join(:code.priv_dir(:parcel), "message.txt")
-    IO.write(File.read!(path))
+    file = Path.join(:code.priv_dir(:parcel), "message.txt")
+    IO.write(File.read!(file))
   end
 end
 ```

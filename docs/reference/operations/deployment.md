@@ -14,10 +14,9 @@ executable, its configuration, and any application-owned external resources.
 
 ## Quick start: deploy in four commands
 
-For an application named `my_app`, list the OTP applications to start in
-`[project] start_apps` in your production manifest, or pass `--start my_app`
-to the daemon. An OTP application is a named group of BEAM modules that can
-start and stop together. Build on a machine with the project's toolchains,
+List the OTP applications to start in `[project] start_apps`. An OTP
+application is a named group of BEAM modules that can start and stop
+together. Build on a machine with the project's toolchains,
 then run the last three commands on the target with the executable and manifest.
 
 ```console
@@ -30,6 +29,19 @@ $ ./build/my_app daemon --manifest dreamvm.toml
 The locked build uses the project's lockfiles and ignores `dreamvm.local.toml`.
 On the target, `doctor` checks the executable and its host. The last command
 keeps the node in the foreground so the service manager can follow its lifetime.
+
+If you deploy only the executable, `./build/my_app daemon` uses the start
+list embedded by `dreamvm build`. This fallback applies only when the daemon
+loads no manifest (including a discovered `dreamvm.toml`), loads no overlay
+from `--config` or `DREAMVM_CONFIG`, and receives no `--start`. Otherwise it
+starts the runtime configuration's list plus any `--start APP` entries. An
+empty list in a deployed manifest stays empty unless you add `--start`.
+
+A single executable built by `dreamvm build` does not execute Mix's
+`config/runtime.exs`. If that file reads `SECRET_KEY_BASE`, `DATABASE_URL`,
+or `PORT`, provide the resulting endpoint and database settings in a protected
+`sys.config` and pass `--sys-config FILE`. To have the release read those
+variables itself, deploy its Mix release directory with `--release-root`.
 
 The systemd example assumes you installed the executable at `/opt/my_app/bin/my_app` and
 the manifest at `/etc/my_app/dreamvm.toml`. For a worked example with probes
@@ -63,6 +75,9 @@ when no cookie is available.
 A relative path such as `[logging] file` resolves against the directory of
 the manifest or overlay that sets it. A relative path supplied on the command
 line or in the environment uses the service's working directory.
+For overlapping settings such as the node name, explicit DREAM options take
+priority over OTP flags from `vm.args`, which override the environment and
+TOML. For example, check `vm.args` for `-name` before changing `[node] name`.
 
 ## Process contract
 
@@ -71,7 +86,9 @@ to the service manager. Unless a log file is configured, logs go to stderr.
 
 The health listener is optional:
 
-- `/healthz` returns `200` while the listener is running.
+- `GET /healthz` returns `200` whenever the listener can answer, including
+  during boot and teardown. It does not check application progress. After
+  the listener closes, neither probe can return an HTTP status.
 - `/readyz` returns `503` during boot and `200` after configured applications
   have started. `dreamvm daemon` boots through OTP's real `init:boot/1` and
   waits until `{progress, started}` and all `[project] start_apps` / `--start`
@@ -112,10 +129,12 @@ booted once its configured applications run and `init` reports `started`.
 
 `--shutdown-time 30000` gives OTP's `init` 30 seconds to stop applications
 before it forces the remaining processes to terminate. Zero lets them drain
-indefinitely. When you omit the option, a guest `-shutdown_time` takes
-precedence over an explicit `[vm] shutdown_timeout` in `dreamvm.toml`. Set a
-longer wall-clock deadline in the service manager, such as the 35 seconds in
-the examples below. For the full precedence rules, see
+indefinitely. Without the option, OTP's `-shutdown_time` in milliseconds
+applies, including an immediate timer for `-shutdown_time 0`. The next
+fallback is an explicit `[vm] shutdown_timeout` in `dreamvm.toml`, given as
+integer seconds or a string such as `"30s"` or `"500ms"`. With all three
+unset, the drain is unbounded. Allow extra time in the service manager for
+shutdown hooks and process exit. For the full precedence rules, see
 [VM tuning](vm-tuning.md#shutdown-deadline--shutdown_time-and-code-mode--mode).
 
 ### Exit status
@@ -148,7 +167,8 @@ Type=notify
 NotifyAccess=main
 User=my_app
 Group=my_app
-WorkingDirectory=/opt/my_app
+StateDirectory=my_app
+WorkingDirectory=/var/lib/my_app
 EnvironmentFile=/etc/my_app/environment
 ExecStartPre=/opt/my_app/bin/my_app daemon --manifest /etc/my_app/dreamvm.toml --check
 ExecStart=/opt/my_app/bin/my_app daemon --manifest /etc/my_app/dreamvm.toml --shutdown-time 30000
@@ -165,6 +185,12 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 ```
+
+By default, the daemon writes crashdumps in its working directory. Here
+systemd creates a writable state directory for `my_app`, so the executable
+can stay on a read-only mount. If `WorkingDirectory` must be read-only,
+set `[observability.crashdump] path` to an absolute file in the writable
+directory, such as `/var/lib/my_app/erl_crash.dump`.
 
 The environment file can contain the cookie without putting it in the unit:
 
@@ -185,11 +211,24 @@ $ journalctl -u my_app -f
 
 ## Kubernetes
 
-Start with a non-distributed, single-replica application. This keeps ordinary
-container deployment separate from cluster identity and discovery. The
-application code remains inside the executable, and
-`terminationGracePeriodSeconds` enforces the pod's hard shutdown deadline while
-`init:stop/0` drains OTP applications:
+Start with a single-replica application. For a statically linked Linux
+`build/my_app` targeting the pod's CPU, this Dockerfile copies the binary
+and starts it as PID 1. BusyBox supplies the `sleep` and `kill` commands
+used below. For a dynamically linked build, choose a base with its required
+C library and shared libraries.
+
+```dockerfile
+FROM busybox:1.36
+COPY build/my_app /app/my_app
+USER 65534:65534
+WORKDIR /tmp
+ENTRYPOINT ["/app/my_app"]
+CMD ["daemon"]
+```
+
+Build and publish the image to your registry, then substitute its tag for
+`registry.example/my-app:1.0` in the manifests below. This Deployment mounts
+the start list and probe address from a ConfigMap.
 
 ```yaml
 apiVersion: v1
@@ -229,10 +268,10 @@ spec:
       labels:
         app: my-app
     spec:
-      terminationGracePeriodSeconds: 35
+      terminationGracePeriodSeconds: 40
       containers:
         - name: my-app
-          image: registry.example/my-app:<version>
+          image: registry.example/my-app:1.0
           command: ["/app/my_app"]
           args:
             - daemon
@@ -240,6 +279,9 @@ spec:
             - /etc/my_app/dreamvm.toml
             - --shutdown-time
             - "30000"
+          lifecycle:
+            preStop:
+              exec: {command: ["sleep", "5"]}
           ports:
             - name: application
               containerPort: 4000
@@ -269,41 +311,97 @@ Use an immutable image tag or digest so you can roll back to the same build.
 The Service exposes application port 4000, while the kubelet probes port
 9090 directly. A successful readiness probe confirms VM startup. Make an
 application request to check that the service can handle traffic.
+During an incident, [request a live crashdump](observability.md#crashdumps)
+and copy it from the pod before replacement if you use ephemeral storage.
 
 Put service-critical initialization in an OTP application named in
 `[project] start_apps`. The daemon waits for that startup call to finish.
 An Erlang startup expression such as `-eval` can still be running after the
-boot script has reported `started`. Before replacing a pod, remove it from
-traffic and give the application time to finish in-flight requests.
+boot script has reported `started`. During pod termination, the five-second
+`preStop` delay gives Service routing changes time to propagate before
+`SIGTERM`. The hook uses part of the 40-second grace period, leaving 30
+seconds for the OTP drain and five for process exit. Adjust the delay to
+the time your load balancer needs. See the [pod termination sequence](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination-flow).
 
 ### Distributed pods
 
-Each running BEAM node needs its own name so peers can reach a specific
-pod. For a DREAM cluster that dials peers on a fixed port, configure the
-following settings.
+Each BEAM node needs a distinct, reachable name. This two-pod example uses
+the first pod as a seed. Create a Secret named `my-app-cookie` with the
+shared cookie under the key `cookie` in the same namespace. The headless
+Service publishes pod names before readiness so peers can find each other
+during boot. Keep client traffic on a separate Service that honors readiness.
 
-- a StatefulSet and headless Service that give every pod a stable, unique,
-  reachable hostname;
-- a unique `DREAMVM_NODE=name@host` for every pod;
-- the same cookie supplied from a Kubernetes Secret through `DREAMVM_COOKIE`;
-- `DREAMVM_COOKIE_MODE=fail_if_missing`;
-- one fixed `ERL_DIST_PORT` on every pod, which makes DREAM dial the peer's
-  hostname at that port and bypass EPMD; and
-- a `[node] seed_nodes` list or another discovery layer that supplies the
-  complete `name@host` identities to dial.
+```yaml
+apiVersion: v1
+kind: Service
+metadata: {name: my-app-peers}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: my-app-cluster}
+  ports: [{name: distribution, port: 9100}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: my-app-peers}
+data:
+  dreamvm.toml: |
+    [project]
+    start_apps = ["my_app"]
+    [node]
+    seed_nodes = ["my_app@my-app-0.my-app-peers"]
+    [observability]
+    health_bind = "0.0.0.0:9090"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: my-app}
+spec:
+  serviceName: my-app-peers
+  replicas: 2
+  selector: {matchLabels: {app: my-app-cluster}}
+  template:
+    metadata: {labels: {app: my-app-cluster}}
+    spec:
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: my-app
+          image: registry.example/my-app:1.0
+          args: ["daemon", "--manifest", "/etc/my_app/dreamvm.toml", "--shutdown-time", "30000"]
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: DREAMVM_NODE, value: "my_app@$(POD_NAME).my-app-peers"}
+            - {name: ERL_DIST_PORT, value: "9100"}
+            - {name: DREAMVM_COOKIE_MODE, value: fail_if_missing}
+            - name: DREAMVM_COOKIE
+              valueFrom: {secretKeyRef: {name: my-app-cookie, key: cookie}}
+          readinessProbe: {httpGet: {path: /readyz, port: 9090}}
+          livenessProbe: {httpGet: {path: /healthz, port: 9090}}
+          lifecycle: {preStop: {exec: {command: ["sleep", "5"]}}}
+          volumeMounts: [{name: config, mountPath: /etc/my_app, readOnly: true}]
+      volumes: [{name: config, configMap: {name: my-app-peers}}]
+```
 
-If peer discovery is part of boot, set `publishNotReadyAddresses: true` on the
-headless Service so pod DNS does not depend on `/readyz` becoming healthy first.
-Without it, readiness and `sync_nodes` can wait on each other.
+The second pod dials `my_app@my-app-0.my-app-peers` on port 9100.
+`ERL_DIST_PORT` sets the default distribution listener port and tells DREAM
+to dial peers on that fixed port without EPMD. Use the same port on each
+pod. It takes priority over both `--listen-port` and `[node] port_range`.
+Without `ERL_DIST_PORT`, `--listen-port` sets only the local listener
+and takes priority over `[node] port_range`. With only a range, the listener
+tries ports from low to high. With none of these settings, the OS chooses.
 
 If peers use the Erlang Port Mapper Daemon (EPMD) to find distribution
 ports, configure a registry they can all reach. DREAM uses one numeric
-`--epmd-address IP:PORT` (or `[node] epmd`) for peer lookups. Select how
+`--epmd-address IP:PORT` (or `[node] epmd`) for peer lookups. The default
+address is `127.0.0.1:4369`. For a custom registry, pass its reachable numeric
+address to `dreamvm top --node` and `dreamvm cluster ping` with
+`--epmd-address`. These clients require EPMD registration. Select how
 the node uses it with `--epmd-mode`, `DREAMVM_EPMD_MODE`, or `[node] epmd_mode`.
 
 | Mode | Registry behavior |
 | --- | --- |
-| `auto` (default) | Use the registry if it answers, otherwise start one on the configured port. |
+| `auto` (default) | Use the registry if it answers, otherwise bind the configured port on every interface in the address family (by default, `0.0.0.0:4369`). |
 | `embedded` | Start a registry on that port on all interfaces of the address family. |
 | `external` | Connect to a separately managed registry at the configured address. |
 | `private` | Bind exactly the configured address. A loopback address keeps the registry local. |

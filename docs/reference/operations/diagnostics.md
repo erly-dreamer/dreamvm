@@ -31,9 +31,9 @@ $ DREAMVM_LOG='info,dreamvm_code_server::load=trace' \
     dreamvm daemon --manifest /etc/my_app/dreamvm.toml
 ```
 
-The loader logs which compiled modules it finds in the application bundle
-and on the code path. Match the module named in the startup error to its
-lookup in that trace.
+The loader emits these events directly to host tracing, so this filter works
+with the default VM log level. Look for the module named in the startup error
+among the modules resolved from the bundle or code path.
 
 ## A node cannot join the cluster
 
@@ -54,13 +54,18 @@ returns `pang`, compare these settings on the two sides.
   order](../configuration.md#cookie-precedence) for overrides.
 - For EPMD-based discovery, both nodes can reach the registry at `[node] epmd`,
   and the target has registered its distribution port there.
-- The configured distribution port (`ERL_DIST_PORT` or `[node] port_range`) is
-  reachable through the firewall.
+- The peer's distribution listener is reachable through the firewall. Check
+  the [listener and registry settings](deployment.md#distributed-pods).
 - Every node in a TLS distribution cluster trusts the same CA and presents a
   certificate valid for its configured identity (`[node.tls]`).
 
-Enable the distribution trace target during a reproduction to see errors
-from peer admission and connection setup.
+For a nondefault registry, pass its numeric address to the probe itself,
+for example `dreamvm cluster ping target@host --cookie "$COOKIE" --epmd-address 127.0.0.1:4370`.
+Remote `dreamvm top --node` accepts the same option. Both tools look up the
+target in EPMD and default to `127.0.0.1:4369`.
+
+Enable the distribution host trace during a reproduction to see errors
+from listener startup or sends waiting for peer admission.
 
 ```console
 $ DREAMVM_LOG='info,dreamvm_cluster=debug' \
@@ -71,7 +76,8 @@ $ DREAMVM_LOG='info,dreamvm_cluster=debug' \
 
 Check the sending node's view of its peers. Here `sender@host` is the node
 that sent the message. The status command asks that node for its visible and
-hidden connections.
+hidden connections. To inspect it interactively, `dreamvm erl` takes OTP's
+`-setcookie` and `-remsh` flags directly.
 
 ```console
 $ dreamvm cluster status sender@host --cookie "$COOKIE"
@@ -114,7 +120,7 @@ handled the suspect request, take a snapshot from that same shell.
 
 ```erlang
 dreamvm_debug:shadow_stack(my_worker, #{head => 16, tail => 64}).
-dreamvm:snapshot(#{path => <<"worker.dump.cbor">>, tier => full}).
+dreamvm:snapshot(#{'path' => <<"worker.dump.cbor">>, tier => full}).
 ```
 
 Once the snapshot call returns successfully, run `dreamvm debug rings
@@ -170,9 +176,11 @@ $ dreamvm inspect crashdump query --tier summary erl_crash.dump.cbor
 $ dreamvm debug export --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin --out incident.sim.cbor
 ```
 
-Export needs the compiled code for a zero-argument entry function that can
-reproduce the incident. Keep that code with the scenario and compare its
-replayed failure with the dump, as in [Time travel and forensics](../../guides/observability-and-debugging/03-time-travel-and-forensics.md).
+This exports the latest incident in the dump. To select a different one,
+pass its numeric ID immediately after `export`. Supply `--pa` for each
+compiled `.beam` file or directory of modules needed by the zero-argument
+entry function that reproduces the failure. Keep that code with the scenario
+and compare its replayed failure with the dump, as in [Time travel and forensics](../../guides/observability-and-debugging/03-time-travel-and-forensics.md).
 
 Include the DREAM version (`dreamvm --version`), effective configuration with
 secrets redacted (`dreamvm config effective`), the crash reason, and the
@@ -180,16 +188,19 @@ smallest known reproduction when reporting a fault.
 
 ## Useful trace targets
 
-Set `DREAMVM_LOG` to a comma-separated host trace filter. It takes
-precedence over `RUST_LOG`. For events that pass through the VM logger, the
-[primary log threshold](observability.md#runtime-logs) applies first.
+All targets below emit directly to host tracing. Set `DREAMVM_LOG` to select
+their levels, even when the VM is at its default `notice` threshold.
+`RUST_LOG` supplies the host filter if `DREAMVM_LOG` is unset. OTP logger
+events and Rust `log` records emitted in a VM also have to pass that VM's
+[primary log threshold](observability.md#runtime-logs). For debug output
+from both, use `DREAMVM_LOG_LEVEL=debug DREAMVM_LOG=debug`.
 
 | Target | Events |
 | --- | --- |
 | `dreamvm_code_server::load` | Each `.beam` module resolved and prepared from bundles or code paths |
-| `dreamvm::reload` | Live code-reload commits and module generation switches |
+| `dreamvm::reload` | Reloaded exports whose signatures conflict with an active caller |
 | `dreamvm::behaviour` | Behaviour callback signature warnings during live reload |
 | `dreamvm::fairness` | Repeated CPU overruns in synchronous native functions |
-| `dreamvm_cli::compat` | Compatibility translations and ignored OTP launcher flags |
-| `dreamvm_cluster` | Distribution handshakes, peer reconnects, and node state changes |
+| `dreamvm_cli::compat` | Warnings for unsupported launcher flags |
+| `dreamvm_cluster` | Distribution listener failures and sends interrupted before peer admission |
 | `dreamvm_bif_io` | Network reactor wake and inet polling warnings |
