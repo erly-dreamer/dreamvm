@@ -232,13 +232,6 @@ against the [known limitations](docs/reference/known-limitations.md) before swit
 | Separate microservice or sidecar | Separate OS process and address space | RPC or another wire protocol | Application handles requests and failures | Operate another service |
 | **DREAM** | Safe Rust actors own their state. Async actors yield cooperatively off the BEAM schedulers, and supervisors can restart them after panics. `unsafe` native code shares the host process. | Direct BIF or mailbox message, with distribution across nodes | First-class BEAM PIDs, mailboxes, links, and OTP supervisors | Embed in Rust or build one mixed executable |
 
-### When another approach is simpler
-
-- If your app relies on C `.so` NIFs, stock OTP loads those shared libraries directly.
-- If your Rust service only needs async I/O and channels without supervision
-  trees or distribution, plain Tokio keeps the stack smaller.
-- For hostile native code, use a separate OS process with restricted permissions or a sandboxed container.
-
 ## Choose your starting point
 
 | What do you want to do? | Start here |
