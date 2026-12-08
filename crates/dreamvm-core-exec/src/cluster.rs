@@ -33,7 +33,7 @@ use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeEvent, CodeEventKind, CodeGen, CodeLoadError, CodeModule,
     CodeOpKind, CodeOpOutcome, CodeOpReceiptKey, CodeOpResult, CodeServer, FAULT_MAX_HEAP_KILLED,
     FAULT_UNCAUGHT_EXCEPTION, ImageSource, MAX_ARG, NUM_F_REGS, PreparedCode, PurgeStep,
-    StagedBinaryLoad, StagedCodeOp, StagedImage,
+    SettledCodeOpWatch, StagedBinaryLoad, StagedCodeOp, StagedImage,
 };
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::literal_release::CLA_SCAN_WORDS_PER_RED;
@@ -15745,8 +15745,7 @@ impl SimCluster {
     /// Discards the images whose `on_load` function a halt interrupted, and reopens the old
     /// generation that a purge had closed.
     fn abandon_code_work(&mut self) {
-        self.code_server.stop_code_op_watches();
-        self.code_server.run_settled_code_op_watches();
+        let mut settled = self.code_server.stop_code_op_watches();
         if self.code_server.purge_prepared().is_some()
             && let Some((module, _)) = self.mutate_code_server(CodeServer::abort_prepared_purge)
         {
@@ -15758,33 +15757,39 @@ impl SimCluster {
             self.abort_call_actor(active.owner);
             self.mutate_code_server(|cs| cs.finish_on_load(active.module, active.mod_id, false));
             if let OnLoadRequester::Load(Some(receipt)) = active.requester {
-                active.load_answer(receipt, false).record(&self.code_server);
+                settled.extend(active.load_answer(receipt, false).record(&self.code_server));
             }
             for shard in &mut self.shards {
                 shard.wake_on_load_waiters(active.module);
                 shard.wake_load_binary_waiters(active.module, false);
             }
         }
+        for s in settled {
+            s.invoke();
+        }
     }
 
     /// Processes completed `-on_load` hooks, staged `code:load_binary/3` payloads, and lazy
     /// `.beam` autoload requests between turns (`0` locks on the hot turn path).
     pub fn service_code_traps(&mut self) -> bool {
-        let progressed = self.run_code_pass();
-        self.code_server.run_settled_code_op_watches();
+        let (progressed, settled) = self.run_code_pass();
+        for s in settled {
+            s.invoke();
+        }
         progressed
     }
 
-    fn run_code_pass(&mut self) -> bool {
+    fn run_code_pass(&mut self) -> (bool, Vec<SettledCodeOpWatch>) {
         if let Some(code) = self.shards.iter().find_map(|shard| shard.halt_status) {
             self.halt_status.get_or_insert(code);
         }
         if self.halt_status.is_some() {
             self.abandon_code_work();
-            return false;
+            return (false, Vec::new());
         }
 
         let mut progressed = false;
+        let mut settled: Vec<SettledCodeOpWatch> = Vec::new();
 
         // 1. Finalize any completed `-on_load` owner processes.
         let mut idx = 0usize;
@@ -15796,9 +15801,7 @@ impl SimCluster {
                     .finish_staged_on_load(active.module, active.owner)
                     .is_ok();
                 if let Some(answer) = active.answer(&self.code_server, loaded) {
-                    answer.record(&self.code_server);
-                    // An early wake can have left the caller on this list instead of
-                    // the `on_load` one.
+                    settled.extend(answer.record(&self.code_server));
                     for shard in &mut self.shards {
                         shard.wake_load_binary_waiters(active.module, false);
                     }
@@ -15846,7 +15849,9 @@ impl SimCluster {
             if let Some(staged) = staged
                 && let Some(receipt) = receipt
             {
-                CodeOpAnswer::of_load(receipt, first, staged).record(&self.code_server);
+                settled.extend(
+                    CodeOpAnswer::of_load(receipt, first, staged).record(&self.code_server),
+                );
             }
             for shard in &mut self.shards {
                 shard.wake_load_binary_waiters(first, staged.is_none());
@@ -15873,7 +15878,7 @@ impl SimCluster {
                     answer
                 }
             };
-            answer.record(&self.code_server);
+            settled.extend(answer.record(&self.code_server));
             for shard in &mut self.shards {
                 shard.wake_load_binary_waiters(answer.module, false);
             }
@@ -15934,7 +15939,7 @@ impl SimCluster {
             }
         }
 
-        progressed
+        (progressed, settled)
     }
 
     /// Makes this thread read the simulated clock while turns run on it, unless
@@ -17889,7 +17894,8 @@ struct CodeOpAnswer {
 
 impl CodeOpAnswer {
     /// Records the caller's receipt. `published` is the view that holds the result.
-    fn record(self, published: &CodeServer) {
+    /// Returns the settled watch, if any, for the caller to invoke after publishing.
+    fn record(self, published: &CodeServer) -> Option<SettledCodeOpWatch> {
         published.record_code_op_outcome(
             self.receipt,
             CodeOpResult {
@@ -17898,7 +17904,7 @@ impl CodeOpAnswer {
                 published_cs_ver: published.view_version(),
                 outcome: self.outcome,
             },
-        );
+        )
     }
 }
 
@@ -18374,8 +18380,6 @@ impl CodeCoordinator {
     /// a purge closed takes calls again. Rust callers learn that the VM stopped.
     fn abandon(&self, mut state: MutexGuard<'_, CoordinatorState>) {
         let mut pass = CodePass::new(self);
-        // Before the answers below, which would report a failed load.
-        pass.working.stop_code_op_watches();
         let on_loads = core::mem::take(&mut state.on_loads);
         for active in &on_loads {
             pass.working_mut()
@@ -18385,8 +18389,9 @@ impl CodeCoordinator {
                 Some(active.mod_id),
                 Some(active.owner),
             ));
-            // An autoload starts over when a call needs the module again.
-            if let OnLoadRequester::Load(Some(receipt)) = active.requester {
+            if let OnLoadRequester::Load(Some(receipt)) = active.requester
+                && RawWord(receipt.caller).as_pid().is_some()
+            {
                 pass.answers.push(active.load_answer(receipt, false));
             }
         }
@@ -18399,9 +18404,16 @@ impl CodeCoordinator {
         {
             pass.events.push(code_op_event(module, old_id));
         }
-        pass.publish(self, &state);
+        let mut all_settled = pass.publish(self, &state);
+        let working = pass.working;
         drop(state);
-        pass.working.run_settled_code_op_watches();
+        // Set the stopped flag and drain host watches only after the rolled-back
+        // code view is published and coordinator locks are released, so a racing
+        // watch cannot observe VmStopped before rollback publication is visible.
+        all_settled.extend(working.stop_code_op_watches());
+        for s in all_settled {
+            s.invoke();
+        }
         for active in on_loads {
             self.kill_owner(active.owner);
         }
@@ -18437,8 +18449,13 @@ impl CodePass {
     }
 
     /// Publishes the changes, then everything that follows from them. A caller reads its
-    /// answer only from a view that holds the result.
-    fn publish(&mut self, coord: &CodeCoordinator, state: &CoordinatorState) {
+    /// answer only from a view that holds the result. Returns the settled watches for the
+    /// caller to invoke after releasing the coordinator's locks.
+    fn publish(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &CoordinatorState,
+    ) -> Vec<SettledCodeOpWatch> {
         coord
             .has_on_loads
             .store(!state.on_loads.is_empty(), Ordering::Release);
@@ -18446,9 +18463,10 @@ impl CodePass {
             coord.publish(&mut self.working);
         }
         let mut rust_waits = false;
+        let mut settled = Vec::new();
         for answer in self.answers.drain(..) {
             rust_waits |= RawWord(answer.receipt.caller).as_pid().is_none();
-            answer.record(&self.working);
+            settled.extend(answer.record(&self.working));
         }
         if rust_waits {
             let _guard = coord.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -18462,6 +18480,7 @@ impl CodePass {
                 shard.push_code_event(event);
             }
         }
+        settled
     }
 
     /// Answers a code operation and wakes its caller, with any process whose fun call
@@ -18866,17 +18885,19 @@ impl AutoloadFetch {
 }
 
 fn pool_service_code_traps(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
-    run_code_pass(shard, coord);
-    // The answered loads are published and in this worker's view, and no lock is held.
-    shard.code_server.run_settled_code_op_watches();
+    let settled = run_code_pass(shard, coord);
+    for s in settled {
+        s.invoke();
+    }
 }
 
-fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
+fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) -> Vec<SettledCodeOpWatch> {
     let mut state = coord.lock();
     let mut pass = CodePass::new(coord);
+    let mut all_settled: Vec<SettledCodeOpWatch> = Vec::new();
 
     if coord.is_stopped() {
-        return;
+        return all_settled;
     }
 
     // 1. Finalize any completed `-on_load` owner processes, and the purge under way.
@@ -18912,7 +18933,7 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
             }
             StagedImage::DecodedFrom(_, ImageSource { bytes, .. }) | StagedImage::Bytes(bytes) => {
                 state.decoding = true;
-                pass.publish(coord, &state);
+                all_settled.extend(pass.publish(coord, &state));
                 let decoded = loop {
                     drop(state);
                     let options = pass.working.load_options();
@@ -18934,7 +18955,7 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
                         image: StagedImage::Bytes(bytes),
                         receipt,
                     });
-                    return;
+                    return all_settled;
                 };
                 (module, ImageSource { bytes, options })
             }
@@ -19001,10 +19022,7 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
             continue;
         }
         state.autoloading.push(mod_atom);
-        pass.publish(coord, &state);
-        // A load that finished meanwhile wins over the code path, and so does OTP's
-        // `code_server` once it loads code. The source stays as it is from the check that
-        // the fetch is current until the module is published.
+        all_settled.extend(pass.publish(coord, &state));
         let source_lock = pass.working.autoload_source_lock();
         let (fetched, source_unchanged) = loop {
             drop(state);
@@ -19013,9 +19031,8 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
             let source_unchanged = source_lock.lock().unwrap_or_else(|e| e.into_inner());
             pass.working = coord.latest();
             if coord.is_stopped() {
-                // The callers still wait, and ask again when the VM runs.
                 state.autoloading.retain(|&m| m != mod_atom);
-                return;
+                return all_settled;
             }
             if !pass.working.has_autoload_candidate(mod_atom) {
                 break (None, source_unchanged);
@@ -19054,16 +19071,17 @@ fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
             owner_pid,
             moved_to_on_load: active_id.is_none() && pass.working.has_pending_on_load(mod_atom),
         });
-        pass.publish(coord, &state);
+        all_settled.extend(pass.publish(coord, &state));
         drop(source_unchanged);
     }
 
-    pass.publish(coord, &state);
+    all_settled.extend(pass.publish(coord, &state));
     drop(state);
     shard.refresh_code_view();
     for (mod_atom, move_to_on_load) in local_autoload_wakes {
         shard.wake_autoload_waiters(mod_atom, move_to_on_load);
     }
+    all_settled
 }
 
 /// `parse_bif_timer_options`: a proper list of `{abs, Bool}`; returns the last `abs`.

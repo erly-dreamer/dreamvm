@@ -1696,8 +1696,11 @@ fn eval_core_bif_inner(
                     resources: res_ref,
                     persistent_terms: pt_ref,
                     regex_cache: env.code_server.map(|cs| &cs.regex_cache),
-                    extensions: env.code_server.map(|cs| &*cs.extensions),
-                    is_dev_leaf: false,
+                    extensions: env
+                        .code_server
+                        .filter(|_| !snap.is_some_and(|s| s.dylib_gen != 0))
+                        .map(|cs| &*cs.extensions),
+                    is_dev_leaf: snap.is_some_and(|s| s.dylib_gen != 0),
                     schedulers,
                     sandbox_surface,
                     bif_visibility,
@@ -2221,8 +2224,10 @@ fn try_eval_core_bif_fast_inner(
                 resources: res_ref,
                 persistent_terms: pt_ref,
                 regex_cache: code_server.map(|cs| &cs.regex_cache),
-                extensions: code_server.map(|cs| &*cs.extensions),
-                is_dev_leaf: false,
+                extensions: code_server
+                    .filter(|_| !snap.is_some_and(|s| s.dylib_gen != 0))
+                    .map(|cs| &*cs.extensions),
+                is_dev_leaf: snap.is_some_and(|s| s.dylib_gen != 0),
                 schedulers: code_server.map_or(1, |cs| {
                     cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
                 }),

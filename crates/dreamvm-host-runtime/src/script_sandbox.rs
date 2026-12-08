@@ -1043,8 +1043,31 @@ impl ScriptSandbox {
         label: &str,
     ) -> Result<u32, ScriptSandboxError> {
         let cs = self.vm.code_server();
-        let module = load_beam_module_with(beam_bytes, self.vm.atoms(), cs.load_options())
-            .map_err(|err| load_failure(label, &err))?;
+        let load_options = cs.load_options();
+        // Decode the module inside the quota scope so its OriginAlloc memory
+        // is charged against the isolate's code budget. Without this, a module
+        // without `-on_load` could become current with no admission check.
+        let iso_state = self.vm.isolate_state().cloned();
+        let decode = || load_beam_module_with(beam_bytes, self.vm.atoms(), load_options);
+        let module = match &iso_state {
+            Some(st) => st.enter_scope(|| {
+                let before_total = st.quota_account.total_live_bytes();
+                let module = decode().map_err(|err| load_failure(label, &err))?;
+                let after_total = st.quota_account.total_live_bytes();
+                if !st.quota_account.would_fit_total_bytes(0) {
+                    st.quota_account.record_total_bytes_refusal(
+                        after_total.saturating_sub(before_total),
+                        after_total,
+                    );
+                    drop(module);
+                    return Err(ScriptSandboxError::LoadStopped(
+                        ScriptEvalError::MemoryQuotaExceeded,
+                    ));
+                }
+                Ok(module)
+            })?,
+            None => decode().map_err(|err| load_failure(label, &err))?,
+        };
         let mod_atom = module.name_atom;
         let owner = self
             .with_sim_in_scope(|sim| {
@@ -2066,6 +2089,248 @@ atom_bomb(N, Pad) ->
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn load_beam_without_on_load_charges_code_memory_to_quota() {
+        let beam = compile_erl(
+            "sb_code_quota_no_on_load",
+            "-module(sb_code_quota_no_on_load).\n-export([v/0]).\nv() -> 42.\n",
+        );
+        let mut sb = ScriptSandbox::builder()
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: 64 * 1024 * 1024,
+                on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .unwrap();
+        let before = sb.memory_snapshot().code_bytes;
+        sb.load_beam(&beam)
+            .expect("load succeeds under a generous quota");
+        let after = sb.memory_snapshot().code_bytes;
+        assert!(
+            after > before,
+            "loading a module without -on_load must charge code bytes \
+             to the isolate quota (before={before}, after={after})"
+        );
+    }
+
+    #[test]
+    fn load_beam_without_on_load_refuses_above_quota_and_preserves_code_bytes() {
+        let kept = compile_erl(
+            "sb_quota_kept",
+            "-module(sb_quota_kept).\n-export([v/0]).\nv() -> kept.\n",
+        );
+        // Make the module large enough that its CodeModule dominates atom interning,
+        // so a ceiling right above the pre-load footprint + atom cost exercises the
+        // post-decode CodeModule hard-cap refusal and scoped deallocation path.
+        let mut src = String::from("-module(sb_quota_no_onload).\n-export([v/0]).\nv() -> [");
+        for i in 0..256 {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str(&i.to_string());
+        }
+        src.push_str("].\n");
+        let beam = compile_erl("sb_quota_no_onload", &src);
+
+        let mut probe = ScriptSandbox::builder()
+            .with_beam_module(&kept)
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: 64 * 1024 * 1024,
+                on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .unwrap();
+        let probe_before = probe.memory_snapshot();
+        probe.load_beam(&beam).unwrap();
+        let probe_after = probe.memory_snapshot();
+        let atom_delta = probe_after
+            .atom_bytes
+            .saturating_sub(probe_before.atom_bytes);
+        let code_delta = probe_after
+            .code_bytes
+            .saturating_sub(probe_before.code_bytes);
+        assert!(
+            code_delta > 256,
+            "expected measurable code_delta, got {code_delta}"
+        );
+        let tight_cap = probe_before.total_bytes() + atom_delta + (code_delta / 2);
+
+        let mut sb = ScriptSandbox::builder()
+            .with_beam_module(&kept)
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: tight_cap,
+                on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .unwrap();
+        let before = sb.memory_snapshot();
+        let refused = sb.load_beam(&beam);
+        assert!(
+            matches!(
+                refused,
+                Err(ScriptSandboxError::LoadStopped(
+                    ScriptEvalError::MemoryQuotaExceeded
+                ))
+            ),
+            "load_beam must refuse a module without -on_load above max_total_bytes: {refused:?}"
+        );
+        let after = sb.memory_snapshot();
+        assert_eq!(
+            before.code_bytes, after.code_bytes,
+            "code_bytes must return to pre-load level after refusal"
+        );
+        assert!(
+            sb.vm
+                .isolate_state()
+                .expect("quota isolate state")
+                .quota_account
+                .is_terminated_by_quota(),
+            "TerminateIsolate refusal must trip is_terminated_by_quota"
+        );
+        assert_eq!(
+            sb.vm.code_server().active_id_of(
+                sb.vm
+                    .atoms()
+                    .lookup("sb_quota_no_onload")
+                    .unwrap_or(u32::MAX)
+            ),
+            None,
+            "refused module must not be published"
+        );
+        assert!(
+            sb.vm
+                .code_server()
+                .active_id_of(sb.vm.atoms().lookup("sb_quota_kept").unwrap())
+                .is_some(),
+            "previously loaded module must remain in the code view"
+        );
+    }
+
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn load_signed_beam_refuses_above_quota_and_preserves_code_bytes() {
+        use crate::{attach_signed_beam_envelope, sign_beam_ed25519};
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+        let kept = compile_erl(
+            "sb_signed_kept",
+            "-module(sb_signed_kept).\n-export([v/0]).\nv() -> kept.\n",
+        );
+        let name = "sb_signed_quota";
+        let mut src = format!("-module({name}).\n-export([v/0]).\nv() -> [");
+        for i in 0..256 {
+            if i > 0 {
+                src.push(',');
+            }
+            src.push_str(&i.to_string());
+        }
+        src.push_str("].\n");
+        let beam = compile_erl(name, &src);
+        let signed = attach_signed_beam_envelope(&beam, &sign_beam_ed25519(&key, name, &beam));
+        let verifier = SignedCodeVerifier::new(vec![key.public_key().as_ref().try_into().unwrap()]);
+
+        let mut probe = ScriptSandbox::builder()
+            .with_beam_module(&kept)
+            .with_signed_code_verifier(Arc::clone(&verifier))
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: 64 * 1024 * 1024,
+                on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .unwrap();
+        let probe_before = probe.memory_snapshot();
+        probe.load_signed_beam(&signed).unwrap();
+        let probe_after = probe.memory_snapshot();
+        let atom_delta = probe_after
+            .atom_bytes
+            .saturating_sub(probe_before.atom_bytes);
+        let code_delta = probe_after
+            .code_bytes
+            .saturating_sub(probe_before.code_bytes);
+        assert!(code_delta > 256);
+        let tight_cap = probe_before.total_bytes() + atom_delta + (code_delta / 2);
+
+        let mut sb = ScriptSandbox::builder()
+            .with_beam_module(&kept)
+            .with_signed_code_verifier(Arc::clone(&verifier))
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: tight_cap,
+                on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .unwrap();
+        let before = sb.memory_snapshot();
+        let refused = sb.load_signed_beam(&signed);
+        assert!(
+            matches!(
+                refused,
+                Err(ScriptSandboxError::LoadStopped(
+                    ScriptEvalError::MemoryQuotaExceeded
+                ))
+            ),
+            "load_signed_beam must refuse above max_total_bytes: {refused:?}"
+        );
+        let after = sb.memory_snapshot();
+        assert_eq!(
+            before.code_bytes, after.code_bytes,
+            "code_bytes must return to pre-load level after signed refusal"
+        );
+        let kept_val: Atom = sb
+            .eval_call("sb_signed_kept", "v", (), 10_000)
+            .expect("prior code view must remain callable after refusal");
+        assert_eq!(kept_val.as_str(), "kept");
+        assert_eq!(
+            sb.vm
+                .code_server()
+                .active_id_of(sb.vm.atoms().lookup(name).unwrap_or(u32::MAX)),
+            None,
+            "refused signed module must not be published"
+        );
+
+        let mut sb_term = ScriptSandbox::builder()
+            .with_beam_module(&kept)
+            .with_signed_code_verifier(Arc::clone(&verifier))
+            .with_memory_quota(IsolateMemoryQuota {
+                max_total_bytes: tight_cap,
+                on_exhaustion: ExhaustionPolicy::TerminateIsolate,
+                ..IsolateMemoryQuota::default()
+            })
+            .build()
+            .unwrap();
+        let before_term = sb_term.memory_snapshot();
+        assert!(matches!(
+            sb_term.load_signed_beam(&signed),
+            Err(ScriptSandboxError::LoadStopped(
+                ScriptEvalError::MemoryQuotaExceeded
+            ))
+        ));
+        assert_eq!(before_term.code_bytes, sb_term.memory_snapshot().code_bytes);
+        assert!(
+            sb_term
+                .vm
+                .isolate_state()
+                .expect("quota isolate state")
+                .quota_account
+                .is_terminated_by_quota(),
+            "TerminateIsolate signed refusal must trip is_terminated_by_quota"
+        );
+        assert!(
+            sb_term
+                .vm
+                .code_server()
+                .active_id_of(sb_term.vm.atoms().lookup("sb_signed_kept").unwrap())
+                .is_some(),
+            "previously loaded module must remain in code view after signed TerminateIsolate refusal"
+        );
     }
 
     #[cfg(feature = "crypto")]

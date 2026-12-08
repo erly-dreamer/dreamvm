@@ -2069,6 +2069,7 @@ impl VmIsolate {
             false,
             &[],
             false,
+            Default::default(),
         )
         .map_err(|err| match err {
             crate::core_vm::IsolateBootError::SnapshotDecode(e) => e,
@@ -2089,6 +2090,7 @@ impl VmIsolate {
             Some(atom_limit),
             false,
             &[],
+            Default::default(),
         )
         .map_err(|err| match err {
             crate::core_vm::IsolateBootError::SnapshotDecode(e) => e,
@@ -2103,6 +2105,7 @@ impl VmIsolate {
         explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
+        extensions: dreamvm_core_bif::InitialExtensions,
     ) -> Result<Self, crate::core_vm::IsolateBootError> {
         Self::restore_from_snapshot_impl(
             image,
@@ -2113,6 +2116,7 @@ impl VmIsolate {
             preload_boot_support,
             host_beam_modules,
             true,
+            extensions,
         )
     }
 
@@ -2126,6 +2130,7 @@ impl VmIsolate {
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
         apply_realm: bool,
+        extensions: dreamvm_core_bif::InitialExtensions,
     ) -> Result<Self, crate::core_vm::IsolateBootError> {
         let _ = crate::core_vm::retain_core_bif_registrations();
         let tpl = image.ensure_template()?;
@@ -2174,6 +2179,7 @@ impl VmIsolate {
             }
         };
 
+        let mut extensions = Some(extensions);
         run_in_scope(&mut || {
             let resources = SharedColdResourceTable::new();
             let mut cold_map: HashMap<ColdHandleId, ColdRef> =
@@ -2529,6 +2535,8 @@ impl VmIsolate {
                 isolate_state.clone(),
                 vm_quota.clone(),
             );
+            vm.extensions()
+                .insert_initial(extensions.take().unwrap_or_default());
             if preload_boot_support {
                 vm.preload_boot_support_modules()?;
             }

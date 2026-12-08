@@ -6278,6 +6278,7 @@ pub struct GrainHost {
     fast_lane_restores: AtomicU64,
     etf_fallback_restores: AtomicU64,
     stopped: AtomicBool,
+    shutdown_active: (Mutex<bool>, Condvar),
 }
 
 impl fmt::Debug for GrainHost {
@@ -6347,6 +6348,7 @@ impl GrainHost {
             fast_lane_restores: AtomicU64::new(0),
             etf_fallback_restores: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            shutdown_active: (Mutex::new(false), Condvar::new()),
         });
 
         #[cfg(feature = "tokio")]
@@ -6495,6 +6497,38 @@ impl GrainHost {
         timeout: Duration,
     ) {
         let deadline = instant_after(timeout);
+        {
+            let mut active = self
+                .shutdown_active
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while *active {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return;
+                }
+                let (guard, res) = self
+                    .shutdown_active
+                    .1
+                    .wait_timeout(active, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                active = guard;
+                if res.timed_out() && *active {
+                    return;
+                }
+            }
+            *active = true;
+        }
+        struct ShutdownActiveGuard<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for ShutdownActiveGuard<'_> {
+            fn drop(&mut self) {
+                let mut active = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *active = false;
+                self.0.1.notify_all();
+            }
+        }
+        let _shutdown_guard = ShutdownActiveGuard(&self.shutdown_active);
         self.stopped.store(true, Ordering::Release);
         // An activation starting now checks `stopped` while it holds its type registry, so
         // once each registry was free it is either published, and stopped below, or refused.

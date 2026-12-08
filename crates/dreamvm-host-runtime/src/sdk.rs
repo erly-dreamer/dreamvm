@@ -9229,25 +9229,48 @@ const BEAM_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "beam-core")]
 struct HostLoad {
     code: Arc<dreamvm_core_code::CodeServerShared>,
+    view: Option<dreamvm_core_exec::CodeServerView>,
     key: dreamvm_core_code::CodeOpReceiptKey,
     module: Atom,
+    mod_atom: u32,
 }
 
 #[cfg(feature = "beam-core")]
 impl HostLoad {
-    fn finish(&self, outcome: Option<dreamvm_core_code::CodeOpOutcome>) -> Result<Atom, EvalError> {
+    fn finish(&self, receipt: Option<dreamvm_core_code::CodeOpReceipt>) -> Result<Atom, EvalError> {
+        let current_cs_ver = self.view.as_ref().map_or(0, |v| v.current().view_version());
+        self.finish_with_view_version(receipt, current_cs_ver)
+    }
+
+    fn finish_with_view_version(
+        &self,
+        receipt: Option<dreamvm_core_code::CodeOpReceipt>,
+        current_cs_ver: u64,
+    ) -> Result<Atom, EvalError> {
         use dreamvm_core_code::CodeOpOutcome;
-        let reason = match outcome.ok_or(EvalError::Timeout)? {
-            CodeOpOutcome::Loaded => return Ok(self.module.clone()),
-            CodeOpOutcome::VmStopped => return Err(EvalError::VmStopped),
-            // `code:load_binary/3` answers `{error, on_load_failure}`.
+        let receipt = receipt.ok_or(EvalError::Timeout)?;
+        if receipt.result.outcome == CodeOpOutcome::VmStopped {
+            return Err(EvalError::VmStopped);
+        }
+        if receipt.key != self.key {
+            return Err(raised_error("badfile"));
+        }
+        if receipt.result.module != self.mod_atom {
+            return Err(raised_error("badfile"));
+        }
+        let reason = match receipt.result.outcome {
+            CodeOpOutcome::Loaded => {
+                if receipt.result.expected_gen.is_none()
+                    || current_cs_ver < receipt.result.published_cs_ver
+                {
+                    return Err(raised_error("badfile"));
+                }
+                return Ok(self.module.clone());
+            }
+            CodeOpOutcome::VmStopped => unreachable!(),
             CodeOpOutcome::OnLoadFailed => "on_load_failure",
-            // `code:atomic_load/1` reports `pending_on_load` for such a module
-            // (`code_server:abort_if_pending_on_load/2`).
             CodeOpOutcome::OnLoadInProgress => "pending_on_load",
-            // `erlang:load_module/2` answers `{error, not_purged}`.
             CodeOpOutcome::NotPurged => "not_purged",
-            // All but `Refused` answer other operations.
             CodeOpOutcome::Refused
             | CodeOpOutcome::Deleted
             | CodeOpOutcome::NotLoaded
@@ -9265,6 +9288,121 @@ impl HostLoad {
 impl Drop for HostLoad {
     fn drop(&mut self) {
         self.code.discard_code_op_outcome(self.key);
+    }
+}
+
+#[cfg(all(test, feature = "beam-core"))]
+mod host_load_tests {
+    use super::*;
+    use dreamvm_core_code::{
+        CodeOpKind, CodeOpOutcome, CodeOpReceipt, CodeOpReceiptKey, CodeOpResult, CodeServer,
+    };
+
+    fn test_key(op_id: u64) -> CodeOpReceiptKey {
+        CodeOpReceiptKey {
+            caller: CodeOpReceiptKey::RUST_CALLER,
+            op_id,
+            kind: CodeOpKind::LoadBinary,
+        }
+    }
+
+    fn make_load(key: CodeOpReceiptKey, mod_atom: u32) -> std::mem::ManuallyDrop<HostLoad> {
+        let shared = CodeServer::default().shared.clone();
+        std::mem::ManuallyDrop::new(HostLoad {
+            code: shared,
+            view: None,
+            key,
+            module: Atom::known("test_module"),
+            mod_atom,
+        })
+    }
+
+    #[test]
+    fn finish_accepts_matching_loaded_receipt() {
+        let key = test_key(1);
+        let load = make_load(key, 42);
+        let receipt = CodeOpReceipt {
+            key,
+            result: CodeOpResult {
+                module: 42,
+                expected_gen: Some(1),
+                published_cs_ver: 1,
+                outcome: CodeOpOutcome::Loaded,
+            },
+        };
+        assert!(load.finish_with_view_version(Some(receipt), 1).is_ok());
+    }
+
+    #[test]
+    fn finish_rejects_stale_code_view() {
+        let key = test_key(1);
+        let load = make_load(key, 42);
+        let receipt = CodeOpReceipt {
+            key,
+            result: CodeOpResult {
+                module: 42,
+                expected_gen: Some(1),
+                published_cs_ver: 5,
+                outcome: CodeOpOutcome::Loaded,
+            },
+        };
+        assert!(load.finish_with_view_version(Some(receipt), 4).is_err());
+    }
+
+    #[test]
+    fn finish_rejects_wrong_module() {
+        let key = test_key(1);
+        let load = make_load(key, 42);
+        let receipt = CodeOpReceipt {
+            key,
+            result: CodeOpResult {
+                module: 99,
+                expected_gen: Some(1),
+                published_cs_ver: 1,
+                outcome: CodeOpOutcome::Loaded,
+            },
+        };
+        assert!(load.finish_with_view_version(Some(receipt), 1).is_err());
+    }
+
+    #[test]
+    fn finish_rejects_missing_expected_gen() {
+        let key = test_key(1);
+        let load = make_load(key, 42);
+        let receipt = CodeOpReceipt {
+            key,
+            result: CodeOpResult {
+                module: 42,
+                expected_gen: None,
+                published_cs_ver: 1,
+                outcome: CodeOpOutcome::Loaded,
+            },
+        };
+        assert!(load.finish_with_view_version(Some(receipt), 1).is_err());
+    }
+
+    #[test]
+    fn finish_rejects_wrong_key() {
+        let key = test_key(1);
+        let load = make_load(key, 42);
+        let wrong_key = test_key(2);
+        let receipt = CodeOpReceipt {
+            key: wrong_key,
+            result: CodeOpResult {
+                module: 42,
+                expected_gen: Some(1),
+                published_cs_ver: 1,
+                outcome: CodeOpOutcome::Loaded,
+            },
+        };
+        assert!(load.finish_with_view_version(Some(receipt), 1).is_err());
+    }
+
+    #[test]
+    fn finish_rejects_timeout() {
+        let key = test_key(1);
+        let load = make_load(key, 42);
+        assert!(load.finish_with_view_version(None, 1).is_err());
     }
 }
 
@@ -10997,11 +11135,10 @@ impl Node {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let load = self.start_load(
                 bytes,
-                Box::new(move |outcome| {
-                    let _ = tx.send(outcome);
+                Box::new(move |receipt| {
+                    let _ = tx.send(receipt);
                 }),
             )?;
-            // The timer runs on the VM's Tokio runtime, so the caller needs none.
             let answer = {
                 let _runtime = self.core.inner.tokio.enter();
                 tokio::time::timeout(BEAM_LOAD_TIMEOUT, rx)
@@ -11012,11 +11149,14 @@ impl Node {
         {
             let (watch, wait) = dreamvm_core_code::CodeOpWait::new();
             let load = self.start_load(bytes, watch)?;
-            let outcome =
-                crate::oneshot::spawn_blocking_async(move || wait.wait(BEAM_LOAD_TIMEOUT))
-                    .await
-                    .map_err(|_| EvalError::Unavailable)?;
-            load.finish(outcome)
+            let canceller = wait.canceller();
+            let receipt = crate::oneshot::spawn_blocking_cancellable(
+                move || canceller.cancel(),
+                move || wait.wait(BEAM_LOAD_TIMEOUT),
+            )
+            .await
+            .map_err(|_| EvalError::Unavailable)?;
+            load.finish(receipt)
         }
     }
 
@@ -11032,10 +11172,11 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(EvalError::VmStopped);
         }
-        let cs = self
+        let view = self
             .core
-            .current_code_server()
+            .current_code_server_view()
             .ok_or(EvalError::Unavailable)?;
+        let cs = view.current();
         // `erlang:load_module/2` rejects invalid bytes as `badfile`. The code server
         // decodes them again only if its load options change first.
         let options = cs.load_options();
@@ -11043,6 +11184,7 @@ impl Node {
             .map_err(|_| raised_error("badfile"))?;
         let name = image.name_atom;
         let load = HostLoad {
+            mod_atom: name,
             module: dreamvm_core_word::erly_bridge::resolve_erly_atom(
                 &inner.atoms,
                 RawWord::atom(name),
@@ -11054,6 +11196,7 @@ impl Node {
                 kind: CodeOpKind::LoadBinary,
             },
             code: Arc::clone(&cs.shared),
+            view: Some(view),
         };
         let source = ImageSource {
             bytes: bytes.to_vec(),

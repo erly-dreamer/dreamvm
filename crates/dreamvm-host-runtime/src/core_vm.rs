@@ -606,8 +606,9 @@ impl VmIsolateBuilder {
     /// Starts the VM with `value` among its [`VmExtensions`], replacing an earlier one of
     /// the same type.
     ///
-    /// Modules from [`Self::with_beam_module`] find it in their `on_load` functions, except when
-    /// the VM starts from [`Self::boot_image`]: there it is added once they have loaded.
+    /// Extensions are installed before host modules from [`Self::with_beam_module`] load,
+    /// so an `on_load` function can read them on both fresh isolates and
+    /// [`Self::boot_image`] restores.
     pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
         self.extensions.insert(value);
         self
@@ -808,8 +809,8 @@ impl VmIsolateBuilder {
                     effective_atom_limit.map(|l| l.0),
                     preload,
                     &self.beam_modules,
+                    self.extensions,
                 )
-                .inspect(|vm| vm.extensions().insert_initial(self.extensions))
             }
             (Some(image), None) => {
                 if effective_mt {
@@ -843,8 +844,8 @@ impl VmIsolateBuilder {
                     effective_atom_limit.map(|l| l.0),
                     preload,
                     &self.beam_modules,
+                    self.extensions,
                 )
-                .inspect(|vm| vm.extensions().insert_initial(self.extensions))
             }
             (None, Some(mut iso_cfg)) => {
                 let effective_slice = effective_slice_override.unwrap_or(iso_cfg.slice_policy);

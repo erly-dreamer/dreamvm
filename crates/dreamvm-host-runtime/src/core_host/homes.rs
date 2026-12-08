@@ -2617,6 +2617,25 @@ impl CoreNodeInner {
 
         let deadline = drain.unwrap_or(ShutdownDeadline::Unbounded);
 
+        #[cfg(feature = "grains")]
+        if !self.attached {
+            let grain_host: Option<Arc<crate::grain_host::GrainHost>> = self
+                .boot_reports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(|entry| {
+                    entry
+                        .downcast_ref::<Arc<crate::grain_host::GrainHost>>()
+                        .cloned()
+                });
+            if let Some(host) = grain_host {
+                const GRAIN_HALT_TIMEOUT: Duration = Duration::from_secs(5);
+                let grain_timeout = deadline.time_left().min(GRAIN_HALT_TIMEOUT);
+                host.shutdown_and_release(None, drain.is_some(), grain_timeout);
+            }
+        }
+
         // A scheduler worker that panicked is reported, like a stop hook that
         // panicked, once the stop has completed.
         let mut worker_panics: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
@@ -6041,6 +6060,11 @@ impl CoreNode {
         self.inner.current_code_server()
     }
 
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn current_code_server_view(&self) -> Option<dreamvm_core_exec::CodeServerView> {
+        self.inner.current_code_server_view()
+    }
+
     /// Returns the node's [`NodeName`].
     #[inline(always)]
     #[must_use]
@@ -8733,8 +8757,16 @@ pub(crate) struct HostBeamSubsystems {
 impl CoreNodeInner {
     /// The BEAM code server as of its latest change, or `None` before the pool starts.
     pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
-        if let Some(view) = &self.attached_code_view {
+        if let Some(view) = self.current_code_server_view() {
             return Some(view.current());
+        }
+        self.code_server.clone()
+    }
+
+    /// The live published code-server view handle, or `None` when the pool is not running.
+    pub(crate) fn current_code_server_view(&self) -> Option<dreamvm_core_exec::CodeServerView> {
+        if let Some(view) = &self.attached_code_view {
+            return Some(view.clone());
         }
         if let CorePoolBackend::Beam(pool) = &self.backend
             && let Some(p) = pool
@@ -8742,9 +8774,9 @@ impl CoreNodeInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
         {
-            return Some(p.code_server_view().current());
+            return Some(p.code_server_view());
         }
-        self.code_server.clone()
+        None
     }
 }
 

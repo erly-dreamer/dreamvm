@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, ExtensionError};
-use dreamvm_host_runtime::{EvalError, ShutdownOutcome, Vm, VmConfig, VmIsolate, atom};
+use dreamvm_host_runtime::{
+    EvalError, ShutdownOutcome, Vm, VmConfig, VmIsolate, VmIsolateConfig, atom,
+};
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_test_toolchain::{OtpInstallation, output_bounded};
 use erly_symbols::{Atom, Pid};
@@ -317,4 +319,32 @@ fn extension_schema_keys_are_checked_by_the_node() {
         node.pin_atom_map_schema(&[atom("x")]),
         Err(EvalError::VmStopped)
     ));
+}
+
+#[test]
+fn boot_image_restore_delivers_extensions_to_on_load() {
+    let (tx, gate) = channel();
+    let module = compile(
+        "load_seen",
+        "-module(load_seen).\n-on_load(init/0).\ninit() -> load_gate_native:started().\n",
+    );
+    let mut base = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 1,
+        multi_threaded: false,
+        ..VmIsolateConfig::default()
+    });
+    let image = Arc::new(
+        base.capture_snapshot_before_listen()
+            .expect("capture boot image"),
+    );
+    drop(base);
+    let restored = VmIsolate::builder()
+        .boot_image(image)
+        .with_extension(Arc::new(Gate(Mutex::new(tx))))
+        .with_beam_module(module, "load_seen")
+        .build()
+        .expect("restore with extension and on_load module");
+    gate.try_recv()
+        .expect("on_load must find the extension on a boot-image restore");
+    let _ = restored.stop_with_timeout(TIMEOUT);
 }

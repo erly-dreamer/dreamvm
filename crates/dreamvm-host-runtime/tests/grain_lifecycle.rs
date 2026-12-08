@@ -912,3 +912,57 @@ async fn every_blocking_wait_takes_the_longest_timeout() {
         .expect("no wait hangs")
         .expect("no wait overflows");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_stop_shuts_down_grains_before_extensions_close() {
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start(VmConfig::new().library_dir(otp.root().join("lib")))
+        .await
+        .expect("start vm");
+    let host = vm.node().grain_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<SyncTotal<false>>(store)
+        .expect("register sync grain");
+    let grain = host
+        .sync_grain::<SyncTotal<false>>("self_stop_key")
+        .expect("ref");
+    assert_eq!(grain.call_blocking(1, HANG), Ok(1));
+    assert!(host.info().active_grains > 0);
+    let _: Result<Atom, _> = vm
+        .node()
+        .eval(
+            "init",
+            "stop",
+            vec![OwnedTerm::encode(&0_i64).expect("encode")],
+            HANG,
+        )
+        .await;
+    let deadline = tokio::time::Instant::now() + HANG;
+    loop {
+        if host.info().active_grains == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "init:stop(0) must shut down grains before owner shutdown completes"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        host.info().active_grains,
+        0,
+        "grains must be shut down by BEAM-side halt before vm.stop()"
+    );
+    let outcome = tokio::time::timeout(HANG, vm.stop())
+        .await
+        .expect("vm.stop must not hang after init:stop with active grains")
+        .expect("stop");
+    assert!(
+        matches!(
+            outcome,
+            dreamvm_host_runtime::ShutdownOutcome::Drained
+                | dreamvm_host_runtime::ShutdownOutcome::Halted { status: 0 }
+        ),
+        "init:stop(0) must complete cleanly: {outcome:?}"
+    );
+}

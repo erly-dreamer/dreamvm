@@ -86,7 +86,9 @@ pub use bundle::{
     runtime_bundle,
 };
 use code_op_receipts::CodeOpReceipts;
-pub use code_op_receipts::{CodeOpWait, CodeOpWatch};
+pub use code_op_receipts::{
+    CodeOpReceipt, CodeOpWait, CodeOpWaitCanceller, CodeOpWatch, SettledCodeOpWatch,
+};
 #[cfg(feature = "loader")]
 pub use code_path::{
     CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,
@@ -5878,9 +5880,13 @@ impl CodeServer {
 
     /// Records the coordinator's answer to one operation, after publishing the code view
     /// that holds its result. It stays until [`Self::take_code_op_outcome`] consumes it, or
-    /// settles the operation's watch for [`Self::run_settled_code_op_watches`]. An answer
-    /// nobody waits for any more is dropped.
-    pub fn record_code_op_outcome(&self, key: CodeOpReceiptKey, result: CodeOpResult) {
+    /// returns the settled watch for the caller to invoke. An answer nobody waits for any
+    /// more is dropped.
+    pub fn record_code_op_outcome(
+        &self,
+        key: CodeOpReceiptKey,
+        result: CodeOpResult,
+    ) -> Option<SettledCodeOpWatch> {
         // A load that did not install leaves its module's origin as it was.
         self.shared
             .pending_origins
@@ -5892,7 +5898,7 @@ impl CodeServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, (receipt, _)| *receipt != Some(key));
-        self.code_op_receipts.record(key, result);
+        self.code_op_receipts.record(key, result)
     }
 
     /// Reads an operation's answer, once the coordinator decided it, without consuming it.
@@ -5906,21 +5912,15 @@ impl CodeServer {
     }
 
     /// Ends every wait of a [`CodeOpWatch`] with [`CodeOpOutcome::VmStopped`], until
-    /// [`Self::resume_code_op_watches`]. The watches run in
-    /// [`Self::run_settled_code_op_watches`].
-    pub fn stop_code_op_watches(&self) {
-        self.code_op_receipts.stop();
+    /// [`Self::resume_code_op_watches`]. Returns the settled watches for the caller to
+    /// invoke after publishing.
+    pub fn stop_code_op_watches(&self) -> Vec<SettledCodeOpWatch> {
+        self.code_op_receipts.stop()
     }
 
     /// Accepts watches again in a VM whose halt was cleared.
     pub fn resume_code_op_watches(&self) {
         self.code_op_receipts.resume();
-    }
-
-    /// Runs the watches of the operations answered so far. A coordinator calls this after
-    /// it has published its code view and released its locks.
-    pub fn run_settled_code_op_watches(&self) {
-        self.code_op_receipts.run_settled();
     }
 
     /// The module a `purge_module(_, prepare)` reserved, as ERTS's single `purge_state`.
