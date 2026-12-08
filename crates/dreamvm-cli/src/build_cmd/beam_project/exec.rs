@@ -179,7 +179,7 @@ impl ProducerCommand {
         command_args.extend(args.iter().map(std::ffi::OsString::from));
         // The assembled executable links the Rust crates, so Mix must not
         // build them for loading, and crates another project loads stay out.
-        let receipt = crate::mix_cmd::child_receipt(project, "prod", &[], None);
+        let receipt = crate::mix_cmd::child_receipt(project, &workspace.mix_env, &[], None);
         let receipt = receipt
             .ok()
             .flatten()
@@ -196,7 +196,7 @@ impl ProducerCommand {
             env: [
                 (
                     std::ffi::OsString::from("MIX_ENV"),
-                    std::ffi::OsString::from("prod"),
+                    std::ffi::OsString::from(&workspace.mix_env),
                 ),
                 (
                     std::ffi::OsString::from("MIX_BUILD_PATH"),

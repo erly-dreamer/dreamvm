@@ -18,7 +18,8 @@ use std::process::ExitCode;
 
 use clap::Args;
 use dreamvm_host_runtime::config::unified::{
-    UnifiedConfigError, UnifiedDreamToml, detect_project_layout, init_dreamvm_toml_in_dir,
+    DetectedProjectLayout, UnifiedConfigError, UnifiedDreamToml, detect_project_layout,
+    init_dreamvm_toml_for_layout,
 };
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -33,6 +34,10 @@ pub struct InitArgs {
     /// Overwrite an existing `dreamvm.toml`.
     #[arg(long)]
     pub force: bool,
+
+    /// Select a Cargo manifest relative to the project directory.
+    #[arg(long, value_name = "FILE")]
+    pub rust_manifest: Option<PathBuf>,
 
     /// Materialize `.dreamvm/source` and `.cargo/config.toml` for all discovered
     /// leaf Rust crates without overwriting an existing `dreamvm.toml`.
@@ -56,12 +61,15 @@ pub fn run(args: InitArgs) -> ExitCode {
         return ExitCode::from(EXIT_USAGE);
     }
 
-    let layout = detect_project_layout(&root);
+    let mut layout = detect_project_layout(&root);
     let dream_toml_path = root.join("dreamvm.toml");
     if args.sync_sdk {
         let mut manifests = layout.cargo_manifests;
         let result = (|| {
-            if let Some(manifest) = configured_cargo_manifest(&dream_toml_path)? {
+            if let Some(manifest) = args
+                .rust_manifest
+                .or(configured_cargo_manifest(&dream_toml_path)?)
+            {
                 manifests.retain(|candidate| root.join(candidate) != root.join(&manifest));
                 manifests.insert(0, manifest);
             }
@@ -78,21 +86,33 @@ pub fn run(args: InitArgs) -> ExitCode {
         return ExitCode::from(EXIT_SUCCESS);
     }
 
-    let has_cargo = !layout.cargo_manifests.is_empty();
-    let sdk_prepared = has_cargo && crate::build_cmd::has_embedded_source();
     if dream_toml_path.exists() && !args.force {
         return refuse_overwrite(&dream_toml_path);
     }
-
+    let chosen = match choose_rust_manifest(&root, &layout, args.rust_manifest) {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            eprintln!("dreamvm init: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut sdk_manifests = layout.cargo_manifests.clone();
+    if let Some(chosen) = chosen {
+        if !sdk_manifests.contains(&chosen) {
+            sdk_manifests.push(chosen.clone());
+        }
+        layout.cargo_manifests = vec![chosen];
+    }
+    let has_cargo = !sdk_manifests.is_empty();
+    let sdk_prepared = has_cargo && crate::build_cmd::has_embedded_source();
     if sdk_prepared
-        && let Err(error) =
-            materialize_sdk_patches_for_existing_cargo(&root, &layout.cargo_manifests)
+        && let Err(error) = materialize_sdk_patches_for_existing_cargo(&root, &sdk_manifests)
     {
         eprintln!("dreamvm init: {error}");
         return ExitCode::FAILURE;
     }
 
-    let dream_toml_path = match init_dreamvm_toml_in_dir(&root, args.force) {
+    let dream_toml_path = match init_dreamvm_toml_for_layout(&root, &layout, args.force) {
         Ok(path) => path,
         Err(UnifiedConfigError::AlreadyExists(path)) => return refuse_overwrite(&path),
         Err(error) => {
@@ -120,6 +140,94 @@ pub fn run(args: InitArgs) -> ExitCode {
     println!("  dreamvm test     run the project's tests");
     println!("  dreamvm build    write a self-contained executable to build/");
     ExitCode::from(EXIT_SUCCESS)
+}
+
+fn choose_rust_manifest(
+    root: &Path,
+    layout: &DetectedProjectLayout,
+    explicit: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(manifest) = explicit {
+        if !root.join(&manifest).is_file() {
+            return Err(format!(
+                "Cargo manifest {} does not exist",
+                root.join(&manifest).display()
+            ));
+        }
+        return Ok(Some(manifest));
+    }
+    if layout.beam_kind.is_some() {
+        // BEAM projects can discover and load several Rust libraries.
+        return Ok(None);
+    }
+    for path in ["Cargo.toml", "native/Cargo.toml"] {
+        let manifest = root.join(path);
+        if !manifest.is_file() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&manifest)
+            .map_err(|error| format!("cannot read {}: {error}", manifest.display()))?;
+        let document: toml::Table = toml::from_str(&raw)
+            .map_err(|error| format!("cannot parse {}: {error}", manifest.display()))?;
+        if document.contains_key("package") || !document.contains_key("workspace") {
+            return Ok(Some(PathBuf::from(path)));
+        }
+        let dir = manifest.parent().unwrap_or(root);
+        let manifest = std::path::absolute(&manifest)
+            .map_err(|error| format!("cannot resolve Cargo manifest: {error}"))?;
+        let workspace = cargo_metadata::MetadataCommand::new()
+            .manifest_path(&manifest)
+            .current_dir(dir)
+            .no_deps()
+            .exec()
+            .map_err(|error| {
+                format!(
+                    "cannot read the Cargo workspace at {}: {error}",
+                    manifest.display()
+                )
+            })?;
+        let mut binaries: Vec<_> = workspace
+            .workspace_packages()
+            .into_iter()
+            .filter(|package| package.targets.iter().any(cargo_metadata::Target::is_bin))
+            .map(|package| {
+                package
+                    .manifest_path
+                    .strip_prefix(&workspace.workspace_root)
+                    .map_or_else(
+                        |_| package.manifest_path.as_std_path().to_path_buf(),
+                        |relative| {
+                            Path::new(path)
+                                .parent()
+                                .unwrap_or(Path::new(""))
+                                .join(relative.as_std_path())
+                        },
+                    )
+            })
+            .collect();
+        binaries.sort();
+        return match binaries.as_slice() {
+            [] => Ok(Some(PathBuf::from(path))),
+            [only] => Ok(Some(only.clone())),
+            _ => Err(ambiguous_rust_manifests(&binaries)),
+        };
+    }
+    match layout.cargo_manifests.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        many => Err(ambiguous_rust_manifests(many)),
+    }
+}
+
+fn ambiguous_rust_manifests(manifests: &[PathBuf]) -> String {
+    let names = manifests
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    format!(
+        "multiple Rust projects can run here ({}). Select one with `dreamvm init --rust-manifest PATH`",
+        names.join(", ")
+    )
 }
 
 fn configured_cargo_manifest(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -624,6 +732,49 @@ mod tests {
     }
 
     #[test]
+    fn init_cmd_selects_a_workspace_binary_and_names_ambiguous_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = ["native/*", "crates/*"]
+"#,
+        )
+        .unwrap();
+        for (dir, name, file) in [
+            ("native/adapter", "adapter", "lib.rs"),
+            ("crates/server", "server", "main.rs"),
+        ] {
+            let member = root.join(dir);
+            std::fs::create_dir_all(member.join("src")).unwrap();
+            std::fs::write(
+                member.join("Cargo.toml"),
+                format!(
+                    r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(member.join("src").join(file), "").unwrap();
+        }
+        let layout = detect_project_layout(root);
+        assert_eq!(
+            choose_rust_manifest(root, &layout, None).unwrap(),
+            Some(PathBuf::from("crates/server/Cargo.toml")),
+        );
+        std::fs::write(root.join("native/adapter/src/main.rs"), "").unwrap();
+        let error = choose_rust_manifest(root, &layout, None).unwrap_err();
+        assert!(error.contains("native/adapter/Cargo.toml"), "{error}");
+        assert!(error.contains("crates/server/Cargo.toml"), "{error}");
+        assert!(error.contains("--rust-manifest"), "{error}");
+    }
+
+    #[test]
     fn sdk_patch_paths_join_components_under_the_bundled_source() {
         let (_dir, native, lock) = project(&package("[dependencies]\ndreamvm = \"=0.1.0-dev\"\n"));
         let root = bundled_source_root(1);
@@ -983,6 +1134,7 @@ mod tests {
                 run(InitArgs {
                     path: Some(root.path().to_path_buf()),
                     force: true,
+                    rust_manifest: None,
                     sync_sdk: true,
                 }),
                 ExitCode::SUCCESS

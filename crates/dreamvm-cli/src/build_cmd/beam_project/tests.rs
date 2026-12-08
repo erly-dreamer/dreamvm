@@ -83,9 +83,9 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 #[test]
-fn mix_command_plan_is_structured_and_forces_production() {
+fn mix_command_plan_uses_the_selected_environment() {
     let normalized = tempfile::tempdir().unwrap();
-    let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
+    let workspace = MixProducerWorkspace::create_beside(normalized.path(), "staging").unwrap();
     let tool = ResolvedMixTool {
         program: PathBuf::from("/opt/pinned/bin/mix"),
         prefix_args: Vec::new(),
@@ -104,7 +104,7 @@ fn mix_command_plan_is_structured_and_forces_production() {
     assert_eq!(command.current_dir, Path::new("/srv/ledger"));
     assert_eq!(
         command.env.get(std::ffi::OsStr::new("MIX_ENV")),
-        Some(&std::ffi::OsString::from("prod"))
+        Some(&std::ffi::OsString::from("staging"))
     );
     assert_eq!(
         command.env.get(std::ffi::OsStr::new("MIX_BUILD_PATH")),
@@ -142,7 +142,7 @@ fn mix_command_plan_is_structured_and_forces_production() {
 #[test]
 fn omitted_mix_tool_routes_through_the_current_dream_executable() {
     let normalized = tempfile::tempdir().unwrap();
-    let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
+    let workspace = MixProducerWorkspace::create_beside(normalized.path(), "prod").unwrap();
     let tool = resolve_mix_tool(
         Path::new("/unused"),
         None,
@@ -672,6 +672,7 @@ fi
 
     let applications = run_mix_producer(
         &MixProjectSection {
+            mix_env: "prod".to_owned(),
             project: project.path().to_path_buf(),
             tool: Some(mix),
             timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
@@ -729,6 +730,7 @@ fi
 
     let applications = run_mix_producer(
         &MixProjectSection {
+            mix_env: "prod".to_owned(),
             project: project.path().to_path_buf(),
             tool: Some(mix),
             timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
@@ -761,7 +763,7 @@ fn failed_dependency_inspection_is_not_hidden_by_partial_output() {
         prefix_args: Vec::new(),
     };
     let normalized = tempfile::tempdir().unwrap();
-    let workspace = MixProducerWorkspace::create_beside(normalized.path()).unwrap();
+    let workspace = MixProducerWorkspace::create_beside(normalized.path(), "prod").unwrap();
     let error = mix_project_has_dependencies(
         &tool,
         project.path(),
@@ -791,6 +793,7 @@ fn failed_dependency_inspection_still_reports_a_changed_lock() {
 
     let error = run_mix_producer(
         &MixProjectSection {
+            mix_env: "prod".to_owned(),
             project: project.path().to_path_buf(),
             tool: Some(mix),
             timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,
@@ -859,6 +862,7 @@ fn missing_mix_lock_names_the_resolved_recovery_command() {
 
     let error = run_mix_producer(
         &MixProjectSection {
+            mix_env: "prod".to_owned(),
             project: project.path().to_path_buf(),
             tool: Some(mix.clone()),
             timeout_seconds: crate::build_cmd::DEFAULT_PRODUCER_TIMEOUT_SECONDS,

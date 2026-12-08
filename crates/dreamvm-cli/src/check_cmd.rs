@@ -14,7 +14,7 @@ use clap::Args;
 use dreamvm_build::spec_check::{
     SpecDiagnosticKind, discover_beam_artifacts, verify_beam_artifacts_with_resolver,
 };
-use dreamvm_host_runtime::config::unified::SubcommandKind;
+use dreamvm_host_runtime::config::unified::{BeamProjectKind, SubcommandKind};
 use serde::Serialize;
 
 use crate::project::Project;
@@ -358,7 +358,31 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
                 return Ok(EXIT_SUCCESS);
             }
             if !args.no_compile {
-                project.compile_beam("dev", &project.child_env("dev", None), None)?;
+                let projects = project.beam_projects();
+                let available: Vec<_> = projects.into_iter().filter(|beam| {
+                    let tool = match beam.kind {
+                        BeamProjectKind::Mix => return true,
+                        BeamProjectKind::Rebar3 => "rebar3",
+                        BeamProjectKind::Gleam => "gleam",
+                    };
+                    if beam.tool.is_some() || crate::project::find_on_path(tool).is_some() {
+                        return true;
+                    }
+                    eprintln!(
+                        "dreamvm check: skipping compilation in {} because optional tool `{tool}` is not on PATH",
+                        beam.dir.display()
+                    );
+                    false
+                }).collect();
+                if let Err(error) = crate::project::compile_beam_projects(
+                    &available,
+                    "dev",
+                    &project.child_env("dev", None),
+                    None,
+                ) {
+                    eprintln!("dreamvm check: {error}");
+                    return Ok(EXIT_CHECK_FAILED);
+                }
             }
             let mut roots: Vec<PathBuf> = project
                 .beam_lib_dirs("dev")

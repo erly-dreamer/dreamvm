@@ -598,6 +598,9 @@ pub struct BeamBuildSpec {
     /// Optional rebar3 profile name (defaults to `"default"`).
     #[serde(default)]
     pub profile: Option<String>,
+    /// Optional build-time Mix environment (defaults to `"prod"`).
+    #[serde(default)]
+    pub mix_env: Option<String>,
     /// Optional per-command producer timeout in seconds (`>= 1`).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
@@ -1614,6 +1617,15 @@ fn validate_beam_build_spec(spec: &BeamBuildSpec, prefix: &str) -> Result<(), Un
             format!("{prefix}.profile"),
             profile.clone(),
             "a simple profile name such as `default` or `prod`",
+        ));
+    }
+    if let Some(mix_env) = &spec.mix_env
+        && (spec.kind != BeamProjectKind::Mix || !valid_app_or_profile_ident(mix_env))
+    {
+        return Err(UnifiedConfigError::invalid_setting(
+            format!("{prefix}.mix_env"),
+            mix_env.clone(),
+            "a simple environment name such as `prod`, on a Mix project",
         ));
     }
     if spec.timeout_seconds == Some(0) {
@@ -5720,11 +5732,25 @@ pub fn init_dreamvm_toml_in_dir(
     project_root: &Path,
     force: bool,
 ) -> Result<PathBuf, UnifiedConfigError> {
+    let layout = detect_project_layout(project_root);
+    init_dreamvm_toml_for_layout(project_root, &layout, force)
+}
+
+/// Write the starter after the caller has resolved the project's layout.
+///
+/// # Errors
+///
+/// As [`init_dreamvm_toml_in_dir`].
+pub fn init_dreamvm_toml_for_layout(
+    project_root: &Path,
+    layout: &DetectedProjectLayout,
+    force: bool,
+) -> Result<PathBuf, UnifiedConfigError> {
     let target_path = project_root.join("dreamvm.toml");
     if target_path.exists() && !force {
         return Err(UnifiedConfigError::AlreadyExists(target_path));
     }
-    let starter = generate_starter_dream_toml(project_root);
+    let starter = render_starter_dream_toml(layout);
     UnifiedDreamToml::parse(&starter)?;
     let gitignore_path = project_root.join(".gitignore");
     let existing = match std::fs::read(&gitignore_path) {

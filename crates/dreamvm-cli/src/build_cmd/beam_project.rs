@@ -147,11 +147,12 @@ impl ProducerToolEnvironment {
 struct MixProducerWorkspace {
     _root: tempfile::TempDir,
     build_path: PathBuf,
+    mix_env: String,
     deps_path: PathBuf,
 }
 
 impl MixProducerWorkspace {
-    fn create_beside(normalized_root: &Path) -> Result<Self, BuildError> {
+    fn create_beside(normalized_root: &Path, mix_env: &str) -> Result<Self, BuildError> {
         let parent = normalized_root.parent().unwrap_or(normalized_root);
         let root = tempfile::Builder::new()
             .prefix(".dreamvm-mix-")
@@ -168,7 +169,7 @@ impl MixProducerWorkspace {
                 root.path().display()
             ))
         })?;
-        let build_path = absolute_root.join("build/prod");
+        let build_path = absolute_root.join("build").join(mix_env);
         let deps_path = absolute_root.join("deps");
         std::fs::create_dir_all(&build_path).map_err(|error| {
             BuildError::BadProducer(format!(
@@ -185,6 +186,7 @@ impl MixProducerWorkspace {
         Ok(Self {
             _root: root,
             build_path,
+            mix_env: mix_env.to_owned(),
             deps_path,
         })
     }
@@ -387,7 +389,7 @@ fn run_mix_producer(
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
     let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref(), host_path)?;
-    let workspace = MixProducerWorkspace::create_beside(normalized_root)?;
+    let workspace = MixProducerWorkspace::create_beside(normalized_root, &producer.mix_env)?;
     let lock_path = project.join("mix.lock");
     let lock_before = read_lock(&lock_path, "Mix")?;
     let inspection = mix_project_has_dependencies(

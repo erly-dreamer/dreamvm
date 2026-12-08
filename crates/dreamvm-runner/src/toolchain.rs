@@ -7,7 +7,6 @@
 //! [`compile_mix_project`] run Mix the same way, as a child process of the
 //! application.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
@@ -75,8 +74,8 @@ pub fn compile_mix_project(
 pub enum MixOutput {
     /// The task writes to this process's standard output and error.
     Inherit,
-    /// The task's standard output and error are collected together and
-    /// returned in [`MixError::Failed`] when the task fails. Standard input
+    /// The last 64 KiB of combined standard output and error is returned in
+    /// [`MixError::Failed`] when the task fails. Standard input
     /// is empty, so a task that asks a question gets "no". The run ends when
     /// every process the task started has closed its output, so a task that
     /// leaves a background program running keeps it waiting.
@@ -205,11 +204,18 @@ pub fn run_mix_task(
             // The command still holds the pipe's write ends; close them so
             // reading ends when Mix and the programs it started exit.
             drop(command);
-            let mut bytes = Vec::new();
-            let read = reader.read_to_end(&mut bytes);
+            let tail = read_mix_output_tail(&mut reader);
             let status = child.wait().map_err(io_error)?;
-            read.map_err(io_error)?;
-            (status, Some(String::from_utf8_lossy(&bytes).into_owned()))
+            let (mut bytes, truncated) = tail.map_err(io_error)?;
+            let captured = (!status.success()).then(|| {
+                let text = String::from_utf8_lossy(bytes.make_contiguous());
+                if truncated {
+                    format!("[earlier Mix output omitted]\n{text}")
+                } else {
+                    text.into_owned()
+                }
+            });
+            (status, captured)
         }
     };
     if status.success() {
@@ -221,6 +227,29 @@ pub fn run_mix_task(
             status,
             output: captured,
         })
+    }
+}
+
+fn read_mix_output_tail(
+    reader: &mut impl std::io::Read,
+) -> std::io::Result<(std::collections::VecDeque<u8>, bool)> {
+    const LIMIT: usize = 64 * 1024;
+    let mut buffer = [0; 8 * 1024];
+    let mut tail = std::collections::VecDeque::<u8>::new();
+    let mut truncated = false;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok((tail, truncated)),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let excess = (tail.len() + read).saturating_sub(LIMIT);
+        if excess != 0 {
+            tail.drain(..excess);
+            truncated = true;
+        }
+        tail.extend(&buffer[..read]);
     }
 }
 

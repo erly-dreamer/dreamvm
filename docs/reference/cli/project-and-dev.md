@@ -73,6 +73,12 @@ so put Cargo on your `PATH`. It preserves existing patch entries and comments,
 warns if Cargo would prefer a legacy `.cargo/config`, and seeds a missing
 `Cargo.lock`. It writes `dreamvm.toml` last so you can retry a failed setup.
 
+For a Cargo workspace with a virtual manifest, init selects its sole
+runnable member. If several members can run, use
+`dreamvm init --rust-manifest crates/my_app/Cargo.toml` to choose one.
+Mix, rebar3, and Gleam projects can discover several native libraries
+from their conventional directories.
+
 Use `dreamvm init --sync-sdk` to refresh the SDK patches while preserving
 an existing `dreamvm.toml`. This also patches the crate named by an explicit
 `[rust] manifest`, including crates outside the conventional directories.
@@ -192,6 +198,14 @@ names on this command line include their `Elixir.` prefix.
 | `--slice-reductions N\|cooperative` | Scheduler preemption slice reduction budget. |
 | `--pa DIR`, `--pz DIR` | Prepend (`--pa`) or append (`--pz`) an `ebin` directory in MFA mode. Repeatable; `--pa` keeps argument order. |
 
+For a Rust binary, `run` forwards `[rust] features` and
+`default_features` to Cargo. `--release` wins over `[rust] cargo_profile`.
+Without either setting, the default is Cargo's `release` profile for a
+production environment and `dev` otherwise. Each `[rust] rustflags` entry
+is one compiler argument. DREAM appends those entries after the first
+available flag source from `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, and
+`CARGO_BUILD_RUSTFLAGS`.
+
 `ERL_LIBS` and `[project] code_paths` in [`dreamvm.toml`](../configuration.md)
 also supply code paths. A directory containing modules named like OTP's belongs
 on `--pz` so it cannot shadow OTP boot modules.
@@ -296,6 +310,10 @@ What it builds depends on whether you name files:
   no manifest and never builds anything. Outside a project, `--lint`
   or `--specs` without a path checks the current directory the same way.
 
+If rebar3 or Gleam is absent from `PATH`, the specs phase reports the
+skipped compilation and checks any existing artifacts. If you configure a
+`tool` executable, its absence or failure makes the check fail.
+
 The specs phase checks each module once. Identical copies of a `.beam` file
 are checked once; two different files holding the same module, for example
 one project compiled under two build profiles, are an error that names both
@@ -365,6 +383,12 @@ takes precedence over the default.
 - For a Mix, rebar3, or Gleam application, DREAM compiles the BEAM project
   and linked Rust crates, then packages them with the runtime. The executable
   carries the project's function entry and `start_apps`.
+
+Mix builds use `prod` by default. To choose another environment, set
+`beam = { kind = "mix", mix_env = "staging" }` under `[project]`.
+Automatically discovered Rust dependencies that only produce a `cdylib`
+are skipped. To link one into the executable, add `"rlib"` to its
+`[lib] crate-type`.
 
 ```console
 $ dreamvm build

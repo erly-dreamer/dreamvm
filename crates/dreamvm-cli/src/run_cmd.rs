@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use dreamvm_host_runtime::config::unified::{
-    BeamProjectKind, MixBuild, SubcommandKind, discover_project_root,
+    BeamProjectKind, ConfigRung, MixBuild, SubcommandKind, discover_project_root,
 };
 use dreamvm_runner::{ProjectEntry, RunArgs, RunInvocation, RuntimeBundleProvider};
 
@@ -85,7 +85,12 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
             run_cargo_binary(
                 &project,
                 &binary,
-                args.release || mix_env == "prod",
+                cargo_run_profile(
+                    args.release,
+                    mix_env,
+                    &project.config().rust_cargo_profile,
+                    project.resolved.provenance_of("rust.cargo_profile"),
+                ),
                 &envs,
                 &args.app_args,
             )
@@ -126,10 +131,27 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
     }
 }
 
+fn cargo_run_profile<'a>(
+    release: bool,
+    mix_env: &str,
+    configured: &'a str,
+    provenance: Option<&ConfigRung>,
+) -> &'a str {
+    if release {
+        "release"
+    } else if provenance.is_some_and(|rung| *rung != ConfigRung::Default) {
+        configured
+    } else if mix_env == "prod" {
+        "release"
+    } else {
+        "dev"
+    }
+}
+
 fn run_cargo_binary(
     project: &Project,
     binary: &CargoBinary,
-    release: bool,
+    profile: &str,
     envs: &[(String, OsString)],
     app_args: &[String],
 ) -> Result<ExitCode, String> {
@@ -142,12 +164,17 @@ fn run_cargo_binary(
         cargo.args(["--package", package]);
     }
     cargo.args(["--bin", &binary.bin]);
-    if release {
-        cargo.arg("--release");
-    }
+    let rust = project.config();
+    crate::build_cmd::apply_cargo_selection(
+        &mut cargo,
+        profile,
+        &rust.rust_features,
+        rust.rust_default_features,
+    );
     cargo.arg("--").args(app_args);
     cargo.current_dir(&project.dir);
     crate::project::apply_child_env(&mut cargo, envs);
+    crate::build_cmd::apply_manifest_rustflags(&mut cargo, &rust.rust_rustflags);
     crate::project::run_child(cargo, "`cargo run`").map(exit_code)
 }
 
@@ -369,6 +396,55 @@ fn elixir_atom(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_cargo_settings_select_profile_and_pass_features_as_arguments() {
+        let profile = cargo_run_profile(false, "prod", "small", Some(&ConfigRung::BaseFile));
+        assert_eq!(profile, "small");
+        assert_eq!(
+            cargo_run_profile(true, "dev", "small", Some(&ConfigRung::BaseFile)),
+            "release"
+        );
+        assert_eq!(
+            cargo_run_profile(false, "dev", "release", Some(&ConfigRung::Default)),
+            "dev"
+        );
+        assert_eq!(
+            cargo_run_profile(false, "prod", "release", Some(&ConfigRung::Default)),
+            "release"
+        );
+
+        let mut cargo = Command::new("cargo");
+        crate::build_cmd::apply_cargo_selection(
+            &mut cargo,
+            profile,
+            &["client".to_owned(), "dep/tls".to_owned()],
+            false,
+        );
+        crate::build_cmd::apply_manifest_rustflags(&mut cargo, &["link-arg=/a b/c.ld".to_owned()]);
+        assert_eq!(
+            cargo.get_args().collect::<Vec<_>>(),
+            [
+                "--profile",
+                "small",
+                "--features",
+                "client,dep/tls",
+                "--no-default-features"
+            ],
+        );
+        let flags = cargo
+            .get_envs()
+            .find_map(|(name, value)| {
+                (name == "CARGO_ENCODED_RUSTFLAGS")
+                    .then_some(value)
+                    .flatten()
+            })
+            .expect("encoded arguments");
+        assert_eq!(
+            flags.to_string_lossy().split('\u{1f}').next_back(),
+            Some("link-arg=/a b/c.ld")
+        );
+    }
 
     #[test]
     fn elixir_atoms_are_quoted_only_when_required() {

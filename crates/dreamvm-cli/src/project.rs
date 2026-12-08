@@ -1008,7 +1008,12 @@ pub(crate) fn compile_beam_projects(
                 let mut command = mix_command(&project.dir, tool, &build, envs, native)?;
                 command.stdin(Stdio::null());
                 toolchain::compile_with_command(command, &project.dir, MixOutput::Inherit)
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| match tool {
+                        Some(path) => {
+                            format!("configured Mix executable {}: {error}", path.display())
+                        }
+                        None => error.to_string(),
+                    })?;
             }
             BeamProjectKind::Rebar3 => {
                 let profile = rebar3_profile(mix_env);
@@ -1122,7 +1127,16 @@ fn run_beam_tool(
             format!("`{tool}` was not found on PATH; install it (for example with `mise install`) or set `tool` in dreamvm.toml")
         })?,
     };
-    let label = format!("`{tool} {}` in {}", args.join(" "), project.dir.display());
+    let label = if project.tool.is_some() {
+        format!(
+            "configured {tool} executable {} (`{}`) in {}",
+            program.display(),
+            args.join(" "),
+            project.dir.display()
+        )
+    } else {
+        format!("`{tool} {}` in {}", args.join(" "), project.dir.display())
+    };
     let code = run_with_beam_shims(&program, args, &project.dir, envs, Stdio::null(), &label)?;
     if code == 0 {
         Ok(())

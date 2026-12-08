@@ -167,7 +167,7 @@ impl Default for ResolvedBuildPolicy {
 /// canonical DREAM application packer still owns validation and embedding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BeamProjectSection {
-    /// A Mix project compiled with `MIX_ENV=prod`.
+    /// A Mix project compiled under its selected environment.
     Mix(MixProjectSection),
     /// A rebar3 project compiled under its selected profile.
     Rebar3(Rebar3ProjectSection),
@@ -175,9 +175,11 @@ pub(crate) enum BeamProjectSection {
     Gleam(GleamProjectSection),
 }
 
-/// One production Mix project.
+/// One Mix project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MixProjectSection {
+    /// Value of MIX_ENV used for dependency discovery and compilation.
+    pub mix_env: String,
     /// Project directory containing `mix.exs`, relative to `dreamvm.toml`.
     pub project: PathBuf,
     /// Optional Mix executable override.
@@ -523,6 +525,7 @@ impl BuildManifest {
             match spec.kind {
                 BeamProjectKind::Mix => {
                     beam_projects.push(BeamProjectSection::Mix(MixProjectSection {
+                        mix_env: spec.mix_env.clone().unwrap_or_else(|| "prod".to_owned()),
                         project,
                         tool: spec.tool.clone(),
                         timeout_seconds,
@@ -602,7 +605,7 @@ impl BuildManifest {
         };
         if profile != ManifestRuntimeProfile::None && !has_beam_std {
             return Err(BuildError::BadEntry(format!(
-                "project.runtime = {:?} requires `beam-std` (or preset `mobile-aot` / `server`) in build.runtime_features",
+                "project.runtime = {:?} needs the BEAM standard library. Include \"beam-std\" in build.runtime_features, or use the \"server\" preset.",
                 profile.as_str()
             )));
         }
@@ -803,10 +806,17 @@ pub(crate) fn discover_rust_crates(
                     .ok()
                     .and_then(|text| missing_rlib_crate_type(&text))
                 {
+                    if manifest.rust.packages.is_empty()
+                        && !(explicit_manifest && single_package_manifest)
+                    {
+                        eprintln!(
+                            r#"dreamvm build: skipping optional Rust crate `{pkg_name}` at {}:{line}. Add "rlib" to its [lib] crate-type to link it"#,
+                            pkg_toml.display()
+                        );
+                        continue;
+                    }
                     return Err(BuildError::BadEntry(format!(
-                        "{}:{line}: `{pkg_name}` builds no Rust library for DREAM to link into the \
-                     executable; add \"rlib\" to its [lib] crate-type, for example \
-                     `crate-type = [\"cdylib\", \"rlib\"]`",
+                        r#"{}:{line}: DREAM cannot link `{pkg_name}` into the executable. Set `crate-type = ["cdylib", "rlib"]` under [lib]."#,
                         pkg_toml.display()
                     )));
                 }
@@ -877,10 +887,13 @@ fn note_unlinked_mix_crates(manifest: &BuildManifest, manifest_dir: &Path) {
             continue;
         }
         // Mix reports an unreadable project itself when the build reaches it.
-        let Ok(leaves) = MixGraph::probe(&dir, &["compile".to_owned()], &[("MIX_ENV", "prod")])
-            .map_err(|error| error.reason)
-            .and_then(|graph| graph.leaf_crates())
-        else {
+        let Ok(leaves) = MixGraph::probe(
+            &dir,
+            &["compile".to_owned()],
+            &[("MIX_ENV", mix.mix_env.as_str())],
+        )
+        .map_err(|error| error.reason)
+        .and_then(|graph| graph.leaf_crates()) else {
             continue;
         };
         for found in leaves {
@@ -1028,9 +1041,35 @@ pub(crate) fn effective_rustflags(manifest_flags: &[String]) -> Vec<RustFlag> {
     flags
 }
 
+pub(crate) fn apply_cargo_selection(
+    command: &mut std::process::Command,
+    profile: &str,
+    features: &[String],
+    default_features: bool,
+) {
+    match profile {
+        "release" => {
+            command.arg("--release");
+        }
+        "dev" => {}
+        custom => {
+            command.args(["--profile", custom]);
+        }
+    }
+    if !features.is_empty() {
+        command.arg("--features").arg(features.join(","));
+    }
+    if !default_features {
+        command.arg("--no-default-features");
+    }
+}
+
 /// Make `command`'s Cargo see exactly `effective_rustflags(manifest_flags)`.
 /// Nothing is set when the manifest adds no flags, leaving Cargo's own lookup.
-fn apply_manifest_rustflags(command: &mut std::process::Command, manifest_flags: &[String]) {
+pub(crate) fn apply_manifest_rustflags(
+    command: &mut std::process::Command,
+    manifest_flags: &[String],
+) {
     if manifest_flags.iter().any(|flag| !flag.trim().is_empty()) {
         let encoded: Vec<String> = effective_rustflags(manifest_flags)
             .into_iter()
@@ -2123,7 +2162,7 @@ fn option_string(value: Option<&str>) -> String {
 /// `dreamvm build` arguments.
 #[derive(Debug, clap::Args)]
 #[command(after_long_help = r#"BEAM project producers:
-  `[project] beam = { kind = "mix" }` or `[[project.beam_projects]] kind = "mix"` compiles a Mix project for production.
+  `[project] beam = { kind = "mix" }` or `[[project.beam_projects]] kind = "mix"` compiles a Mix project. Set `mix_env` to choose the environment (default `prod`).
   `[project] beam = { kind = "rebar3" }` or `[[project.beam_projects]] kind = "rebar3"` compiles a rebar3 project.
   `[project] beam = { kind = "gleam" }` or `[[project.beam_projects]] kind = "gleam"` runs `gleam export erlang-shipment`.
 
@@ -3705,15 +3744,6 @@ fn build_rust_outer_binary(
         .arg("build")
         .arg("--manifest-path")
         .arg(&binary.manifest);
-    match rust.cargo_profile.as_str() {
-        "release" => {
-            command.arg("--release");
-        }
-        "dev" => {}
-        custom => {
-            command.args(["--profile", custom]);
-        }
-    }
     if let Some(package) = &binary.package {
         command.args(["--package", package]);
     }
@@ -3727,12 +3757,12 @@ fn build_rust_outer_binary(
     if locked {
         command.arg("--locked");
     }
-    if !rust.features.is_empty() {
-        command.arg("--features").arg(rust.features.join(","));
-    }
-    if !rust.default_features {
-        command.arg("--no-default-features");
-    }
+    apply_cargo_selection(
+        &mut command,
+        &rust.cargo_profile,
+        &rust.features,
+        rust.default_features,
+    );
     apply_manifest_rustflags(&mut command, &rust.rustflags);
     let output = command
         .stderr(std::process::Stdio::inherit())
@@ -6143,6 +6173,7 @@ mod tests {
         assert_eq!(
             common.beam_projects,
             vec![BeamProjectSection::Mix(MixProjectSection {
+                mix_env: "prod".to_owned(),
                 project: PathBuf::from("."),
                 tool: None,
                 timeout_seconds: DEFAULT_PRODUCER_TIMEOUT_SECONDS,
@@ -6156,6 +6187,7 @@ mod tests {
         assert_eq!(
             manifest.beam_projects,
             vec![BeamProjectSection::Mix(MixProjectSection {
+                mix_env: "prod".to_owned(),
                 project: PathBuf::from("."),
                 tool: Some(PathBuf::from(".mise/shims/mix")),
                 timeout_seconds: 42,

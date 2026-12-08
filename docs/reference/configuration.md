@@ -166,11 +166,14 @@ $ dreamvm config effective --locked --json
 | `name` | string | unset | Application or service name. Also determines default `build/<name>` output path. |
 | `runtime` | `"none" \| "minimal" \| "otp" \| "elixir"` | `"otp"` | Bundled runtime tier (`"none"` for Rust-only actor binaries). |
 | `entry` | string | unset | Default entry point for zero-argument `dreamvm run`: a call of arity 0 or 1 such as `"my_app:main/0"`, or a Mix task such as `"mix phx.server"`. Only a call is embedded in an assembled executable; see [entry rules](dreamvm-cli.md#run-a-project-or-a-single-beam-function-dreamvm-run). |
-| `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`). Shorthand for a one-element `beam_projects`; a table may not set both. |
+| `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, mix_env?, timeout_seconds? }`). Shorthand for a one-element `beam_projects`; a table may not set both. |
 | `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Across files, profiles, and targets, `beam` and `beam_projects` act as one setting: the highest-precedence table that sets either one supplies the whole producer list, and `beam_projects = []` there means no producers. |
 | `applications` | array of tables | `[]` | Pre-built OTP application directories (`[[project.applications]]` with `name`, `path`, optional `version`). |
 | `start_apps` | array of strings | `[]` | OTP applications started automatically via `application:ensure_all_started/1` in order after `.boot` finishes; any startup error stops daemon boot before readiness is published. An assembled daemon falls back to its embedded list when no configuration file or `--start` is supplied. |
 | `code_paths` | array of paths | `[]` | Extra `ebin` directories, searched in this order. They act as `-pa` directories below the command line's own, so they come before bundled applications, OTP, and `ERL_LIBS`. With `-mode embedded`, an explicit `-path` replaces them, as it does `-pa`. |
+
+For a Mix producer, `mix_env` selects the environment for `dreamvm build`.
+The default is `"prod"`.
 
 ### `[rust]`
 
