@@ -189,6 +189,13 @@ from `()` through 16 elements (`BeamCohortEncode`):
 | `extension::<T>(&self) -> Option<Arc<T>>` | Returns the VM's `T`, see [Use a value the VM holds](#use-a-value-the-vm-holds). `try_extension` also says why extensions are out of reach |
 | `resource_owner(&self) -> &ResourceOwner` | Borrows the calling `Pid`'s `ResourceOwner` for `Resource::new_owned`; `on_owner_down` hooks fire when the calling `Pid` terminates (or on forced VM teardown), never when the reentrant BIF returns |
 
+**`Fun` vs `OwnedTerm` for BEAM closures.** When BEAM code passes a fun/closure
+to Rust, you can decode it as a typed `Fun<Args, Out>` (which checks arity at
+decode time and provides a strongly-typed `call` method) or receive it as a raw
+`OwnedTerm` and invoke it via `cx.call_fun(&term, args)`. Use `Fun` when the
+callback's arity and return type are known at compile time. Use `OwnedTerm` when
+the fun's shape varies or when you are forwarding it without calling it.
+
 #### Error types, 3-tier return lowering, and OTP exception mapping
 
 - **`BeamRaised`** (`dreamvm::bif::BeamRaised`): `{ pub class: ExceptionClass, pub reason: OwnedTerm, pub stacktrace: OwnedTerm }`. Implements `Display`, `std::error::Error`, and bidirectional `From<BeamException>`. Preserves the symbolic BEAM stacktrace verbatim for lossless rethrow.

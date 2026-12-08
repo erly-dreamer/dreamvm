@@ -668,6 +668,20 @@ impl DecodeFailure {
     /// Re-decode the preserved [`OwnedTerm`] into an alternate fallback type `T`
     /// without re-running the BEAM call that produced it.
     ///
+    /// When the primary decode fails, the original term is still available.
+    /// Call `fallback_decode` to try a broader type:
+    ///
+    /// ```rust,ignore
+    /// match node.eval_blocking::<SpecificType>("m", "f", (), timeout) {
+    ///     Err(EvalError::ResultDecode(failure)) => {
+    ///         // Try decoding as a more general type instead.
+    ///         let raw: OwnedTerm = failure.into_raw_term();
+    ///         eprintln!("unexpected return: {}", raw.display_limited(200));
+    ///     }
+    ///     other => { /* ... */ }
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`CoreDecodeError`] if `self.raw_term` also fails to decode as `T`.
