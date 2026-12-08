@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dreamvm::distribution::{NamedVm, VmCluster, VmClusterConfig};
-use dreamvm::grain::storage::GrainStorageAdapter;
 use dreamvm::grain::{GrainSpec, InMemoryGrainStore};
 use dreamvm::prelude::*;
 
@@ -54,7 +53,7 @@ pub async fn start_cluster(nodes: &Nodes) -> Result<VmCluster, Error> {
     }
     let cluster = VmCluster::start(config).await?;
 
-    let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+    let store = Arc::new(InMemoryGrainStore::new());
     for member in cluster.members() {
         // Every node registers the same grain types with the same store...
         member

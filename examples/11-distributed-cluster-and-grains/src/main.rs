@@ -10,6 +10,8 @@ mod wallet_grain;
 
 use std::time::{Duration, Instant};
 
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
 use cluster_topology::{Nodes, id_owned_by, start_cluster, wait_for_majority_lease};
 use dreamvm::distribution::{NamedVm, VmCluster};
 use dreamvm::grain::{GrainError, RequestId};
@@ -56,7 +58,7 @@ async fn run() -> Result<Report, Error> {
 
     let wallet_from_alpha = alpha.node().grain::<QuotaWallet>(&tenant);
     wallet_from_alpha
-        .call(WalletCall::TopUp { credits: 100 })
+        .call(WalletCall::TopUp { credits: 100 }, CALL_TIMEOUT)
         .await?;
     let first_spend = wallet_from_alpha
         .call_with_id(SPEND_REQUEST, WalletCall::Spend { credits: 30 })
@@ -83,7 +85,9 @@ async fn run() -> Result<Report, Error> {
     let retried_spend = wallet_from_alpha
         .call_with_id(SPEND_REQUEST, WalletCall::Spend { credits: 30 })
         .await?;
-    let balance_after_move = wallet_from_alpha.call(WalletCall::Balance).await?;
+    let balance_after_move = wallet_from_alpha
+        .call(WalletCall::Balance, CALL_TIMEOUT)
+        .await?;
     println!(
         "Step 2: moved {tenant} to {migrated_to}; retried spend -> {retried_spend:?}, {balance_after_move:?}"
     );
@@ -100,12 +104,12 @@ async fn run() -> Result<Report, Error> {
     )?;
     wait_for_majority_lease(alpha, false).await?;
     let minority_wallet = wallet_from_alpha
-        .call(WalletCall::Spend { credits: 10 })
+        .call(WalletCall::Spend { credits: 10 }, CALL_TIMEOUT)
         .await;
     let majority_wallet = gamma
         .node()
         .grain::<QuotaWallet>(&tenant)
-        .call(WalletCall::Spend { credits: 20 })
+        .call(WalletCall::Spend { credits: 20 }, CALL_TIMEOUT)
         .await?;
     println!("Step 3: alpha (1 of 3) wallet spend -> {minority_wallet:?}");
     println!("Step 3: gamma (2 of 3) wallet spend -> {majority_wallet:?}");
@@ -123,7 +127,9 @@ async fn run() -> Result<Report, Error> {
     wait_for_majority_lease(alpha, true).await?;
     let every_hit = total(&minority_counter) + total(&majority_counter);
     let reconciled_counter = wait_for_hits(alpha, &counter, every_hit).await?;
-    let wallet_after_heal = wallet_from_alpha.call(WalletCall::Balance).await?;
+    let wallet_after_heal = wallet_from_alpha
+        .call(WalletCall::Balance, CALL_TIMEOUT)
+        .await?;
     println!(
         "Step 4: alpha's branch merged; alpha reads {reconciled_counter:?}; wallet {wallet_after_heal:?}"
     );
@@ -165,7 +171,7 @@ async fn hit(node: &NamedVm, counter: &str, ingress: &str) -> Result<HitsByNode,
     let ingress = ingress.to_owned();
     node.node()
         .grain::<ApiHitCounter>(counter)
-        .call(CounterCall::Hit { ingress })
+        .call(CounterCall::Hit { ingress }, CALL_TIMEOUT)
         .await
 }
 
@@ -182,7 +188,7 @@ async fn wait_for_hits(node: &NamedVm, counter: &str, expected: u64) -> Result<H
         let hits = node
             .node()
             .grain::<ApiHitCounter>(counter)
-            .call(CounterCall::Totals)
+            .call(CounterCall::Totals, CALL_TIMEOUT)
             .await?;
         if total(&hits) == expected {
             return Ok(hits);

@@ -815,15 +815,23 @@ mod async_reconcile {
         let grain = host.grain::<AsyncFlakyActivate>("api").expect("ref");
 
         host.quorum().set_voters(3, 1);
-        assert_eq!(grain.call(40).await, Ok(40), "branch turn");
+        assert_eq!(
+            grain.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "branch turn"
+        );
         host.quorum().set_voters(3, 2);
         FAIL_ASYNC_ACTIVATE.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
-            grain.call(1).await,
+            grain.call(1, Duration::from_secs(5)).await,
             Err(GrainError::InvalidKey("activation refused".into()))
         );
         assert_eq!(store.list_branches(grain.key()).expect("branches").len(), 1);
-        assert_eq!(grain.call(1).await, Ok(41), "the retry merges it");
+        assert_eq!(
+            grain.call(1, Duration::from_secs(5)).await,
+            Ok(41),
+            "the retry merges it"
+        );
     }
 
     async fn split_heal_and_reconcile<const MODE: u8>() {
@@ -840,28 +848,40 @@ mod async_reconcile {
         let on_cut = cut_off.grain::<AsyncHitCounter<MODE>>("api").expect("ref");
         let mode = durability(MODE);
 
-        assert_eq!(on_main.call(100).await, Ok(100));
-        assert_eq!(on_cut.call(40).await, Ok(40), "branch turn");
+        assert_eq!(on_main.call(100, Duration::from_secs(5)).await, Ok(100));
+        assert_eq!(
+            on_cut.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "branch turn"
+        );
 
         cut_off.quorum().set_voters(3, 2);
         assert_eq!(main.reconcile_branches(on_main.key()).await, Ok(1));
         assert_eq!(
-            on_main.call(0).await,
+            on_main.call(0, Duration::from_secs(5)).await,
             Ok(140),
             "{mode:?}: the merge keeps the live main copy's hits"
         );
         if MODE != NONE {
-            assert_eq!(on_cut.call(1).await, Ok(141), "{mode:?}: healed node");
+            assert_eq!(
+                on_cut.call(1, Duration::from_secs(5)).await,
+                Ok(141),
+                "{mode:?}: healed node"
+            );
         }
 
         let cold_main = main.grain::<AsyncHitCounter<MODE>>("cold").expect("ref");
         let cold_cut = cut_off.grain::<AsyncHitCounter<MODE>>("cold").expect("ref");
         cut_off.quorum().set_voters(3, 1);
-        assert_eq!(cold_cut.call(5).await, Ok(5), "branch turn");
+        assert_eq!(
+            cold_cut.call(5, Duration::from_secs(5)).await,
+            Ok(5),
+            "branch turn"
+        );
         cut_off.quorum().set_voters(3, 2);
         // A main copy that is not running merges the stored branch as it activates.
         assert_eq!(
-            cold_main.call(0).await,
+            cold_main.call(0, Duration::from_secs(5)).await,
             Ok(5),
             "{mode:?}: inactive main copy"
         );
@@ -876,7 +896,11 @@ mod async_reconcile {
         // Reconciling a main copy that is not running returns once its activation merged.
         let cold_cut = cut_off.grain::<AsyncHitCounter<MODE>>("idle").expect("ref");
         cut_off.quorum().set_voters(3, 1);
-        assert_eq!(cold_cut.call(7).await, Ok(7), "branch turn");
+        assert_eq!(
+            cold_cut.call(7, Duration::from_secs(5)).await,
+            Ok(7),
+            "branch turn"
+        );
         cut_off.quorum().set_voters(3, 2);
         assert_eq!(main.reconcile_branches(cold_cut.key()).await, Ok(0));
         assert!(
@@ -912,33 +936,37 @@ mod async_reconcile {
         let grain = host.grain::<AsyncHitCounter<MODE>>("api").expect("ref");
         let mode = durability(MODE);
 
-        assert_eq!(grain.call(100).await, Ok(100));
+        assert_eq!(grain.call(100, Duration::from_secs(5)).await, Ok(100));
         host.quorum().set_voters(3, 1);
         assert_eq!(
-            grain.call(40).await,
+            grain.call(40, Duration::from_secs(5)).await,
             Ok(40),
             "{mode:?}: the branch holds only the hits recorded while cut off"
         );
         host.quorum().set_voters(3, 2);
         assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
         assert_eq!(
-            grain.call(0).await,
+            grain.call(0, Duration::from_secs(5)).await,
             Ok(140),
             "{mode:?}: each hit counted once"
         );
 
         // Passivating while cut off saves the main copy, not the branch.
         let parked = host.grain::<AsyncHitCounter<MODE>>("parked").expect("ref");
-        assert_eq!(parked.call(100).await, Ok(100));
+        assert_eq!(parked.call(100, Duration::from_secs(5)).await, Ok(100));
         host.quorum().set_voters(3, 1);
-        assert_eq!(parked.call(40).await, Ok(40), "branch turn");
+        assert_eq!(
+            parked.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "branch turn"
+        );
         host.passivate_grain_blocking(parked.key(), Duration::from_secs(1))
             .expect("passivate");
         host.quorum().set_voters(3, 2);
         // The next activation merges the stored branch.
         let saved = if MODE == NONE { 0 } else { 100 };
         assert_eq!(
-            parked.call(0).await,
+            parked.call(0, Duration::from_secs(5)).await,
             Ok(saved + 40),
             "{mode:?}: passivated main copy"
         );
@@ -954,17 +982,25 @@ mod async_reconcile {
             .expect("register");
         let grain = host.grain::<AsyncHitCounter<SNAPSHOT>>("api").expect("ref");
 
-        assert_eq!(grain.call(100).await, Ok(100));
+        assert_eq!(grain.call(100, Duration::from_secs(5)).await, Ok(100));
         host.quorum().set_voters(3, 1);
-        assert_eq!(grain.call(40).await, Ok(40), "first branch");
+        assert_eq!(
+            grain.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "first branch"
+        );
         host.quorum().set_voters(3, 2);
         assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
 
         host.quorum().set_voters(3, 1);
-        assert_eq!(grain.call(5).await, Ok(5), "second branch");
+        assert_eq!(
+            grain.call(5, Duration::from_secs(5)).await,
+            Ok(5),
+            "second branch"
+        );
         host.quorum().set_voters(3, 2);
         assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
-        assert_eq!(grain.call(0).await, Ok(145));
+        assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(145));
     }
 
     /// The async twin of [`super::PersistOnPassivate`].
@@ -1009,26 +1045,42 @@ mod async_reconcile {
             .expect("register");
 
         let main_copy = host.grain::<AsyncPersistOnPassivate>("main").expect("ref");
-        assert_eq!(main_copy.call(100).await, Ok(100));
+        assert_eq!(main_copy.call(100, Duration::from_secs(5)).await, Ok(100));
         host.quorum().set_voters(3, 1);
-        assert_eq!(main_copy.call(40).await, Ok(40), "branch turn");
+        assert_eq!(
+            main_copy.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "branch turn"
+        );
         host.passivate_grain_blocking(main_copy.key(), timeout)
             .expect("passivate");
         host.quorum().set_voters(3, 2);
-        assert_eq!(main_copy.call(0).await, Ok(140), "main copy");
+        assert_eq!(
+            main_copy.call(0, Duration::from_secs(5)).await,
+            Ok(140),
+            "main copy"
+        );
 
         let branch = host
             .grain::<AsyncPersistOnPassivate>("branch")
             .expect("ref");
-        assert_eq!(branch.call(100).await, Ok(100));
+        assert_eq!(branch.call(100, Duration::from_secs(5)).await, Ok(100));
         host.passivate_grain_blocking(branch.key(), timeout)
             .expect("passivate");
         host.quorum().set_voters(3, 1);
-        assert_eq!(branch.call(40).await, Ok(40), "branch activation");
+        assert_eq!(
+            branch.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "branch activation"
+        );
         host.passivate_grain_blocking(branch.key(), timeout)
             .expect("passivate");
         host.quorum().set_voters(3, 2);
-        assert_eq!(branch.call(0).await, Ok(140), "branch activation");
+        assert_eq!(
+            branch.call(0, Duration::from_secs(5)).await,
+            Ok(140),
+            "branch activation"
+        );
     }
 
     /// A branch turn whose write fails caches nothing, so its retry runs and writes the branch.
@@ -1072,14 +1124,21 @@ mod async_reconcile {
         host.register_grain::<AsyncHitCounter<SNAPSHOT>>(store.clone())
             .expect("register");
         let grain = host.grain::<AsyncHitCounter<SNAPSHOT>>("api").expect("ref");
-        assert_eq!(grain.call(0).await, Ok(0), "activate the branch");
+        assert_eq!(
+            grain.call(0, Duration::from_secs(5)).await,
+            Ok(0),
+            "activate the branch"
+        );
         store.faults().inject(
             Some(FaultOp::PutBranch),
             Some(grain.key().clone()),
             1,
             FaultAction::FailIo("branch write failed".into()),
         );
-        let (failed, queued) = tokio::join!(grain.call(40), grain.call(2));
+        let (failed, queued) = tokio::join!(
+            grain.call(40, Duration::from_secs(5)),
+            grain.call(2, Duration::from_secs(5))
+        );
         assert!(failed.is_err());
         assert_ne!(queued, Ok(42), "the queued turn built on the failed one");
         let stored = store.list_branches(grain.key()).expect("list");
@@ -1132,7 +1191,7 @@ mod async_reconcile {
         host.register_grain::<AsyncLeasedCounter>(store.clone())
             .expect("register");
         let grain = host.grain::<AsyncLeasedCounter>("c").expect("ref");
-        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
 
         host.quorum().set_voters(3, 1);
         assert!(
@@ -1264,7 +1323,7 @@ async fn stateless_workers_take_sequential_calls_in_turn() {
     let grain = host.grain::<EpochWorker>("pool").expect("ref");
     let mut epochs = Vec::new();
     for _ in 0..6 {
-        epochs.push(grain.call(()).await.expect("call"));
+        epochs.push(grain.call((), Duration::from_secs(5)).await.expect("call"));
     }
     // The first two calls start the two workers; later calls alternate between them.
     assert_eq!(epochs, [1, 2, 1, 2, 1, 2]);
@@ -1319,7 +1378,13 @@ async fn vm_stop_breaks_grain_host_cycle_and_releases_wal_store() {
         .expect("register sync grain");
 
     let async_ref = vm.node().grain::<AsyncWalGrain>("acct-1");
-    assert_eq!(async_ref.call(7).await.expect("async call"), 7);
+    assert_eq!(
+        async_ref
+            .call(7, Duration::from_secs(5))
+            .await
+            .expect("async call"),
+        7
+    );
     let sync_ref = vm.node().sync_grain::<ReminderGrain>("acct-2");
     assert_eq!(
         sync_ref
@@ -1370,7 +1435,7 @@ async fn current_thread_vm_stop_and_drop_release_wal_store() {
     assert_eq!(
         vm1.node()
             .grain::<AsyncWalGrain>("ct-stop")
-            .call(11)
+            .call(11, Duration::from_secs(5))
             .await
             .expect("call vm1"),
         11
@@ -1394,7 +1459,7 @@ async fn current_thread_vm_stop_and_drop_release_wal_store() {
     assert_eq!(
         vm2.node()
             .grain::<AsyncWalGrain>("ct-drop")
-            .call(22)
+            .call(22, Duration::from_secs(5))
             .await
             .expect("call vm2"),
         22
@@ -1462,6 +1527,7 @@ fn dropping_standalone_core_vm_releases_wal_store() {
 #[cfg(feature = "tokio")]
 mod fs_wal_schema_upcast {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
         DurabilityMode, FsWalGrainStore, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
@@ -1714,7 +1780,8 @@ mod fs_wal_schema_upcast {
                 }
                 LedgerCallV2::CreditFrom { sender, amount } => {
                     let standing = ctx
-                        .call_grain::<UpcastLedgerGrain, _>(&sender, LedgerCallV2::VerifyStanding)
+                        .grain::<UpcastLedgerGrain>(&sender)
+                        .call(LedgerCallV2::VerifyStanding)
                         .await?;
                     let fee_cents = match standing {
                         LedgerReplyV2::Standing(true) => 0,
@@ -1739,10 +1806,8 @@ mod fs_wal_schema_upcast {
                         fee_cents,
                         ..
                     } = ctx
-                        .call_grain::<UpcastLedgerGrain, _>(
-                            &recipient,
-                            LedgerCallV2::CreditFrom { sender, amount },
-                        )
+                        .grain::<UpcastLedgerGrain>(&recipient)
+                        .call(LedgerCallV2::CreditFrom { sender, amount })
                         .await?
                     else {
                         panic!("expected Settled");
@@ -1816,10 +1881,13 @@ mod fs_wal_schema_upcast {
         // and grants the VIP fee waiver (`fee_cents == 0`) on a reentrant `CallChain` transfer.
         let vip = vm.node().grain::<UpcastLedgerGrain>("acct-vip");
         let settled = vip
-            .call(LedgerCallV2::TransferTo {
-                recipient: "acct-merchant".into(),
-                amount: 1_000,
-            })
+            .call(
+                LedgerCallV2::TransferTo {
+                    recipient: "acct-merchant".into(),
+                    amount: 1_000,
+                },
+                Duration::from_secs(5),
+            )
             .await
             .expect("vip transfer");
         assert_eq!(
@@ -1966,7 +2034,10 @@ mod branch_turns {
         let grain = host.grain::<HeldCounter>("stale").expect("ref");
         host.quorum().set_voters(3, 1);
         let before = RUNS.load(Ordering::SeqCst);
-        assert_eq!(grain.call(-1).await, Err(own_stale_epoch()));
+        assert_eq!(
+            grain.call(-1, Duration::from_secs(5)).await,
+            Err(own_stale_epoch())
+        );
         assert_eq!(RUNS.load(Ordering::SeqCst) - before, 1);
     }
 
@@ -1984,7 +2055,7 @@ mod branch_turns {
 
         let held = tokio::spawn({
             let grain = Arc::clone(&grain);
-            async move { grain.call(0).await }
+            async move { grain.call(0, Duration::from_secs(5)).await }
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !HOLDING.load(Ordering::SeqCst) {
@@ -1992,7 +2063,7 @@ mod branch_turns {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         // Poll the failing call once so it is queued before the cast.
-        let mut failing = Box::pin(grain.call(-1));
+        let mut failing = Box::pin(grain.call(-1, Duration::from_secs(5)));
         tokio::select! {
             biased;
             _ = &mut failing => panic!("the call ran before the held turn finished"),
@@ -2002,7 +2073,11 @@ mod branch_turns {
         RELEASE.notify_one();
         assert_eq!(held.await.expect("join"), Ok(0));
         assert_eq!(failing.await, Err(own_stale_epoch()));
-        assert_eq!(grain.call(1).await, Ok(6), "the queued cast ran");
+        assert_eq!(
+            grain.call(1, Duration::from_secs(5)).await,
+            Ok(6),
+            "the queued cast ran"
+        );
     }
 
     /// A cast a branch accepted before the heal still lands in the branch.
@@ -2017,7 +2092,7 @@ mod branch_turns {
 
         let held = tokio::spawn({
             let grain = Arc::clone(&grain);
-            async move { grain.call(0).await }
+            async move { grain.call(0, Duration::from_secs(5)).await }
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !HOLDING.load(Ordering::SeqCst) {
@@ -2046,7 +2121,7 @@ mod branch_turns {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         // The main copy's activation merges the branch.
-        assert_eq!(grain.call(1).await, Ok(6));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(6));
     }
 }
 
@@ -2324,9 +2399,12 @@ mod reconcile_from_own_turn {
                 .expect("register");
             let grain = host.grain::<BlockingSelfReconciler>("api").expect("ref");
             super::super::put_empty_branch(&store, grain.key());
-            let reply = tokio::time::timeout(Duration::from_secs(5), grain.call(()))
-                .await
-                .expect("the turn did not deadlock");
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                grain.call((), Duration::from_secs(5)),
+            )
+            .await
+            .expect("the turn did not deadlock");
             assert_eq!(
                 reply,
                 Err(GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn))
@@ -2342,9 +2420,12 @@ mod reconcile_from_own_turn {
                 .expect("register");
             let grain = host.grain::<AsyncSelfReconciler>("api").expect("ref");
             super::super::put_empty_branch(&store, grain.key());
-            let reply = tokio::time::timeout(Duration::from_secs(5), grain.call(()))
-                .await
-                .expect("the turn did not deadlock");
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                grain.call((), Duration::from_secs(5)),
+            )
+            .await
+            .expect("the turn did not deadlock");
             assert_eq!(
                 reply,
                 Err(GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn))
@@ -2766,6 +2847,7 @@ mod uncertain_effect_write {
     #[cfg(feature = "tokio")]
     mod async_host {
         use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+        use std::time::Duration;
 
         use super::super::reconcile_commit::Interposed;
         use super::{
@@ -2810,9 +2892,9 @@ mod uncertain_effect_write {
             host.register_grain::<AsyncPayer>(ASYNC.store.clone())
                 .expect("register");
             let grain = host.grain::<AsyncPayer>("a").expect("ref");
-            assert!(grain.call(5).await.is_err());
+            assert!(grain.call(5, Duration::from_secs(5)).await.is_err());
             assert_eq!(ASYNC.charges.load(Ordering::SeqCst), 1);
-            assert_eq!(grain.call(0).await, Ok(5));
+            assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(5));
             assert_eq!(ASYNC.charges.load(Ordering::SeqCst), 2);
         }
 
@@ -2851,7 +2933,7 @@ mod uncertain_effect_write {
                     ctx.call_dynamic_grain::<String, u64, u64>(Account::GRAIN_TYPE, ctx.id(), &1)
                         .await
                 } else {
-                    ctx.call_grain::<Account, _>(ctx.id(), 1).await
+                    ctx.grain::<Account>(ctx.id()).call(1).await
                 }
             }
         }
@@ -2901,12 +2983,30 @@ mod uncertain_effect_write {
                 let account = host.grain::<Account>(key).expect("ref");
                 let caller = host.grain::<RetryingCaller>(key).expect("ref");
                 store.lose_effect_reply.store(true, Ordering::SeqCst);
-                assert!(caller.call(Some(dynamic)).await.is_err(), "{key}");
+                assert!(
+                    caller
+                        .call(Some(dynamic), Duration::from_secs(5))
+                        .await
+                        .is_err(),
+                    "{key}"
+                );
                 assert!(!store.lose_effect_reply.load(Ordering::SeqCst), "{key}");
-                assert_eq!(account.call(0).await, Ok(1), "{key}: target runs");
+                assert_eq!(
+                    account.call(0, Duration::from_secs(5)).await,
+                    Ok(1),
+                    "{key}: target runs"
+                );
 
-                assert_eq!(caller.call(None).await, Ok(vec![1]), "{key}: resumed turn");
-                assert_eq!(account.call(0).await, Ok(1), "{key}: target runs");
+                assert_eq!(
+                    caller.call(None, Duration::from_secs(5)).await,
+                    Ok(vec![1]),
+                    "{key}: resumed turn"
+                );
+                assert_eq!(
+                    account.call(0, Duration::from_secs(5)).await,
+                    Ok(1),
+                    "{key}: target runs"
+                );
             }
         }
     }
@@ -3224,11 +3324,15 @@ mod failed_journal_turns {
 
         grain.cast(5).expect("cast");
         grain.cast(-1).expect("failing cast");
-        assert_eq!(grain.call(()).await, Ok(5));
+        assert_eq!(grain.call((), Duration::from_secs(5)).await, Ok(5));
         host.evict_without_passivate_blocking(grain.key(), timeout)
             .expect("evict");
         assert_eq!(effect_records(&store, grain.key()), 0);
-        assert_eq!(grain.call(()).await, Ok(0), "reactivates");
+        assert_eq!(
+            grain.call((), Duration::from_secs(5)).await,
+            Ok(0),
+            "reactivates"
+        );
     }
 
     fn effect_records(store: &InMemoryGrainStore, key: &GrainKey) -> usize {
@@ -3287,17 +3391,21 @@ mod failed_journal_turns {
             .expect("register");
         let grain = host.grain::<AsyncRefuser>("a").expect("ref");
 
-        assert_eq!(grain.call(5).await, Ok(5));
-        assert_eq!(grain.call(-1).await, Err(refused()));
-        assert_eq!(grain.call(-1).await, Err(refused()));
+        assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
+        assert_eq!(grain.call(-1, Duration::from_secs(5)).await, Err(refused()));
+        assert_eq!(grain.call(-1, Duration::from_secs(5)).await, Err(refused()));
 
         host.evict_without_passivate_blocking(grain.key(), timeout)
             .expect("evict");
         assert_eq!(aborts(&store, grain.key()), 2);
-        assert_eq!(grain.call(1).await, Ok(6), "replay skips the failed turns");
+        assert_eq!(
+            grain.call(1, Duration::from_secs(5)).await,
+            Ok(6),
+            "replay skips the failed turns"
+        );
         host.evict_without_passivate_blocking(grain.key(), timeout)
             .expect("evict");
-        assert_eq!(grain.call(0).await, Ok(6));
+        assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(6));
     }
 }
 
@@ -3350,6 +3458,7 @@ fn sync_branch_turn_cannot_schedule_a_reminder() {
 #[cfg(feature = "tokio")]
 mod async_branch_reminders {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
         DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
@@ -3399,7 +3508,10 @@ mod async_branch_reminders {
         host.register_grain::<AsyncBranchReminderGrain>(store.clone())
             .expect("register");
         let grain = host.grain::<AsyncBranchReminderGrain>("api").expect("ref");
-        assert_eq!(grain.call(()).await, Err(GrainError::MinorityPartition));
+        assert_eq!(
+            grain.call((), Duration::from_secs(5)).await,
+            Err(GrainError::MinorityPartition)
+        );
         assert!(store.list_shard_reminders(0, 1).expect("list").is_empty());
     }
 }
@@ -3526,7 +3638,7 @@ mod async_outbound_outcomes {
         async fn handle_call(op: i64, ctx: &GrainCtx<Self>) -> Result<String, GrainError> {
             match op {
                 1 => {
-                    ctx.call_grain::<CutOffTarget, _>("t", ()).await?;
+                    ctx.grain::<CutOffTarget>("t").call(()).await?;
                     return Ok(String::new());
                 }
                 3 => return Ok(ctx.state(Clone::clone)),
@@ -3545,7 +3657,7 @@ mod async_outbound_outcomes {
             let failed_effect = ctx
                 .effect(|| Err::<u64, _>(GrainError::HandoffFailed("boom".into())))
                 .await;
-            let failed_call = ctx.call_grain::<CutOffTarget, _>("t", ()).await;
+            let failed_call = ctx.grain::<CutOffTarget>("t").call(()).await;
             let later = ctx.effect(|| Ok(7_u64)).await?;
             let seen = format!("{failed_effect:?} {failed_call:?} {later}");
             ctx.update(|s| s.clone_from(&seen));
@@ -3588,11 +3700,11 @@ mod async_outbound_outcomes {
         host.register_grain::<Persister>(store.clone())
             .expect("register");
         let grain = host.grain::<Persister>("p").expect("ref");
-        assert_eq!(grain.call(()).await, Ok(()));
+        assert_eq!(grain.call((), Duration::from_secs(5)).await, Ok(()));
         store
             .fence_bump_and_load(grain.key(), 0)
             .expect("newer activation");
-        let _ = grain.call(()).await;
+        let _ = grain.call((), Duration::from_secs(5)).await;
         assert_eq!(host.info().stale_epoch_kills, 1);
     }
 
@@ -3640,7 +3752,7 @@ mod async_outbound_outcomes {
             if cast {
                 return ctx.cast_dynamic_grain::<String, ()>(CountingTarget::GRAIN_TYPE, "t", &());
             }
-            ctx.call_grain::<CountingTarget, _>("t", ()).await
+            ctx.grain::<CountingTarget>("t").call(()).await
         }
     }
 
@@ -3656,24 +3768,24 @@ mod async_outbound_outcomes {
         host.register_grain::<PersistThenCall>(store.clone())
             .expect("register caller");
         let caller = host.grain::<PersistThenCall>("p").expect("ref");
-        assert_eq!(caller.call(false).await, Ok(()));
+        assert_eq!(caller.call(false, Duration::from_secs(5)).await, Ok(()));
         assert_eq!(TARGET_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
         store
             .fence_bump_and_load(caller.key(), 0)
             .expect("newer activation");
         assert!(matches!(
-            caller.call(false).await,
+            caller.call(false, Duration::from_secs(5)).await,
             Err(GrainError::StaleEpoch(_))
         ));
         assert_eq!(TARGET_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let caster = host.grain::<PersistThenCall>("q").expect("ref");
-        assert_eq!(caster.call(true).await, Ok(()));
+        assert_eq!(caster.call(true, Duration::from_secs(5)).await, Ok(()));
         store
             .fence_bump_and_load(caster.key(), 0)
             .expect("newer activation");
         assert!(matches!(
-            caster.call(true).await,
+            caster.call(true, Duration::from_secs(5)).await,
             Err(GrainError::StaleEpoch(_))
         ));
     }
@@ -3689,7 +3801,10 @@ mod async_outbound_outcomes {
         host.register_grain::<Caller>(store)
             .expect("register caller");
         let caller = host.grain::<Caller>("c").expect("ref");
-        assert_eq!(caller.call(1).await, Err(GrainError::MinorityPartition));
+        assert_eq!(
+            caller.call(1, Duration::from_secs(5)).await,
+            Err(GrainError::MinorityPartition)
+        );
         assert_eq!(host.info().stale_epoch_kills, 0);
     }
 
@@ -3704,7 +3819,10 @@ mod async_outbound_outcomes {
         host.register_grain::<Caller>(store)
             .expect("register caller");
         let caller = host.grain::<Caller>("c").expect("ref");
-        let seen = caller.call(2).await.expect("live turn");
+        let seen = caller
+            .call(2, Duration::from_secs(5))
+            .await
+            .expect("live turn");
         assert_eq!(
             seen, "Err(HandoffFailed(\"boom\")) Err(MinorityPartition) 7",
             "live outcomes"
@@ -3716,7 +3834,10 @@ mod async_outbound_outcomes {
         )
         .expect("evict");
         // A fresh activation replays the committed turn before it serves this call.
-        let replayed = caller.call(3).await.expect("replayed turn");
+        let replayed = caller
+            .call(3, Duration::from_secs(5))
+            .await
+            .expect("replayed turn");
         assert_eq!(replayed, seen);
     }
 
@@ -3729,7 +3850,10 @@ mod async_outbound_outcomes {
         host.register_grain::<Caller>(store)
             .expect("register caller");
         let caller = host.grain::<Caller>("unsent").expect("ref");
-        let seen = caller.call(4).await.expect("live turn");
+        let seen = caller
+            .call(4, Duration::from_secs(5))
+            .await
+            .expect("live turn");
         assert!(seen.starts_with("Err(InvalidKey("), "{seen}");
         assert!(seen.ends_with(" 7"), "{seen}");
 
@@ -3744,7 +3868,13 @@ mod async_outbound_outcomes {
         })
         .await
         .expect("evict");
-        assert_eq!(caller.call(3).await.expect("replayed turn"), seen);
+        assert_eq!(
+            caller
+                .call(3, Duration::from_secs(5))
+                .await
+                .expect("replayed turn"),
+            seen
+        );
     }
 }
 
@@ -3936,7 +4066,7 @@ mod async_oversized_reply {
             .expect("register");
         let grain = host.grain::<OversizedReply>("g").expect("ref");
         assert!(matches!(
-            grain.call(true).await,
+            grain.call(true, Duration::from_secs(5)).await,
             Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
         ));
         let evict_host = Arc::clone(&host);
@@ -3948,7 +4078,10 @@ mod async_oversized_reply {
         })
         .await
         .expect("evict");
-        assert_eq!(grain.call(false).await, Ok("ok".to_owned()));
+        assert_eq!(
+            grain.call(false, Duration::from_secs(5)).await,
+            Ok("ok".to_owned())
+        );
     }
 
     /// A resumed async call whose reply is too large to journal fails like a live one, so
@@ -3965,7 +4098,10 @@ mod async_oversized_reply {
         host.register_grain::<OversizedReply>(store)
             .expect("register");
         let grain = host.grain::<OversizedReply>("g").expect("ref");
-        assert_eq!(grain.call(false).await, Ok("ok".to_owned()));
+        assert_eq!(
+            grain.call(false, Duration::from_secs(5)).await,
+            Ok("ok".to_owned())
+        );
     }
 }
 
@@ -4023,6 +4159,7 @@ fn sync_fenced_effect_does_not_run() {
 mod async_fenced_effects {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
         DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
@@ -4082,7 +4219,7 @@ mod async_fenced_effects {
             .expect("register");
         let grain = host.grain::<FencedEffect<INTERLEAVE>>("f").expect("ref");
         assert!(matches!(
-            grain.call(()).await,
+            grain.call((), Duration::from_secs(5)).await,
             Err(GrainError::StaleEpoch(_))
         ));
         assert_eq!(RUNS[usize::from(INTERLEAVE)].load(Ordering::SeqCst), 0);
@@ -4198,7 +4335,7 @@ mod async_lifecycle {
         host.register_grain::<FailingPassivate>(Arc::new(InMemoryGrainStore::new()))
             .expect("register");
         let grain = host.grain::<FailingPassivate>("queued").expect("ref");
-        assert_eq!(grain.call(1).await, Ok(1));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
 
         let passivating = {
             let host = Arc::clone(&host);
@@ -4209,7 +4346,7 @@ mod async_lifecycle {
         };
         HOOK_ENTERED.notified().await;
         // The call's first poll puts it in the grain's mailbox and leaves it waiting there.
-        let mut queued = Box::pin(grain.call(2));
+        let mut queued = Box::pin(grain.call(2, Duration::from_secs(5)));
         let waiting = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(queued.as_mut().poll(cx).is_pending())
         })
@@ -4228,8 +4365,8 @@ mod async_lifecycle {
         host.register_grain::<FailingPassivate>(Arc::new(InMemoryGrainStore::new()))
             .expect("register");
         let grain = host.grain::<FailingPassivate>("turns").expect("ref");
-        assert_eq!(grain.call(1).await, Ok(1));
-        assert_eq!(grain.call(2).await, Ok(3));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
+        assert_eq!(grain.call(2, Duration::from_secs(5)).await, Ok(3));
         let hot = host.top_hot_grains(16);
         let row = hot
             .iter()
@@ -4628,8 +4765,8 @@ mod async_deferred_snapshot {
             1,
             FaultAction::FailIo("snapshot write failed".into()),
         );
-        assert_eq!(grain.call((5, true)).await, Ok(5));
-        assert_eq!(grain.call((1, false)).await, Ok(6));
+        assert_eq!(grain.call((5, true), Duration::from_secs(5)).await, Ok(5));
+        assert_eq!(grain.call((1, false), Duration::from_secs(5)).await, Ok(6));
         assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
     }
 
@@ -4655,13 +4792,13 @@ mod async_deferred_snapshot {
         };
 
         fail_next_snapshot();
-        assert_eq!(grain.call((5, true)).await, Ok(5));
+        assert_eq!(grain.call((5, true), Duration::from_secs(5)).await, Ok(5));
         host.evict_without_passivate_blocking(grain.key(), timeout)
             .expect("evict");
         assert_eq!(stored_snapshot(&store, grain.key()), None);
 
         fail_next_snapshot();
-        assert_eq!(grain.call((1, false)).await, Ok(6));
+        assert_eq!(grain.call((1, false), Duration::from_secs(5)).await, Ok(6));
         assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
     }
 
@@ -4728,12 +4865,12 @@ mod async_deferred_snapshot {
         let grain = host.grain::<AsyncForeignFencePassivate>("f").expect("ref");
         let timeout = Duration::from_secs(1);
 
-        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
         assert_eq!(
             host.passivate_grain_blocking(grain.key(), timeout),
             Err(super::foreign_fence())
         );
-        assert_eq!(grain.call(1).await, Ok(6));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(6));
     }
 
     /// As [`super::sync_fenced_passivation_write_stops_the_activation`], for an async grain.
@@ -4746,13 +4883,13 @@ mod async_deferred_snapshot {
         let grain = host.grain::<AsyncSnapshotCounter>("fenced").expect("ref");
         let timeout = Duration::from_secs(1);
 
-        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
         store.fence_bump_and_load(grain.key(), 1).expect("fence");
         assert!(matches!(
             host.passivate_grain_blocking(grain.key(), timeout),
             Err(GrainError::StaleEpoch(_))
         ));
-        assert_eq!(grain.call(1).await, Ok(1));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
     }
 
     /// As [`super::sync_failed_passivation_keeps_serving`], for an async grain.
@@ -4765,7 +4902,7 @@ mod async_deferred_snapshot {
         let grain = host.grain::<AsyncSnapshotCounter>("s").expect("ref");
         let timeout = Duration::from_secs(1);
 
-        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
         store.faults().inject(
             Some(FaultOp::PutSnapshot),
             Some(grain.key().clone()),
@@ -4773,7 +4910,7 @@ mod async_deferred_snapshot {
             FaultAction::FailIo("snapshot write failed".into()),
         );
         assert!(host.passivate_grain_blocking(grain.key(), timeout).is_err());
-        assert_eq!(grain.call(1).await, Ok(6));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(6));
         host.passivate_grain_blocking(grain.key(), timeout)
             .expect("passivate");
         assert_eq!(
@@ -4792,10 +4929,10 @@ mod async_deferred_snapshot {
             .expect("register");
         let grain = host.grain::<AsyncSnapshotCounter>("ct-purge").expect("ref");
 
-        assert_eq!(grain.call(10).await, Ok(10));
+        assert_eq!(grain.call(10, Duration::from_secs(5)).await, Ok(10));
 
         let g_call = grain.clone();
-        let call_task = tokio::spawn(async move { g_call.call(5).await });
+        let call_task = tokio::spawn(async move { g_call.call(5, Duration::from_secs(5)).await });
         let purge_res = tokio::time::timeout(
             Duration::from_secs(3),
             host.evict_and_purge_grain(grain.key(), Duration::from_secs(3)),
@@ -4804,7 +4941,7 @@ mod async_deferred_snapshot {
         .expect("evict_and_purge_grain must not deadlock on current_thread runtime");
         assert!(purge_res.is_ok(), "purge failed: {purge_res:?}");
         let _ = call_task.await;
-        assert_eq!(grain.call(1).await, Ok(1));
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
     }
 
     /// Cold wake on `FsWalGrainStore` offloads blocking disk I/O via `StorageExecutor` so a
@@ -4828,10 +4965,13 @@ mod async_deferred_snapshot {
                 tokio::task::yield_now().await;
             }
         });
-        let val = tokio::time::timeout(Duration::from_secs(3), grain.call(7))
-            .await
-            .expect("cold FsWal wake completes")
-            .expect("call ok");
+        let val = tokio::time::timeout(
+            Duration::from_secs(3),
+            grain.call(7, Duration::from_secs(5)),
+        )
+        .await
+        .expect("cold FsWal wake completes")
+        .expect("call ok");
         assert_eq!(val, 7);
         ticker.await.expect("ticker finished");
         assert_eq!(ticks.load(std::sync::atomic::Ordering::Relaxed), 5);
@@ -4882,10 +5022,10 @@ mod async_deferred_snapshot {
         host.quorum().set_voters(3, 1);
         let grain = host.grain::<RollbackBranchGrain>("rb-1").expect("ref");
 
-        assert_eq!(grain.call(10).await, Ok(10));
-        assert!(grain.call(-5).await.is_err());
+        assert_eq!(grain.call(10, Duration::from_secs(5)).await, Ok(10));
+        assert!(grain.call(-5, Duration::from_secs(5)).await.is_err());
         assert_eq!(
-            grain.call(0).await,
+            grain.call(0, Duration::from_secs(5)).await,
             Ok(10),
             "handler error must roll back branch state"
         );
@@ -4896,9 +5036,9 @@ mod async_deferred_snapshot {
             1,
             FaultAction::FailIo("branch write fail".into()),
         );
-        assert!(grain.call(20).await.is_err());
+        assert!(grain.call(20, Duration::from_secs(5)).await.is_err());
         assert_eq!(
-            grain.call(0).await,
+            grain.call(0, Duration::from_secs(5)).await,
             Ok(10),
             "put_branch error must roll back branch state"
         );
@@ -4964,7 +5104,7 @@ mod async_deferred_snapshot {
             .expect("ref1");
         host1.tick_due_reminders(100);
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(g1.call(()).await, Ok(vec![100]));
+        assert_eq!(g1.call((), Duration::from_secs(5)).await, Ok(vec![100]));
         host1
             .passivate_grain_blocking(&key, Duration::from_secs(2))
             .expect("passivate host1");
@@ -4982,7 +5122,7 @@ mod async_deferred_snapshot {
         host2.tick_due_reminders(100);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(
-            g2.call(()).await,
+            g2.call((), Duration::from_secs(5)).await,
             Ok(vec![100]),
             "duplicate (reminder_id, due_epoch_ms) must be suppressed via dedup ring"
         );
@@ -5008,7 +5148,10 @@ mod async_deferred_snapshot {
             .expect("ref3");
         host3.tick_due_reminders(200);
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(g3.call(()).await, Ok(vec![100, 200]));
+        assert_eq!(
+            g3.call((), Duration::from_secs(5)).await,
+            Ok(vec![100, 200])
+        );
     }
 
     struct AutoCompactJournalGrain;
@@ -5048,7 +5191,7 @@ mod async_deferred_snapshot {
         let grain = host.grain::<AutoCompactJournalGrain>("ac-1").expect("ref");
 
         for i in 1..=4 {
-            assert_eq!(grain.call(1).await, Ok(i));
+            assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(i));
         }
         let loaded = store.fence_bump_and_load(grain.key(), 1).expect("load");
         assert!(
@@ -5072,7 +5215,7 @@ mod async_deferred_snapshot {
         let grain = host
             .grain::<AsyncSnapshotCounter>("no-fake-stale")
             .expect("ref");
-        assert_eq!(grain.call(3).await, Ok(3));
+        assert_eq!(grain.call(3, Duration::from_secs(5)).await, Ok(3));
         assert_eq!(host.info().stale_epoch_kills, 0);
 
         host.evict_without_passivate_blocking(grain.key(), Duration::from_secs(2))
@@ -5153,7 +5296,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
             newer
                 .node()
                 .grain::<NewerCounter>("shared")
-                .call(1)
+                .call(1, Duration::from_secs(5))
                 .await
                 .expect("write"),
             1
@@ -5174,7 +5317,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
                     let grain = grain.clone();
                     tokio::spawn(async move {
                         if idx % 2 == 0 {
-                            grain.call(1).await
+                            grain.call(1, Duration::from_secs(5)).await
                         } else {
                             grain
                                 .call_with_id(RequestId((round << 8) | (idx + 1)), 1)
@@ -5210,7 +5353,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
             newer_mem
                 .node()
                 .grain::<NewerCounter>("shared")
-                .call(1)
+                .call(1, Duration::from_secs(5))
                 .await
                 .expect("write"),
             1
@@ -5231,7 +5374,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
                     let grain = mem_grain.clone();
                     tokio::spawn(async move {
                         if idx % 2 == 0 {
-                            grain.call(1).await
+                            grain.call(1, Duration::from_secs(5)).await
                         } else {
                             grain
                                 .call_with_id(RequestId((round << 8) | (idx + 1)), 1)
@@ -5318,14 +5461,20 @@ async fn async_grain_recovers_after_transient_wake_failure() {
         let grain = vm.node().grain::<FailOnceActivateGrain>("k1");
 
         assert!(matches!(
-            grain.call(5).await,
+            grain.call(5, Duration::from_secs(5)).await,
             Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::Io(msg)))
                 if msg == "transient wake failure"
         ));
         while vm.node().grain_info().active_grains != 0 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(grain.call(5).await.expect("recover on next call"), 15);
+        assert_eq!(
+            grain
+                .call(5, Duration::from_secs(5))
+                .await
+                .expect("recover on next call"),
+            15
+        );
         assert_eq!(vm.node().grain_info().active_grains, 1);
 
         let grain2 = vm.node().grain::<FailOnceActivateGrain>("k2");
@@ -5336,12 +5485,18 @@ async fn async_grain_recovers_after_transient_wake_failure() {
             FaultAction::FailIo("transient store load failure".into()),
         );
         assert!(matches!(
-            grain2.call(7).await,
+            grain2.call(7, Duration::from_secs(5)).await,
             Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::InjectedFault(msg)))
                 if msg == "transient store load failure"
         ));
         assert_eq!(vm.node().grain_info().active_grains, 1);
-        assert_eq!(grain2.call(7).await.expect("recover after store fault"), 17);
+        assert_eq!(
+            grain2
+                .call(7, Duration::from_secs(5))
+                .await
+                .expect("recover after store fault"),
+            17
+        );
         assert_eq!(vm.node().grain_info().active_grains, 2);
         let _ = vm.stop().await.expect("stop vm");
     })
@@ -5418,7 +5573,9 @@ async fn async_and_blocking_resolvers_surface_wake_error_across_transient_failur
             let mut async_tasks = Vec::new();
             for _ in 0..4 {
                 let g = grain.clone();
-                async_tasks.push(tokio::spawn(async move { g.call(1).await }));
+                async_tasks.push(tokio::spawn(async move {
+                    g.call(1, Duration::from_secs(5)).await
+                }));
             }
             let mut blocking_tasks = Vec::new();
             for _ in 0..4 {
@@ -5572,7 +5729,7 @@ async fn handoff_forwarded_calls_surface_destination_wake_error() {
             })
             .expect("key owned by n1");
         let grain = vm1.node().grain::<FailRestoreOnHandoffGrain>(&id);
-        assert_eq!(grain.call(1).await.expect("activate on n1"), 11);
+        assert_eq!(grain.call(1, Duration::from_secs(5)).await.expect("activate on n1"), 11);
         assert_eq!(LOCAL_CALLS.load(std::sync::atomic::Ordering::Acquire), 1);
 
         // Delay the handoff's post-freeze fence bump so calls queued while the grain is
@@ -5594,7 +5751,7 @@ async fn handoff_forwarded_calls_surface_destination_wake_error() {
         let mut forwarded = Vec::new();
         for _ in 0..8 {
             let g = grain.clone();
-            forwarded.push(tokio::spawn(async move { g.call(1).await }));
+            forwarded.push(tokio::spawn(async move { g.call(1, Duration::from_secs(5)).await }));
         }
 
         let mig_res = migration.await.expect("join migration");

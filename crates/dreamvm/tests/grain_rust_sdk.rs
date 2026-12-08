@@ -1,5 +1,5 @@
 //! End-to-end integration tests for the borrow-safe Rust `dreamvm::grain` SDK:
-//! - Virtual activation on first `.call(...)`,
+//! - Virtual activation on first `.call(..., Duration::from_secs(5))`,
 //! - Idle passivation & `deactivate_on_idle()` -> transparent wake (`InMemoryGrainStore` & `FsWalGrainStore`),
 //! - Zombie `StaleEpoch` & `Consistency` `lease_ttl` rejection (skipping `on_passivate`),
 //! - `EffectCompletion` crash recovery (external `AtomicUsize` side-effect runs once across replay),
@@ -430,13 +430,19 @@ mod async_sdk_tests {
                 .expect("register");
 
             let g = node.grain::<CounterGrain>("acct-alpha");
-            let (owner, val1, ep1) = g.call(CounterCall::Add(15)).await.expect(label);
+            let (owner, val1, ep1) = g
+                .call(CounterCall::Add(15), Duration::from_secs(5))
+                .await
+                .expect(label);
             assert_eq!(owner, "acct-alpha");
             assert_eq!(val1, 15);
             assert_eq!(node.grain_info().active_grains, 1);
 
             // Cooperative passivation via `ctx.deactivate_on_idle()`:
-            let (_, val2, ep2) = g.call(CounterCall::AddAndPassivate(27)).await.expect(label);
+            let (_, val2, ep2) = g
+                .call(CounterCall::AddAndPassivate(27), Duration::from_secs(5))
+                .await
+                .expect(label);
             assert_eq!(val2, 42);
             assert_eq!(ep2, ep1);
 
@@ -453,8 +459,11 @@ mod async_sdk_tests {
                 "{label}: grain must passivate cleanly"
             );
 
-            // Transparent wake on next `.call(...)` restores state `42` at a strictly higher epoch!
-            let (_, val3, ep3) = g.call(CounterCall::Add(8)).await.expect(label);
+            // Transparent wake on next `.call(..., Duration::from_secs(5))` restores state `42` at a strictly higher epoch!
+            let (_, val3, ep3) = g
+                .call(CounterCall::Add(8), Duration::from_secs(5))
+                .await
+                .expect(label);
             assert_eq!(val3, 50);
             assert!(ep3 > ep2, "{label}: expected epoch bump ({ep2} -> {ep3})");
 
@@ -464,7 +473,10 @@ mod async_sdk_tests {
                 .expect("force idle passivate");
             assert_eq!(node.grain_info().active_grains, 0);
 
-            let (_, val4, ep4) = g.call(CounterCall::Get).await.expect(label);
+            let (_, val4, ep4) = g
+                .call(CounterCall::Get, Duration::from_secs(5))
+                .await
+                .expect(label);
             assert_eq!(val4, 50);
             assert!(ep4 > ep3);
 
@@ -521,7 +533,10 @@ mod async_sdk_tests {
             .expect("register");
 
         let g = node.grain::<FencedZombieGrain>("z-1");
-        let (v1, ep1) = g.call(10).await.expect("initial turn");
+        let (v1, ep1) = g
+            .call(10, Duration::from_secs(5))
+            .await
+            .expect("initial turn");
         assert_eq!(v1, 10);
 
         // Simulate a new arbiter elsewhere fencing storage strictly past `ep1` (`ep1 + 99`)!
@@ -532,7 +547,10 @@ mod async_sdk_tests {
         assert_eq!(bumped.epoch, target_fence);
 
         // The stale resident at `ep1` immediately fails its next journaled turn with `StaleEpoch`!
-        let err = g.call(5).await.expect_err("stale resident must fail");
+        let err = g
+            .call(5, Duration::from_secs(5))
+            .await
+            .expect_err("stale resident must fail");
         match err {
             GrainError::StaleEpoch(stale) => {
                 assert_eq!(stale.attempted_epoch, ep1);
@@ -547,7 +565,7 @@ mod async_sdk_tests {
         );
         assert_eq!(node.grain_info().stale_epoch_kills, 1);
 
-        // Wait for zombie actor exit, then next `.call(...)` wakes cleanly at `epoch >= target_fence + 1`
+        // Wait for zombie actor exit, then next `.call(..., Duration::from_secs(5))` wakes cleanly at `epoch >= target_fence + 1`
         // replaying the committed `+10` turn before applying `+7` -> `17`!
         for _ in 0..20 {
             if node.grain_info().active_grains == 0 {
@@ -555,7 +573,10 @@ mod async_sdk_tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let (v2, ep2) = g.call(7).await.expect("fresh incarnation recovers");
+        let (v2, ep2) = g
+            .call(7, Duration::from_secs(5))
+            .await
+            .expect("fresh incarnation recovers");
         assert_eq!(v2, 17);
         assert!(ep2 > target_fence);
 
@@ -652,7 +673,10 @@ mod async_sdk_tests {
         // Part A: Commit a journaled turn WITHOUT snapshotting, crash ungracefully, and wake!
         let wf1 = node.grain::<OrderWorkflowGrain>("order-1");
         let s1 = wf1
-            .call(WorkflowCall::RunTwoStepOrder { cents: 250 })
+            .call(
+                WorkflowCall::RunTwoStepOrder { cents: 250 },
+                Duration::from_secs(5),
+            )
             .await
             .expect("live order-1");
         assert_eq!(s1.charged_cents, 250);
@@ -668,7 +692,7 @@ mod async_sdk_tests {
 
         // Wake and inspect: Turn 1 replays from `FsWalGrainStore` WITHOUT re-running side-effects!
         let s1_replayed = wf1
-            .call(WorkflowCall::Inspect)
+            .call(WorkflowCall::Inspect, Duration::from_secs(5))
             .await
             .expect("replay order-1");
         assert_eq!(s1_replayed, s1);
@@ -721,7 +745,7 @@ mod async_sdk_tests {
 
         // Waking `"order-2"` replays steps 0 & 1 from WAL (0 extra STEP1 calls!) and resumes step 2 live!
         let s2 = wf2
-            .call(WorkflowCall::Inspect)
+            .call(WorkflowCall::Inspect, Duration::from_secs(5))
             .await
             .expect("resume interrupted tail");
         assert_eq!(s2.charged_cents, 500);
@@ -870,10 +894,8 @@ mod async_sdk_tests {
                     let my_id = ctx.id().clone();
                     // Borrow of `s` was dropped before `.await`!
                     let _ = ctx
-                        .call_grain::<ReentrantGrain, _>(
-                            &peer_id,
-                            ReentrantCall::PeerBounceBack { origin_id: my_id },
-                        )
+                        .grain::<ReentrantGrain>(&peer_id)
+                        .call(ReentrantCall::PeerBounceBack { origin_id: my_id })
                         .await?;
                     Ok(ctx.update(|s| {
                         s.value += 5;
@@ -884,11 +906,9 @@ mod async_sdk_tests {
                 ReentrantCall::PeerBounceBack { origin_id } => {
                     // Hold here so external caller `C` enqueues at `A` while `A`'s outer turn is suspended!
                     REENTRANT_BOUNCE_HOLD.park().await;
-                    ctx.call_grain::<ReentrantGrain, _>(
-                        &origin_id,
-                        ReentrantCall::ReentrantCallback,
-                    )
-                    .await
+                    ctx.grain::<ReentrantGrain>(&origin_id)
+                        .call(ReentrantCall::ReentrantCallback)
+                        .await
                 }
                 ReentrantCall::ReentrantCallback => Ok(ctx.update(|s| {
                     s.value *= 2;
@@ -918,15 +938,22 @@ mod async_sdk_tests {
         REENTRANT_BOUNCE_HOLD.arm();
         let outer_task = tokio::spawn(async move {
             a_outer
-                .call(ReentrantCall::OuterViaPeer {
-                    peer_id: "B".into(),
-                })
+                .call(
+                    ReentrantCall::OuterViaPeer {
+                        peer_id: "B".into(),
+                    },
+                    Duration::from_secs(5),
+                )
                 .await
         });
 
         // Once `B` is held, `A` is suspended inside `OuterViaPeer` awaiting `B`: fire unrelated `C`!
         REENTRANT_BOUNCE_HOLD.wait_entered().await;
-        let c_task = tokio::spawn(async move { a_from_c.call(ReentrantCall::ExternalFromC).await });
+        let c_task = tokio::spawn(async move {
+            a_from_c
+                .call(ReentrantCall::ExternalFromC, Duration::from_secs(5))
+                .await
+        });
         tokio::time::sleep(QUEUE_WINDOW).await;
         assert!(
             !c_task.is_finished(),
@@ -959,7 +986,7 @@ mod async_sdk_tests {
             .evict_without_passivate_blocking(a_recover.key(), Duration::from_secs(2))
             .expect("evict");
         let recovered = a_recover
-            .call(ReentrantCall::ReadState)
+            .call(ReentrantCall::ReadState, Duration::from_secs(5))
             .await
             .expect("recover reentrant journal");
         assert_eq!(recovered.value, 26);
@@ -1066,9 +1093,15 @@ mod async_sdk_tests {
         let gn1 = node.grain::<SerializedNoneGrain>("k");
         let gn2 = gn1.clone();
         YIELD_SLOW_HOLD.arm();
-        let slow_none = tokio::spawn(async move { gn1.call(YieldCall::Slow("T1".into())).await });
+        let slow_none = tokio::spawn(async move {
+            gn1.call(YieldCall::Slow("T1".into()), Duration::from_secs(5))
+                .await
+        });
         YIELD_SLOW_HOLD.wait_entered().await;
-        let fast_none = tokio::spawn(async move { gn2.call(YieldCall::Fast("T2".into())).await });
+        let fast_none = tokio::spawn(async move {
+            gn2.call(YieldCall::Fast("T2".into()), Duration::from_secs(5))
+                .await
+        });
         tokio::time::sleep(QUEUE_WINDOW).await;
         assert!(
             !fast_none.is_finished(),
@@ -1083,12 +1116,18 @@ mod async_sdk_tests {
         let gi1 = node.grain::<InterleaveGrain>("k");
         let gi2 = gi1.clone();
         YIELD_SLOW_HOLD.arm();
-        let slow_int = tokio::spawn(async move { gi1.call(YieldCall::Slow("T1".into())).await });
+        let slow_int = tokio::spawn(async move {
+            gi1.call(YieldCall::Slow("T1".into()), Duration::from_secs(5))
+                .await
+        });
         YIELD_SLOW_HOLD.wait_entered().await;
-        let fast_int = tokio::time::timeout(HOLD_WAIT, gi2.call(YieldCall::Fast("T2".into())))
-            .await
-            .expect("Interleave must run T2 while T1 is suspended")
-            .unwrap();
+        let fast_int = tokio::time::timeout(
+            HOLD_WAIT,
+            gi2.call(YieldCall::Fast("T2".into()), Duration::from_secs(5)),
+        )
+        .await
+        .expect("Interleave must run T2 while T1 is suspended")
+        .unwrap();
         assert_eq!(fast_int, vec!["T1:start", "T2"]);
         YIELD_SLOW_HOLD.release();
         let final_int = slow_int.await.unwrap().unwrap();
@@ -1173,10 +1212,13 @@ mod async_sdk_tests {
         let alarm = node.grain::<AlarmGrain>("cron-1");
         let base_due = u64::MAX / 4; // Far-future virtual due timestamp driven deterministically!
         let raw_rem_id = alarm
-            .call(AlarmCall::ScheduleRepeating {
-                due_ms: base_due,
-                interval_ms: 1_000,
-            })
+            .call(
+                AlarmCall::ScheduleRepeating {
+                    due_ms: base_due,
+                    interval_ms: 1_000,
+                },
+                Duration::from_secs(5),
+            )
             .await
             .expect("schedule");
 
@@ -1189,17 +1231,40 @@ mod async_sdk_tests {
         // Tick reminder wheel to `base_due`: automatically wakes `"cron-1"` and runs `on_reminder`!
         assert_eq!(node.grain_host().tick_due_reminders(base_due), 1);
         for _ in 0..40 {
-            if alarm.call(AlarmCall::FiredCount).await.unwrap() == 1 {
+            if alarm
+                .call(AlarmCall::FiredCount, Duration::from_secs(5))
+                .await
+                .unwrap()
+                == 1
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(alarm.call(AlarmCall::FiredCount).await.unwrap(), 1);
+        assert_eq!(
+            alarm
+                .call(AlarmCall::FiredCount, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            1
+        );
 
         // Cancel the repeating reminder and verify advancing to `base_due + 2_000` fires 0 times!
-        assert_eq!(alarm.call(AlarmCall::Cancel(raw_rem_id)).await.unwrap(), 1);
+        assert_eq!(
+            alarm
+                .call(AlarmCall::Cancel(raw_rem_id), Duration::from_secs(5))
+                .await
+                .unwrap(),
+            1
+        );
         assert_eq!(node.grain_host().tick_due_reminders(base_due + 2_000), 0);
-        assert_eq!(alarm.call(AlarmCall::FiredCount).await.unwrap(), 1);
+        assert_eq!(
+            alarm
+                .call(AlarmCall::FiredCount, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            1
+        );
 
         assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
     }
@@ -1465,7 +1530,7 @@ mod async_sdk_tests {
             .unwrap();
         assert_eq!(
             node.grain::<ProfileGrainV3>("future-user")
-                .call(CallV3::Read)
+                .call(CallV3::Read, Duration::from_secs(5))
                 .await
                 .unwrap_err(),
             GrainError::NewerSchema { stored: 9, code: 3 }
@@ -1474,7 +1539,7 @@ mod async_sdk_tests {
         // Chained `v1 -> v2 -> v3` snapshot upcast + `v1 -> v2 -> v3` & `v2 -> v3` journal upcast:
         let g = node.grain::<ProfileGrainV3>("user-9");
         let migrated = g
-            .call(CallV3::Read)
+            .call(CallV3::Read, Duration::from_secs(5))
             .await
             .expect("wake with v1->v2->v3 upcast");
         assert_eq!(migrated.points, 175);
@@ -1525,7 +1590,10 @@ mod async_sdk_tests {
             )
             .unwrap();
 
-        let reconciled = g.call(CallV3::Read).await.expect("read merged state");
+        let reconciled = g
+            .call(CallV3::Read, Duration::from_secs(5))
+            .await
+            .expect("read merged state");
         assert!(store.list_branches(&key).unwrap().is_empty());
         // 175 (majority) + 30 (branch snap) + 15 (folded trailing branch journal!) = 220!
         assert_eq!(reconciled.points, 220);
@@ -1569,7 +1637,7 @@ mod async_sdk_tests {
 
         let fresh_reconciled = node
             .grain::<ProfileGrainV3>("never-activated-maj")
-            .call(CallV3::Read)
+            .call(CallV3::Read, Duration::from_secs(5))
             .await
             .expect("wake merged Fresh winner");
         assert_eq!(fresh_reconciled.points, 65);
@@ -1655,7 +1723,12 @@ mod async_sdk_tests {
             .expect("register sync grain");
 
         let w = node.grain::<HashWorkerGrain>(&0);
-        let (a, b, c, d) = tokio::join!(w.call(1), w.call(2), w.call(3), w.call(4));
+        let (a, b, c, d) = tokio::join!(
+            w.call(1, Duration::from_secs(5)),
+            w.call(2, Duration::from_secs(5)),
+            w.call(3, Duration::from_secs(5)),
+            w.call(4, Duration::from_secs(5))
+        );
         assert_eq!(
             (a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()),
             (3, 6, 9, 12)
@@ -1731,7 +1804,12 @@ mod async_sdk_tests {
             .expect("register");
 
         let g = node.grain::<ZombieQueueGrain>("z-queue");
-        assert_eq!(g.call(ZombieQueueCall::QueuedRead).await.unwrap(), 1);
+        assert_eq!(
+            g.call(ZombieQueueCall::QueuedRead, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            1
+        );
         let ep1 = node
             .grain_host()
             .directory()
@@ -1744,12 +1822,18 @@ mod async_sdk_tests {
         // OS-thread caller (`timeout = 5s`) behind Turn 1 in `ReentrancyGate`!
         let g_t1 = g.clone();
         ZOMBIE_TURN_HOLD.arm();
-        let t1 = tokio::spawn(async move { g_t1.call(ZombieQueueCall::SlowFencedWrite).await });
+        let t1 = tokio::spawn(async move {
+            g_t1.call(ZombieQueueCall::SlowFencedWrite, Duration::from_secs(5))
+                .await
+        });
         ZOMBIE_TURN_HOLD.wait_entered().await;
 
         let g_queued_async = g.clone();
-        let queued_async =
-            tokio::spawn(async move { g_queued_async.call(ZombieQueueCall::QueuedRead).await });
+        let queued_async = tokio::spawn(async move {
+            g_queued_async
+                .call(ZombieQueueCall::QueuedRead, Duration::from_secs(5))
+                .await
+        });
 
         let g_queued_blocking = g.clone();
         let started_at = std::time::Instant::now();
@@ -1974,12 +2058,20 @@ mod async_sdk_tests {
             115
         );
         assert_eq!(INTERLEAVE_JOURNAL_RUNS.load(Ordering::SeqCst), 2);
-        assert_eq!(gi2.call(InterleaveJournalCall::Read).await.unwrap(), 115);
+        assert_eq!(
+            gi2.call(InterleaveJournalCall::Read, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            115
+        );
 
         // --- Part B: Mid-turn `ctx.persist()` in `DurabilityMode::Journal` never double-applies! ---
         let gm = node.grain::<MidPersistJournalGrain>("mp-1");
         ARM_MID_PERSIST_CRASH.store(true, Ordering::SeqCst);
-        assert!(gm.call(100).await.is_err(), "simulated mid-turn crash");
+        assert!(
+            gm.call(100, Duration::from_secs(5)).await.is_err(),
+            "simulated mid-turn crash"
+        );
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 1);
 
         // Evict crashed in-memory state and wake from WAL: Turn 1 had `TurnStart(100)`,
@@ -1988,17 +2080,17 @@ mod async_sdk_tests {
         node.grain_host()
             .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2))
             .expect("evict");
-        assert_eq!(gm.call(0).await.unwrap(), 125);
+        assert_eq!(gm.call(0, Duration::from_secs(5)).await.unwrap(), 125);
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 1);
 
         // Now run a full committed turn (`+100 + 25 = +125` -> `250`) with `ctx.persist()`,
         // evict without `on_passivate`, and verify clean post-turn recovery at `250`!
-        assert_eq!(gm.call(100).await.unwrap(), 250);
+        assert_eq!(gm.call(100, Duration::from_secs(5)).await.unwrap(), 250);
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 2);
         node.grain_host()
             .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2))
             .expect("evict");
-        assert_eq!(gm.call(0).await.unwrap(), 250);
+        assert_eq!(gm.call(0, Duration::from_secs(5)).await.unwrap(), 250);
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 2);
 
         assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
@@ -2062,21 +2154,37 @@ mod async_sdk_tests {
             .expect("register async rollback grain");
 
         let g = node.grain::<AsyncRollbackGrain>("k-async-rb");
-        assert_eq!(g.call(RollbackReq::AddOk(5)).await.unwrap(), 15);
-        assert!(g.call(RollbackReq::AddThenFail(99)).await.is_err());
         assert_eq!(
-            g.call(RollbackReq::Read).await.unwrap(),
+            g.call(RollbackReq::AddOk(5), Duration::from_secs(5))
+                .await
+                .unwrap(),
+            15
+        );
+        assert!(
+            g.call(RollbackReq::AddThenFail(99), Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            g.call(RollbackReq::Read, Duration::from_secs(5))
+                .await
+                .unwrap(),
             15,
             "failed primary async turn must restore pre-turn state"
         );
 
         assert!(
-            g.call(RollbackReq::PersistThenAddAndFail(7, 500))
-                .await
-                .is_err()
+            g.call(
+                RollbackReq::PersistThenAddAndFail(7, 500),
+                Duration::from_secs(5)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(
-            g.call(RollbackReq::Read).await.unwrap(),
+            g.call(RollbackReq::Read, Duration::from_secs(5))
+                .await
+                .unwrap(),
             22,
             "post-persist writes must roll back while preserving mid-turn persisted state"
         );
@@ -2196,10 +2304,8 @@ mod cluster_sdk_tests {
                     ctx.update(|s| s.counter += 10);
                     let my_id = ctx.id().clone();
                     let _ = ctx
-                        .call_grain::<ClusteredGrain, _>(
-                            &peer_key,
-                            DistGrainCall::BounceBack { origin_key: my_id },
-                        )
+                        .grain::<ClusteredGrain>(&peer_key)
+                        .call(DistGrainCall::BounceBack { origin_key: my_id })
                         .await?;
                     Ok(ctx.update(|s| {
                         s.counter += 5;
@@ -2212,7 +2318,8 @@ mod cluster_sdk_tests {
                     }))
                 }
                 DistGrainCall::BounceBack { origin_key } => {
-                    ctx.call_grain::<ClusteredGrain, _>(&origin_key, DistGrainCall::ReentrantAdd(7))
+                    ctx.grain::<ClusteredGrain>(&origin_key)
+                        .call(DistGrainCall::ReentrantAdd(7))
                         .await
                 }
                 DistGrainCall::ReentrantAdd(v) => Ok(ctx.update(|s| {
@@ -2346,9 +2453,12 @@ mod cluster_sdk_tests {
         // 2. Cross-node `CallChain` reentrancy (`k1` on `n1` -> `k2` on `n2` -> `k1` on `n1`)!
         let g_k1_on_n1 = vm1.node().grain::<ClusteredGrain>(&k1);
         let bounce = g_k1_on_n1
-            .call(DistGrainCall::BounceViaPeer {
-                peer_key: k2.clone(),
-            })
+            .call(
+                DistGrainCall::BounceViaPeer {
+                    peer_key: k2.clone(),
+                },
+                Duration::from_secs(5),
+            )
             .await
             .expect("cross-node A -> B -> A CallChain must succeed without deadlock");
         assert_eq!(bounce.counter, 75); // (10 * 7) + 5
@@ -2377,14 +2487,32 @@ mod cluster_sdk_tests {
         let c1_ref = g_k2_on_n2.clone();
         let c2_ref = g_k2_on_n2.clone();
         let c3_ref = g_k2_on_n2.clone();
-        let f1 =
-            tokio::spawn(async move { c1_ref.call(DistGrainCall::AppendLog("m1".into())).await });
+        let f1 = tokio::spawn(async move {
+            c1_ref
+                .call(
+                    DistGrainCall::AppendLog("m1".into()),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(3)).await;
-        let f2 =
-            tokio::spawn(async move { c2_ref.call(DistGrainCall::AppendLog("m2".into())).await });
+        let f2 = tokio::spawn(async move {
+            c2_ref
+                .call(
+                    DistGrainCall::AppendLog("m2".into()),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(3)).await;
-        let f3 =
-            tokio::spawn(async move { c3_ref.call(DistGrainCall::AppendLog("m3".into())).await });
+        let f3 = tokio::spawn(async move {
+            c3_ref
+                .call(
+                    DistGrainCall::AppendLog("m3".into()),
+                    Duration::from_secs(5),
+                )
+                .await
+        });
 
         let moved = migrate_task
             .await
@@ -2412,7 +2540,10 @@ mod cluster_sdk_tests {
         // 4. `vm1` still had `n2` cached in its `GrainDirectory`: calling `g_k2_from_n1` hits `n2`'s
         //    `GrainMoved` hint, redirects `vm1`'s cache to `n3`, and appends `"m4"` AFTER `["m1","m2","m3"]`!
         let after_move = g_k2_from_n1
-            .call(DistGrainCall::AppendLog("m4".into()))
+            .call(
+                DistGrainCall::AppendLog("m4".into()),
+                Duration::from_secs(5),
+            )
             .await
             .expect("call after live teleportation");
         assert_eq!(after_move.counter, 40);
@@ -2605,7 +2736,7 @@ mod cluster_sdk_tests {
             })
             .expect("an id owned by the source node");
         let grain = on_source.node().grain::<RestoreRefusingGrain>(&id);
-        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
 
         REFUSE_RESTORE.store(true, Ordering::SeqCst);
         HOLD_FREEZE.store(true, Ordering::SeqCst);
@@ -2629,7 +2760,7 @@ mod cluster_sdk_tests {
         assert!(moved.is_err(), "{moved:?}");
         // The refused grain has no other copy, so it resumes on the source with its state and
         // the cast it accepted during the freeze.
-        assert_eq!(grain.call(0).await, Ok(8));
+        assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(8));
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
@@ -2730,13 +2861,18 @@ mod cluster_sdk_tests {
             .expect("key owned by n1");
 
         let g1 = vm1.node().grain::<ShortLeaseConsistencyGrain>(&key_on_n1);
-        assert_eq!(g1.call(10).await.expect("initial call"), 10);
+        assert_eq!(
+            g1.call(10, Duration::from_secs(5))
+                .await
+                .expect("initial call"),
+            10
+        );
 
         // 1. Sleep `320ms` (`> 2.5 * lease_ttl` where `lease_ttl == 120ms`) while connected:
         //    periodic `LeaseHeartbeatReq` / `LeaseHeartbeatAck` renewal MUST keep `Consistency` alive!
         tokio::time::sleep(Duration::from_millis(320)).await;
         assert_eq!(
-            g1.call(5)
+            g1.call(5, Duration::from_secs(5))
                 .await
                 .expect("Consistency call after > 2 * lease_ttl"),
             15
@@ -2751,7 +2887,7 @@ mod cluster_sdk_tests {
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         let fenced_err = g1
-            .call(1)
+            .call(1, Duration::from_secs(5))
             .await
             .expect_err("isolated minority node must reject Consistency call past lease_ttl");
         assert!(
@@ -2771,7 +2907,7 @@ mod cluster_sdk_tests {
         cluster.heal();
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(
-            g1.call(7)
+            g1.call(7, Duration::from_secs(5))
                 .await
                 .expect("Consistency call after partition heal"),
             22
@@ -2911,7 +3047,7 @@ mod cluster_sdk_tests {
             })
             .expect("an id owned by the source node");
         let grain = on_source.node().grain::<MovingHitCounter>(&id);
-        assert_eq!(grain.call(100).await, Ok(100));
+        assert_eq!(grain.call(100, Duration::from_secs(5)).await, Ok(100));
 
         // A branch a cut-off node left behind, holding one turn that added 40.
         let branch_id = BranchId(11);
@@ -2961,7 +3097,7 @@ mod cluster_sdk_tests {
         // it started, so the request itself merged none.
         assert_eq!(merged, Ok(0));
         assert!(store.list_branches(&key).expect("branches").is_empty());
-        assert_eq!(grain.call(0).await, Ok(140));
+        assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(140));
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
@@ -3067,23 +3203,38 @@ mod cluster_sdk_tests {
         let quiet_from_owner = on_owner.node().grain::<SnapshotHitCounter>(&quiet_id);
 
         // The owner's copy stays active and never snapshots these hits.
-        assert_eq!(from_cut.call(100).await, Ok(100));
-        assert_eq!(quiet_from_owner.call(100).await, Ok(100));
+        assert_eq!(from_cut.call(100, Duration::from_secs(5)).await, Ok(100));
+        assert_eq!(
+            quiet_from_owner.call(100, Duration::from_secs(5)).await,
+            Ok(100)
+        );
 
         cluster
             .partition(std::slice::from_ref(&cut), &[owner.clone(), third.clone()])
             .expect("partition");
         wait_for_lease(on_cut, false).await;
         assert_eq!(
-            from_cut.call(40).await,
+            from_cut.call(40, Duration::from_secs(5)).await,
             Ok(40),
             "branch on the cut-off node"
         );
-        assert_eq!(from_owner.call(1).await, Ok(101), "main copy on the owner");
-        assert_eq!(quiet_from_cut.call(40).await, Ok(40), "second branch");
+        assert_eq!(
+            from_owner.call(1, Duration::from_secs(5)).await,
+            Ok(101),
+            "main copy on the owner"
+        );
+        assert_eq!(
+            quiet_from_cut.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "second branch"
+        );
         // No main copy of this key runs anywhere during the split.
         let cold_from_cut = on_cut.node().grain::<SnapshotHitCounter>(&cold_id);
-        assert_eq!(cold_from_cut.call(40).await, Ok(40), "third branch");
+        assert_eq!(
+            cold_from_cut.call(40, Duration::from_secs(5)).await,
+            Ok(40),
+            "third branch"
+        );
 
         let activations = || {
             cluster
@@ -3102,8 +3253,11 @@ mod cluster_sdk_tests {
         // copy to do it.
         wait_until_merged(&store, &key).await;
         wait_until_merged(&store, &quiet_key).await;
-        assert_eq!(from_owner.call(0).await, Ok(141));
-        assert_eq!(quiet_from_owner.call(0).await, Ok(140));
+        assert_eq!(from_owner.call(0, Duration::from_secs(5)).await, Ok(141));
+        assert_eq!(
+            quiet_from_owner.call(0, Duration::from_secs(5)).await,
+            Ok(140)
+        );
         assert_eq!(activations(), before);
         // A branch is not a main copy, so it cannot move to another node.
         let moved = from_cut.migrate_to(&third).await;
@@ -3125,14 +3279,14 @@ mod cluster_sdk_tests {
         // The formerly cut-off node's first message reaches the merged main copy.
         from_cut.cast(5).expect("cast");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while from_owner.call(0).await != Ok(146) {
+        while from_owner.call(0, Duration::from_secs(5)).await != Ok(146) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the cast never reached the main copy"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(from_cut.call(0).await, Ok(146));
+        assert_eq!(from_cut.call(0, Duration::from_secs(5)).await, Ok(146));
 
         // No main copy of the cold key runs, so the heal leaves its branch for the main
         // copy's activation, which merges it by itself.
@@ -3143,7 +3297,7 @@ mod cluster_sdk_tests {
                 .len(),
             1
         );
-        assert_eq!(cold_from_cut.call(2).await, Ok(42));
+        assert_eq!(cold_from_cut.call(2, Duration::from_secs(5)).await, Ok(42));
         assert!(
             store
                 .list_branches(cold_from_cut.key())
@@ -3157,11 +3311,18 @@ mod cluster_sdk_tests {
             .partition(std::slice::from_ref(&cut), &[owner.clone(), third.clone()])
             .expect("second partition");
         wait_for_lease(on_cut, false).await;
-        assert_eq!(quiet_from_cut.call(7).await, Ok(7), "fresh second branch");
+        assert_eq!(
+            quiet_from_cut.call(7, Duration::from_secs(5)).await,
+            Ok(7),
+            "fresh second branch"
+        );
         cluster.heal();
         wait_for_lease(on_cut, true).await;
         wait_until_merged(&store, &quiet_key).await;
-        assert_eq!(quiet_from_owner.call(0).await, Ok(147));
+        assert_eq!(
+            quiet_from_owner.call(0, Duration::from_secs(5)).await,
+            Ok(147)
+        );
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
@@ -3272,7 +3433,12 @@ mod cluster_sdk_tests {
             async |cluster: &VmCluster| {
                 // Running on `a` before routing starts, so no activation check ran.
                 let node = cluster.member(&a).unwrap().node();
-                assert_eq!(node.grain::<Tally<true>>("moving").call(1).await, Ok(1));
+                assert_eq!(
+                    node.grain::<Tally<true>>("moving")
+                        .call(1, Duration::from_secs(5))
+                        .await,
+                    Ok(1)
+                );
             },
         )
         .await;
@@ -3319,7 +3485,12 @@ mod cluster_sdk_tests {
         for peer in [&b, &c] {
             let node = cluster.member(peer).unwrap().node();
             for id in ["k1", "k2", "k3", "k4"] {
-                assert_store_mismatch(node.grain::<Tally<true>>(id).call(1).await, &a);
+                assert_store_mismatch(
+                    node.grain::<Tally<true>>(id)
+                        .call(1, Duration::from_secs(5))
+                        .await,
+                    &a,
+                );
             }
         }
         cluster.heal();
@@ -3364,7 +3535,11 @@ mod cluster_sdk_tests {
         for (member, other) in [(&a, &b), (&b, &a)] {
             let node = cluster.member(member).unwrap().node();
             for id in ["k1", "k2", "k3", "k4"] {
-                match node.grain::<Tally<true>>(id).call(1).await {
+                match node
+                    .grain::<Tally<true>>(id)
+                    .call(1, Duration::from_secs(5))
+                    .await
+                {
                     Err(GrainError::StoreMismatch { grain_type, node }) => {
                         assert_eq!(grain_type.as_str(), "sdk_durable_tally");
                         assert!(node == *member || node == *other, "{node:?}");
@@ -3372,7 +3547,10 @@ mod cluster_sdk_tests {
                     other => panic!("expected StoreMismatch, got {other:?}"),
                 }
                 assert_eq!(
-                    node.grain::<Tally<false>>(id).call(1).await.map(|_| ()),
+                    node.grain::<Tally<false>>(id)
+                        .call(1, Duration::from_secs(5))
+                        .await
+                        .map(|_| ()),
                     Ok(())
                 );
             }
@@ -3427,14 +3605,20 @@ mod cluster_sdk_tests {
                 let seen = target.fence_bump_and_load(grain.key(), 1 << 50);
                 assert_eq!(seen.expect("fence").epoch, 1 << 50);
             }
-            grain.call(1).await.expect("activate on A");
+            grain
+                .call(1, Duration::from_secs(5))
+                .await
+                .expect("activate on A");
             let before = target.current_epoch(grain.key());
 
             let moved = grain.migrate_to(&b).await.expect("move to B");
             assert_eq!(moved.node, b);
             assert!(moved.epoch.as_u64() > before, "shared: {shared}");
             assert_eq!(target.current_epoch(grain.key()), moved.epoch.as_u64());
-            grain.call(1).await.expect("runs on B");
+            grain
+                .call(1, Duration::from_secs(5))
+                .await
+                .expect("runs on B");
             stop_all(cluster).await;
         }
     }
@@ -3493,7 +3677,7 @@ mod cluster_sdk_tests {
             })
             .expect("key owned by node A");
         let grain = on_a.node().grain::<SnapshotHitCounter>(&id);
-        assert_eq!(grain.call(10).await, Ok(10));
+        assert_eq!(grain.call(10, Duration::from_secs(5)).await, Ok(10));
         let epoch_before = store.current_epoch(grain.key());
         let kills_before = on_a.node().grain_info().stale_epoch_kills;
 
@@ -3514,7 +3698,7 @@ mod cluster_sdk_tests {
             "failed preflight must NOT cause stale_epoch_kills"
         );
         assert_eq!(
-            grain.call(5).await,
+            grain.call(5, Duration::from_secs(5)).await,
             Ok(15),
             "durable source grain stays alive and serves subsequent calls"
         );
@@ -3619,7 +3803,10 @@ mod cluster_sdk_tests {
 
         let far_future_ms = 4_000_000_000_000_u64;
         let g_a = on_a.node().grain::<ClusterReminderGrain>(&id);
-        assert_eq!(g_a.call(Some(far_future_ms)).await, Ok(Vec::new()));
+        assert_eq!(
+            g_a.call(Some(far_future_ms), Duration::from_secs(5)).await,
+            Ok(Vec::new())
+        );
         assert_eq!(on_a.node().grain_info().active_reminders, 1);
 
         let moved = g_a.migrate_to(&b).await.expect("migrate to B");
@@ -3647,7 +3834,10 @@ mod cluster_sdk_tests {
         );
         tokio::time::sleep(Duration::from_millis(60)).await;
         let g_b = on_b.node().grain::<ClusterReminderGrain>(&id);
-        assert_eq!(g_b.call(None).await, Ok(vec![far_future_ms]));
+        assert_eq!(
+            g_b.call(None, Duration::from_secs(5)).await,
+            Ok(vec![far_future_ms])
+        );
         assert_eq!(on_a.node().grain_info().stale_epoch_kills, 0);
         assert_eq!(on_b.node().grain_info().stale_epoch_kills, 0);
 
@@ -3701,7 +3891,10 @@ mod cluster_sdk_tests {
 
         let far_future_ms = 4_000_000_000_000_u64;
         let g_a = on_a.node().grain::<ClusterReminderGrain>(&id);
-        assert_eq!(g_a.call(Some(far_future_ms)).await, Ok(Vec::new()));
+        assert_eq!(
+            g_a.call(Some(far_future_ms), Duration::from_secs(5)).await,
+            Ok(Vec::new())
+        );
         assert_eq!(on_a.node().grain_info().active_reminders, 1);
 
         let moved = g_a.migrate_to(&b).await.expect("migrate to B");
@@ -3731,7 +3924,10 @@ mod cluster_sdk_tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
 
         let g_b = on_b.node().grain::<ClusterReminderGrain>(&id);
-        assert_eq!(g_b.call(None).await, Ok(vec![far_future_ms]));
+        assert_eq!(
+            g_b.call(None, Duration::from_secs(5)).await,
+            Ok(vec![far_future_ms])
+        );
         assert_eq!(on_a.node().grain_info().stale_epoch_kills, 0);
         assert_eq!(on_b.node().grain_info().stale_epoch_kills, 0);
 

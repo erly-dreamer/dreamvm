@@ -283,7 +283,11 @@ async fn async_receipts_survive_a_crash_after_the_compaction_snapshot() {
     });
     assert_eq!(third.1.tick_due_reminders(FAR_OFF), 1, "delivered again");
     acked.recv().await.expect("acknowledged");
-    assert_eq!(third.2.call(0).await, Ok(105), "each turn ran once");
+    assert_eq!(
+        third.2.call(0, Duration::from_secs(5)).await,
+        Ok(105),
+        "each turn ran once"
+    );
     assert!(stored_reminders(store.as_ref()).is_empty());
 }
 
@@ -323,7 +327,7 @@ async fn async_fenced_compaction_stops_the_activation_and_keeps_the_turn() {
     );
     assert_eq!(host.info().stale_epoch_kills, 1);
     assert_eq!(grain.call_with_id(RequestId(7), 5).await, Ok(5));
-    assert_eq!(grain.call(0).await, Ok(5));
+    assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(5));
 }
 
 /// When neither the reply nor the record replacing it can be written, the activation stops
@@ -356,7 +360,7 @@ async fn async_failed_oversized_fallback_stops_the_activation() {
     assert!(failed.is_err(), "{failed:?}");
     store.unhook();
     assert_eq!(grain.call_with_id(RequestId(7), 5).await, Ok(5));
-    assert_eq!(grain.call(0).await, Ok(5));
+    assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(5));
 }
 
 /// Fail the first snapshot write, and report each one that succeeds.
@@ -412,7 +416,7 @@ async fn async_unjournaled_cast_retries_a_failed_compaction() {
         .grain::<AsyncTally<UNJOURNALED_CASTS>>("k")
         .expect("ref");
     let mut written = fail_first_snapshot(&store);
-    assert_eq!(grain.call(5).await, Ok(5));
+    assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
     assert!(written.try_recv().is_err(), "the first snapshot failed");
     grain.cast(2).expect("cast");
     written.recv().await.expect("the cast wrote a snapshot");
@@ -470,7 +474,7 @@ impl GrainSpec for Interleaved {
             *n
         });
         if fails {
-            ctx.call_grain::<Gate, _>("g", ()).await?;
+            ctx.grain::<Gate>("g").call(()).await?;
             return Err(GrainError::HandoffFailed("refused".into()));
         }
         Ok(total)
@@ -490,15 +494,19 @@ async fn a_failed_turn_keeps_state_an_interleaved_turn_built_on() {
         let grain = host.grain::<Interleaved>(key).expect("ref");
         let failing = tokio::spawn({
             let grain = grain.clone();
-            async move { grain.call((10, true)).await }
+            async move { grain.call((10, true), Duration::from_secs(5)).await }
         });
         GATE_ENTERED.acquire().await.expect("entered").forget();
         if interleaved {
-            assert_eq!(grain.call((5, false)).await, Ok(15));
+            assert_eq!(grain.call((5, false), Duration::from_secs(5)).await, Ok(15));
         }
         GATE_OPEN.add_permits(1);
         assert!(failing.await.expect("join").is_err());
-        assert_eq!(grain.call((0, false)).await, Ok(left), "{key}");
+        assert_eq!(
+            grain.call((0, false), Duration::from_secs(5)).await,
+            Ok(left),
+            "{key}"
+        );
     }
 }
 
@@ -594,7 +602,10 @@ async fn a_nested_state_borrow_panics() {
     host.register_grain::<CtxProbe>(Arc::new(InMemoryGrainStore::new()))
         .expect("register");
     let grain = host.grain::<CtxProbe>("nested_state").expect("ref");
-    assert_eq!(grain.call(NESTED_STATE).await, Ok(1));
+    assert_eq!(
+        grain.call(NESTED_STATE, Duration::from_secs(5)).await,
+        Ok(1)
+    );
 }
 
 /// Effects inside an effect's operation are part of it: one record, which replay returns
@@ -607,12 +618,19 @@ async fn a_nested_effect_is_part_of_the_outer_one() {
         .expect("register");
     let grain = host.grain::<CtxProbe>("nested_effect").expect("ref");
     let before = EFFECT_RUNS.load(Ordering::SeqCst);
-    assert_eq!(grain.call(NESTED_EFFECT).await, Ok(2));
+    assert_eq!(
+        grain.call(NESTED_EFFECT, Duration::from_secs(5)).await,
+        Ok(2)
+    );
     assert_eq!(count_records(store.as_ref(), grain.key(), is_effect), 2);
     let (_atoms, next) = standalone_host();
     next.register_grain::<CtxProbe>(store).expect("register");
     let grain = next.grain::<CtxProbe>("nested_effect").expect("ref");
-    assert_eq!(grain.call(u8::MAX).await, Ok(2), "replayed");
+    assert_eq!(
+        grain.call(u8::MAX, Duration::from_secs(5)).await,
+        Ok(2),
+        "replayed"
+    );
     assert_eq!(EFFECT_RUNS.load(Ordering::SeqCst), before + 2);
 }
 
@@ -625,7 +643,10 @@ async fn a_dropped_effect_frees_its_place() {
     host.register_grain::<CtxProbe>(store.clone())
         .expect("register");
     let grain = host.grain::<CtxProbe>("dropped_effect").expect("ref");
-    assert_eq!(grain.call(DROPPED_EFFECT).await, Ok(1));
+    assert_eq!(
+        grain.call(DROPPED_EFFECT, Duration::from_secs(5)).await,
+        Ok(1)
+    );
     assert_eq!(count_records(store.as_ref(), grain.key(), is_effect), 1);
 }
 
@@ -685,7 +706,7 @@ async fn storage_writes_leave_a_single_threaded_runtime_running() {
         Ok(())
     });
     let grain = host.grain::<DiskUser>("d").expect("ref");
-    assert_eq!(grain.call(()).await, Ok(true));
+    assert_eq!(grain.call((), Duration::from_secs(5)).await, Ok(true));
     store.unhook();
     assert!(other.await.expect("join") >= 5);
 }
@@ -896,15 +917,19 @@ async fn async_minority_reminder_waits_for_the_majority() {
         .expect("register");
     let grain = host.grain::<AsyncTally<AVAILABLE>>("k").expect("ref");
     host.quorum().set_voters(3, 2);
-    assert_eq!(grain.call(1).await, Ok(1));
+    assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
     host.quorum().set_voters(3, 1);
     // The grain is running, so each call queues behind the reminder sent before it.
     host.tick_due_reminders(FAR_OFF);
-    assert_eq!(grain.call(0).await, Ok(0), "the branch is empty");
+    assert_eq!(
+        grain.call(0, Duration::from_secs(5)).await,
+        Ok(0),
+        "the branch is empty"
+    );
     assert_eq!(stored_reminders(store.as_ref()), [reminder]);
     host.quorum().set_voters(3, 2);
     assert_eq!(host.tick_due_reminders(FAR_OFF + 1), 1, "armed again");
-    assert_eq!(grain.call(0).await, Ok(101));
+    assert_eq!(grain.call(0, Duration::from_secs(5)).await, Ok(101));
     assert!(stored_reminders(store.as_ref()).is_empty());
 }
 
@@ -1116,13 +1141,20 @@ async fn async_turn_of_a_fenced_activation_does_not_succeed() {
         .expect("register");
     let grain = host.grain::<AsyncTally<SNAPSHOT>>("k").expect("ref");
     fence_next_snapshot(&store);
-    let fenced = grain.call(IGNORED_PERSIST).await;
+    let fenced = grain.call(IGNORED_PERSIST, Duration::from_secs(5)).await;
     assert!(
         matches!(fenced, Err(GrainError::StaleEpoch(_))),
         "{fenced:?}"
     );
-    assert_eq!(grain.call(0).await, Ok(0), "nothing was stored");
-    assert_eq!(grain.call(IGNORED_PERSIST).await, Ok(5));
+    assert_eq!(
+        grain.call(0, Duration::from_secs(5)).await,
+        Ok(0),
+        "nothing was stored"
+    );
+    assert_eq!(
+        grain.call(IGNORED_PERSIST, Duration::from_secs(5)).await,
+        Ok(5)
+    );
 }
 
 /// A grain without durability that another node took over neither writes a reminder nor
@@ -1174,7 +1206,7 @@ async fn minority_admission_leaves_a_single_threaded_runtime_running() {
         .expect("register");
     let grain = host.grain::<AsyncTally<AVAILABLE>>("k").expect("ref");
     host.quorum().set_voters(3, 2);
-    assert_eq!(grain.call(1).await, Ok(1));
+    assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
 
     let (ask, mut asked) = tokio::sync::mpsc::unbounded_channel::<mpsc::Sender<()>>();
     let other = tokio::spawn(async move {
@@ -1193,8 +1225,16 @@ async fn minority_admission_leaves_a_single_threaded_runtime_running() {
         }
     });
     host.quorum().set_voters(3, 1);
-    assert_eq!(grain.call(2).await, Ok(2), "the branch");
-    assert_eq!(grain.call(2).await, Ok(4), "the branch");
+    assert_eq!(
+        grain.call(2, Duration::from_secs(5)).await,
+        Ok(2),
+        "the branch"
+    );
+    assert_eq!(
+        grain.call(2, Duration::from_secs(5)).await,
+        Ok(4),
+        "the branch"
+    );
     let reads = reads.lock().unwrap().clone();
     assert!(!reads.is_empty() && reads.iter().all(|ok| *ok), "{reads:?}");
     other.abort();
@@ -1358,7 +1398,7 @@ async fn a_dropped_persist_never_replaces_a_newer_one() {
         .expect("register");
     let grain = host.grain::<Dropper<false>>("persist").expect("ref");
     stall_write(&store, grain.key(), FaultOp::PutSnapshot, Settles::Written);
-    assert_eq!(grain.call(PERSIST).await, Ok(20));
+    assert_eq!(grain.call(PERSIST, Duration::from_secs(5)).await, Ok(20));
     let stored = stored_snapshot(store.as_ref(), grain.key()).expect("snapshot");
     assert_eq!(stored.1, 20);
 }
@@ -1401,14 +1441,18 @@ async fn a_dropped_cancel_fails_its_turn() {
         .expect("register");
     let grain = host.grain::<Dropper<false>>("cancel").expect("ref");
     seed_reminder(store.as_ref(), grain.key(), &one_shot(1, FAR_OFF));
-    assert_eq!(grain.call(u8::MAX).await, Ok(0));
+    assert_eq!(grain.call(u8::MAX, Duration::from_secs(5)).await, Ok(0));
     let fence = store.current_epoch(grain.key());
     let stall = stall_write(&store, grain.key(), FaultOp::AckReminder, Settles::Written);
-    let dropped = grain.call(CANCEL).await;
+    let dropped = grain.call(CANCEL, Duration::from_secs(5)).await;
     assert!(dropped.is_err(), "{dropped:?}");
     stall.settled.notified().await;
     assert!(stored_reminders(store.as_ref()).is_empty());
-    assert_eq!(grain.call(u8::MAX).await, Ok(0), "the turn was undone");
+    assert_eq!(
+        grain.call(u8::MAX, Duration::from_secs(5)).await,
+        Ok(0),
+        "the turn was undone"
+    );
     assert_eq!(store.current_epoch(grain.key()), fence, "still running");
 }
 
@@ -1588,7 +1632,11 @@ async fn async_journaled_cancel_resumes_with_its_result() {
         let resumed = grain.call_with_id(RequestId(7), CANCEL_FIRST).await;
         assert_eq!(resumed, Ok(1), "crash: {crash}");
         assert_eq!(host.tick_due_reminders(FAR_OFF), 0, "its timer is gone");
-        assert_eq!(grain.call(CANCEL_FIRST).await, Ok(1), "none left");
+        assert_eq!(
+            grain.call(CANCEL_FIRST, Duration::from_secs(5)).await,
+            Ok(1),
+            "none left"
+        );
     }
 }
 
@@ -1618,7 +1666,10 @@ async fn a_retried_reentrant_turn_schedules_the_same_reminders() {
         "ran again"
     );
     assert_eq!(stored_reminders(store.as_ref()), stored);
-    assert_eq!(grain.call(SCHEDULE_TWO).await, Ok(4));
+    assert_eq!(
+        grain.call(SCHEDULE_TWO, Duration::from_secs(5)).await,
+        Ok(4)
+    );
     assert_eq!(stored_reminders(store.as_ref()).len(), 4, "another request");
 }
 
@@ -1635,9 +1686,9 @@ async fn a_journaled_effect_refuses_persist_and_reminders() {
     host.register_sync_grain::<Planner>(store.clone())
         .expect("register");
     let serial = host.grain::<AsyncPlanner<false>>("k").expect("ref");
-    assert_eq!(serial.call(NEST).await, Ok(3));
+    assert_eq!(serial.call(NEST, Duration::from_secs(5)).await, Ok(3));
     let reentrant = host.grain::<AsyncPlanner<true>>("k").expect("ref");
-    assert_eq!(reentrant.call(NEST).await, Ok(3));
+    assert_eq!(reentrant.call(NEST, Duration::from_secs(5)).await, Ok(3));
     let sync = host.sync_grain::<Planner>("k").expect("ref");
     let nested = tokio::task::spawn_blocking(move || sync.call_blocking(NEST, HANG));
     assert_eq!(nested.await.expect("join"), Ok(3));
@@ -1793,7 +1844,11 @@ async fn a_branch_starts_from_a_fence_read_in_its_own_partition() {
         }
         _ => {}
     });
-    assert_eq!(grain.call(1).await, Ok(1), "the branch");
+    assert_eq!(
+        grain.call(1, Duration::from_secs(5)).await,
+        Ok(1),
+        "the branch"
+    );
     let branches = store.list_branches(&key).expect("branches");
     let origins: Vec<u64> = branches.iter().map(|branch| branch.origin_epoch).collect();
     assert_eq!(origins, [9]);

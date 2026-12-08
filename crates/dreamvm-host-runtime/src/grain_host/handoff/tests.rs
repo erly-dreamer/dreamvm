@@ -234,6 +234,7 @@ fn call(
 fn read() -> RoutedOp {
     RoutedOp::Call {
         chain_id: ChainId(1),
+        deadline: None,
         request_id: None,
         payload: encoded(READ),
     }
@@ -988,7 +989,7 @@ async fn a_moved_calls_reply_names_an_activation_that_stopped() {
         panic!("a Rust grain");
     };
 
-    let (waiter, answer, ran_in) = ReplyResponder::new_routed();
+    let (waiter, answer, ran_in) = ReplyResponder::new_routed(None);
     let waiting = ForwardedCall {
         reply: waiter,
         target: pair.names[1].clone(),
@@ -1060,6 +1061,7 @@ async fn a_closed_reply_channel_is_not_a_timeout() {
         expected_epoch: 0,
         op: RoutedOp::Call {
             chain_id: ChainId(1),
+            deadline: None,
             request_id: None,
             payload: encoded(WAIT),
         },
@@ -1774,7 +1776,10 @@ async fn expired_lease_fences_grains_in_single_and_multi_voter_clusters() {
             .find(|grain| ring.owner_for(grain.key()).expect("owner").node == pair.names[0])
             .expect("local grain");
         let key = grain.key();
-        grain.call(()).await.expect("lease valid");
+        grain
+            .call((), Duration::from_secs(5))
+            .await
+            .expect("lease valid");
         let (epoch, _) = host.slots.lookup_resident(key).expect("resident");
         assert_eq!(
             host.directory().lookup(key).expect("directory").epoch,
@@ -1794,11 +1799,17 @@ async fn expired_lease_fences_grains_in_single_and_multi_voter_clusters() {
         assert!(host.slots.lookup_resident(key).is_none());
         assert!(host.directory().lookup(key).is_none());
         assert!(!hook_ran.load(Ordering::Acquire));
-        assert_eq!(grain.call(()).await, Err(GrainError::LeaseExpired));
+        assert_eq!(
+            grain.call((), Duration::from_secs(5)).await,
+            Err(GrainError::LeaseExpired)
+        );
 
         pair.vms[0].restore_grain_lease_heartbeats();
         host.refresh_connected_ring_members().await;
-        grain.call(()).await.expect("heartbeat renewed the lease");
+        grain
+            .call((), Duration::from_secs(5))
+            .await
+            .expect("heartbeat renewed the lease");
         assert!(host.directory().lookup(key).expect("new residence").epoch > epoch);
         pair.stop().await;
     }

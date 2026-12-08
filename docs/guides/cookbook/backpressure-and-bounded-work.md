@@ -63,7 +63,7 @@ enum Increment {
 }
 
 async fn increment(counter: &GrainRef<Counter>) -> Result<Increment, GrainError> {
-    match counter.call_with_timeout(1_u32, Duration::from_millis(250)).await {
+    match counter.call(1_u32, Duration::from_millis(250)).await {
         Ok(total) => Ok(Increment::Applied(total)),
         Err(GrainError::ActivationQueueFull) => Ok(Increment::Busy),
         Err(GrainError::CallTimedOut) => Ok(Increment::OutcomeUnknown),

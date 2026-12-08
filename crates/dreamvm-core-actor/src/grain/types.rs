@@ -605,6 +605,21 @@ pub enum GrainError {
     CorruptSnapshot(String),
     ActivationQueueFull,
     GrainNotFound,
+    /// No implementation for the requested grain type is registered.
+    UnregisteredGrainType {
+        grain_type: Atom,
+    },
+    /// A registration already uses this type name with another callback kind.
+    RegistrationKindMismatch {
+        grain_type: Atom,
+        registered: String,
+        requested: String,
+    },
+    /// The registered state codec could not restore a persisted snapshot.
+    StateDecode {
+        schema_version: u32,
+        detail: String,
+    },
     ReminderNotFound(ReminderId),
     HandoffFailed(String),
     /// The caller's deadline passed before the call's reply arrived.
@@ -669,6 +684,24 @@ impl fmt::Display for GrainError {
                 f.write_str("grain activation or request queue limit reached")
             }
             Self::GrainNotFound => f.write_str("grain not found"),
+            Self::UnregisteredGrainType { grain_type } => {
+                write!(f, "grain type `{grain_type}` is not registered")
+            }
+            Self::RegistrationKindMismatch {
+                grain_type,
+                registered,
+                requested,
+            } => write!(
+                f,
+                "grain type `{grain_type}` is registered as {registered}, cannot register as {requested}"
+            ),
+            Self::StateDecode {
+                schema_version,
+                detail,
+            } => write!(
+                f,
+                "cannot restore grain state for schema_version {schema_version}: {detail};                  increment the schema version and implement upcast when changing the persisted state shape"
+            ),
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),
             Self::CallTimedOut => f.write_str("grain call timed out"),

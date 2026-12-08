@@ -1736,9 +1736,12 @@ end
             .grain::<PolyRustOrderGrain>(&rust_k_n1)
             .unwrap();
         let total: i64 = rust_ref
-            .call(PolyOrderCall::CheckoutViaElixir {
-                elixir_id: elx_k_n2.clone(),
-            })
+            .call(
+                PolyOrderCall::CheckoutViaElixir {
+                    elixir_id: elx_k_n2.clone(),
+                },
+                Duration::from_secs(5),
+            )
             .await
             .expect("Rust(n1) -> Elixir(n2) -> Rust(n1) CallChain");
         // (100 + 50 - 20) + 12 = 142!
@@ -1755,7 +1758,7 @@ end
             )
             .expect("evict");
         let recovered_total = rust_ref
-            .call(PolyOrderCall::ReadTotal)
+            .call(PolyOrderCall::ReadTotal, Duration::from_secs(5))
             .await
             .expect("recover Rust order grain");
         assert_eq!(recovered_total, 142);

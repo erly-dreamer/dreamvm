@@ -10095,7 +10095,7 @@ impl Node {
     #[cfg(feature = "grains")]
     pub fn register_sync_grain<G: crate::grain_host::SyncGrainSpec>(
         &self,
-        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+        store: impl crate::grain_host::IntoGrainStore,
     ) -> Result<(), crate::grain_host::GrainError> {
         self.grain_host().register_sync_grain::<G>(store)
     }
@@ -10112,7 +10112,7 @@ impl Node {
         C: Send + Sync + 'static,
     >(
         &self,
-        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+        store: impl crate::grain_host::IntoGrainStore,
         config: C,
     ) -> Result<(), crate::grain_host::GrainError> {
         self.grain_host()
@@ -10153,7 +10153,7 @@ impl Node {
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub fn register_grain<G: crate::grain_host::GrainSpec>(
         &self,
-        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+        store: impl crate::grain_host::IntoGrainStore,
     ) -> Result<(), crate::grain_host::GrainError> {
         self.grain_host().register_grain::<G>(store)
     }
@@ -10167,7 +10167,7 @@ impl Node {
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub fn register_grain_with<G: crate::grain_host::GrainSpec, C: Send + Sync + 'static>(
         &self,
-        store: Arc<dyn crate::grain_host::GrainStorageAdapter>,
+        store: impl crate::grain_host::IntoGrainStore,
         config: C,
     ) -> Result<(), crate::grain_host::GrainError> {
         self.grain_host().register_grain_with::<G, C>(store, config)

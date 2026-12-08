@@ -25,13 +25,15 @@
 pub use dreamvm_host_runtime::grain_host::{
     ActivationMode, DurabilityMode, FsWalConfig, FsWalGrainStore, GrainCodec, GrainEpoch,
     GrainError, GrainHost, GrainHostInfo, GrainId, GrainInitContext, GrainKey, GrainOptions,
-    HotGrainSnapshot, InMemoryGrainStore, JournalFilter, MergeFn, PartitionPolicy,
+    HotGrainSnapshot, InMemoryGrainStore, IntoGrainStore, JournalFilter, MergeFn, PartitionPolicy,
     PassivationOutcome, ReconcileRefusal, ReentrancyPolicy, ReminderDelivery, ReminderId,
-    ReminderSchedule, RequestId, StorageError, SweepOutcome, SyncGrainCtx, SyncGrainRef,
-    SyncGrainSpec,
+    ReminderSchedule, RequestId, ScopedSyncGrainRef, StorageError, SweepOutcome, SyncGrainCtx,
+    SyncGrainRef, SyncGrainSpec,
 };
 #[cfg(feature = "tokio")]
-pub use dreamvm_host_runtime::grain_host::{GrainCall, GrainCtx, GrainRef, GrainSpec};
+pub use dreamvm_host_runtime::grain_host::{
+    GrainCall, GrainCtx, GrainRef, GrainSpec, ScopedGrainRef,
+};
 
 /// Grain state wrapper that serializes `T` as JSON via serde.
 ///

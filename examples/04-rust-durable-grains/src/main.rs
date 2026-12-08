@@ -12,7 +12,6 @@ mod schema_migration;
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dreamvm::embed::{Vm, VmConfig};
@@ -55,7 +54,7 @@ async fn walkthrough(scratch: &Path) -> Result<()> {
 async fn start_ledger_vm(wal_dir: &Path) -> Result<Vm> {
     let vm = Vm::start(VmConfig::new()).await?;
     vm.node()
-        .register_grain::<LedgerGrain>(Arc::new(FsWalGrainStore::open(wal_dir)?))?;
+        .register_grain::<LedgerGrain>(FsWalGrainStore::open(wal_dir)?)?;
     Ok(vm)
 }
 
@@ -83,7 +82,7 @@ async fn step_2_reentrant_transfer(
         cents: 2_500,
         settle_at_ms,
     };
-    let reply = alice.call(transfer).await?;
+    let reply = alice.call(transfer, TIMEOUT).await?;
     let bob_balance = inspect(bob).await?.balance_cents;
     println!("Step 2: transfer replied {reply:?}, acct-bob balance {bob_balance}");
     Ok(reply)
@@ -99,8 +98,7 @@ async fn step_3_rebuild_from_wal(
     bob: &GrainRef<LedgerGrain>,
 ) -> Result<(usize, LedgerState, u32)> {
     let awake_before = node.grain_info().active_grains;
-    node.grain_host()
-        .evict_without_passivate_blocking(bob.key(), TIMEOUT)?;
+    bob.evict_without_passivate(TIMEOUT)?;
     let awake_after = node.grain_info().active_grains;
     let state = inspect(bob).await?;
     let gateway_calls = audit_gateway::calls_for("acct-alice-transfer-1");
@@ -126,9 +124,7 @@ async fn step_4_reminder_after_restart(
 ) -> Result<(Vm, usize, Vec<String>)> {
     let bob = vm.node().grain::<LedgerGrain>("acct-bob");
     let awake_before = vm.node().grain_info().active_grains;
-    vm.node()
-        .grain_host()
-        .passivate_grain_blocking(bob.key(), TIMEOUT)?;
+    bob.passivate(TIMEOUT).await?;
     let awake_after = vm.node().grain_info().active_grains;
     vm.stop().await?;
 
@@ -160,16 +156,12 @@ async fn step_4_reminder_after_restart(
 async fn step_5_upgrade_v1_account(wal_dir: &Path) -> Result<LedgerState> {
     let old_vm = Vm::start(VmConfig::new()).await?;
     let old_node = old_vm.node();
-    old_node.register_grain::<LedgerGrainV1>(Arc::new(FsWalGrainStore::open(wal_dir)?))?;
+    old_node.register_grain::<LedgerGrainV1>(FsWalGrainStore::open(wal_dir)?)?;
     let old_vip = old_node.grain::<LedgerGrainV1>("acct-vip");
-    old_vip.call(LedgerCallV1::Deposit(45_000)).await?;
-    old_node
-        .grain_host()
-        .passivate_grain_blocking(old_vip.key(), TIMEOUT)?;
-    old_vip.call(LedgerCallV1::Deposit(5_000)).await?;
-    old_node
-        .grain_host()
-        .evict_without_passivate_blocking(old_vip.key(), TIMEOUT)?;
+    old_vip.call(LedgerCallV1::Deposit(45_000), TIMEOUT).await?;
+    old_vip.passivate(TIMEOUT).await?;
+    old_vip.call(LedgerCallV1::Deposit(5_000), TIMEOUT).await?;
+    old_vip.evict_without_passivate(TIMEOUT)?;
     old_vm.stop().await?;
 
     let vm = start_ledger_vm(wal_dir).await?;
@@ -183,7 +175,7 @@ async fn step_5_upgrade_v1_account(wal_dir: &Path) -> Result<LedgerState> {
 }
 
 async fn inspect(account: &GrainRef<LedgerGrain>) -> Result<LedgerState> {
-    match account.call(LedgerCall::Inspect).await? {
+    match account.call(LedgerCall::Inspect, TIMEOUT).await? {
         LedgerReply::State(state) => Ok(state),
         other => Err(format!("Inspect replied {other:?}").into()),
     }
@@ -278,7 +270,9 @@ mod tests {
         let scratch = tempfile::tempdir()?;
         let vm = start_ledger_vm(scratch.path()).await?;
         let carol = vm.node().grain::<LedgerGrain>("acct-carol");
-        carol.call(LedgerCall::Deposit { cents: 5_000 }).await?;
+        carol
+            .call(LedgerCall::Deposit { cents: 5_000 }, TIMEOUT)
+            .await?;
 
         // The transfer is sent first. The deposit is not part of its call
         // chain, so it waits until the transfer has debited 1,025 cents.
@@ -288,8 +282,13 @@ mod tests {
             settle_at_ms: one_day_from_now_ms()?,
         };
         let deposit = LedgerCall::Deposit { cents: 500 };
-        let (sent, deposited) =
-            bounded(async { Ok(tokio::join!(carol.call(transfer), carol.call(deposit))) }).await?;
+        let (sent, deposited) = bounded(async {
+            Ok(tokio::join!(
+                carol.call(transfer, TIMEOUT),
+                carol.call(deposit, TIMEOUT)
+            ))
+        })
+        .await?;
         assert!(matches!(
             sent?,
             LedgerReply::Transferred { fee_cents: 25, .. }

@@ -246,6 +246,34 @@ impl StoreId {
 /// reminder was stored.
 pub type CancelReceipt<'a> = dyn Fn(bool) -> JournalRecord + 'a;
 
+/// Converts an owned or shared grain store for registration.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a grain store",
+    note = "pass a GrainStorageAdapter or an Arc containing one, such as InMemoryGrainStore::new()"
+)]
+pub trait IntoGrainStore {
+    /// Share the adapter with the registered grain type.
+    fn into_grain_store(self) -> std::sync::Arc<dyn GrainStorageAdapter>;
+}
+
+impl<S: GrainStorageAdapter> IntoGrainStore for S {
+    fn into_grain_store(self) -> std::sync::Arc<dyn GrainStorageAdapter> {
+        std::sync::Arc::new(self)
+    }
+}
+
+impl<S: GrainStorageAdapter> IntoGrainStore for std::sync::Arc<S> {
+    fn into_grain_store(self) -> std::sync::Arc<dyn GrainStorageAdapter> {
+        self
+    }
+}
+
+impl IntoGrainStore for std::sync::Arc<dyn GrainStorageAdapter> {
+    fn into_grain_store(self) -> std::sync::Arc<dyn GrainStorageAdapter> {
+        self
+    }
+}
+
 /// Epoch-fenced storage contract backing durable grains, reminders, and availability branches.
 pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// The ID of the records this adapter reads and writes. Two adapters return the same ID

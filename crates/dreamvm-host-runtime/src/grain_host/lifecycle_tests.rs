@@ -793,7 +793,8 @@ late() ->
             let host = vms[0].node().grain_host();
             let grain = host.grain::<Held<2>>(&id.to_string()).expect("ref");
             let key = grain.key().clone();
-            let call = tokio::spawn(async move { grain.call(1).await });
+            let call =
+                tokio::spawn(async move { grain.call(1, std::time::Duration::from_secs(5)).await });
             STARTED[2].acquire().await.expect("open").forget();
             if host.slots.is_live_resident(&key) {
                 held = Some((host, key, call));

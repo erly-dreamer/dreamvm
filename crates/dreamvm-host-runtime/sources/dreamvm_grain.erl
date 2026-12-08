@@ -5,6 +5,11 @@
 %% `GrainHost` directory, epoch-fenced storage, consistent-hash arbiter, and
 %% `DREAM_GRAIN_SNAP_V1` dual-lane snapshot packer.
 -module(dreamvm_grain).
+-moduledoc """
+Define durable actors addressed by `{GrainType, Id}`. Calling or casting to a
+cold grain activates it on demand. A grain's durability settings govern
+state restoration, recorded effects, and reminders.
+""".
 
 -export([
     register_type/1,
@@ -99,36 +104,20 @@
     merge/3
 ]).
 
--spec register_type(atom()) -> ok | {error, term()}.
--spec register_type(atom(), map()) -> ok | {error, term()}.
--spec call(grain_key(), term()) -> term().
--spec call(grain_key(), term(), call_opts()) -> term().
--spec cast(grain_key(), term()) -> ok | {error, term()}.
--spec state() -> term().
--spec put_state(term()) -> ok.
--spec persist() -> ok | {error, term()}.
--spec persist(term()) -> ok | {error, term()}.
--spec effect(term(), fun(() -> term())) -> term().
--spec schedule_reminder(term(), term(), term()) -> {ok, non_neg_integer()} | {error, term()}.
--spec cancel_reminder(term()) -> {ok, boolean()} | {error, term()}.
--spec passivate() -> ok.
--spec passivate(grain_key(), timeout()) -> passivation_result().
--spec await_passivation(grain_key()) -> passivation_result().
--spec await_passivation(grain_key(), timeout()) -> passivation_result().
--spec drain(atom() | binary()) -> {ok, non_neg_integer()} | {error, term()}.
--spec rewrite(atom()) -> {ok, non_neg_integer()} | {error, term()}.
--spec info() -> map().
--spec info(atom() | grain_key()) -> map() | undefined | {error, term()}.
 
 %% ============================================================================
 %% Public Client & Handler Context API
 %% ============================================================================
 
+-doc "Register a grain type using its module callback defaults.".
+-spec register_type(atom()) -> ok | {error, term()}.
 register_type(GrainType) when is_atom(GrainType) ->
     register_type(GrainType, #{});
 register_type(_Other) ->
     erlang:error(badarg).
 
+-doc "Register a grain type with explicit options overriding its module defaults.".
+-spec register_type(atom(), map()) -> ok | {error, term()}.
 register_type(GrainType, Opts0) when is_atom(GrainType), is_map(Opts0) ->
     ensure_grain_host_loaded(),
     Mod0 = maps:get(module, Opts0, GrainType),
@@ -192,9 +181,13 @@ ensure_module_load_attempted(Module) ->
             end
     end.
 
+-doc "Call a grain and wait for its reply using the default timeout.".
+-spec call(grain_key(), term()) -> term().
 call(Target, Req) ->
     call(Target, Req, #{}).
 
+-doc "Call a grain with a timeout or options map. Supply request_id to deduplicate retries.".
+-spec call(grain_key(), term(), call_opts()) -> term().
 call({GrainType, _Id} = Target, Req, TimeoutOrOpts) when is_atom(GrainType) ->
     ensure_grain_host_loaded(),
     case '__dreamvm_host':'__bif_pre_outbound_call__'() of
@@ -332,6 +325,8 @@ remaining_timeout(TimeoutMs, StartMs) when is_integer(TimeoutMs) ->
         _ -> 0
     end.
 
+-doc "Submit a message without waiting for the handler to finish.".
+-spec cast(grain_key(), term()) -> ok | {error, term()}.
 cast({GrainType, _Id} = Target, Msg) when is_atom(GrainType) ->
     ensure_grain_host_loaded(),
     case '__dreamvm_host':'__bif_dispatch_cast__'(Target, Msg) of
@@ -345,12 +340,16 @@ cast({GrainType, _Id} = Target, Msg) when is_atom(GrainType) ->
 cast(_Target, _Msg) ->
     erlang:error(badarg).
 
+-doc "Read the state of the grain running the current callback.".
+-spec state() -> term().
 state() ->
     case '__dreamvm_host':'__bif_state__'() of
         {ok, S} -> S;
         bad_context -> erlang:error({bad_grain_context, state})
     end.
 
+-doc "Replace the current grain state in memory.".
+-spec put_state(term()) -> ok.
 put_state(NewState) ->
     case '__dreamvm_host':'__bif_put_state__'(NewState) of
         ok -> ok;
@@ -358,9 +357,13 @@ put_state(NewState) ->
         bad_context -> erlang:error({bad_grain_context, put_state})
     end.
 
+-doc "Save the current state according to the grain durability settings.".
+-spec persist() -> ok | {error, term()}.
 persist() ->
     do_persist(none).
 
+-doc "Replace the current state and save it according to the grain durability settings.".
+-spec persist(term()) -> ok | {error, term()}.
 persist(NewState) ->
     do_persist({some, NewState}).
 
@@ -376,6 +379,8 @@ do_persist(Arg) ->
             erlang:error({bad_grain_context, persist})
     end.
 
+-doc "Run a side effect and return its recorded result during journal replay.".
+-spec effect(term(), fun(() -> term())) -> term().
 effect(Label, Fun) when is_function(Fun, 0) ->
     case '__dreamvm_host':'__bif_try_replay_effect__'(Label) of
         {replayed, Value} ->
@@ -402,6 +407,8 @@ effect(Label, Fun) when is_function(Fun, 0) ->
 effect(_Label, _Fun) ->
     erlang:error(badarg).
 
+-doc "Schedule a durable reminder for the current grain.".
+-spec schedule_reminder(term(), term(), term()) -> {ok, non_neg_integer()} | {error, term()}.
 schedule_reminder(Name, Schedule, Payload) ->
     case '__dreamvm_host':'__bif_schedule_reminder__'(Name, Schedule, Payload) of
         {ok, _Id} = Ok ->
@@ -414,6 +421,8 @@ schedule_reminder(Name, Schedule, Payload) ->
             erlang:error({bad_grain_context, schedule_reminder})
     end.
 
+-doc "Cancel a durable reminder and report whether it existed.".
+-spec cancel_reminder(term()) -> {ok, boolean()} | {error, term()}.
 cancel_reminder(ReminderId) ->
     case '__dreamvm_host':'__bif_cancel_reminder__'(ReminderId) of
         {ok, _Removed} = Ok ->
@@ -426,12 +435,16 @@ cancel_reminder(ReminderId) ->
             erlang:error({bad_grain_context, cancel_reminder})
     end.
 
+-doc "Ask the current grain to passivate after pending work drains.".
+-spec passivate() -> ok.
 passivate() ->
     case '__dreamvm_host':'__bif_request_passivate__'() of
         ok -> ok;
         bad_context -> erlang:error({bad_grain_context, passivate})
     end.
 
+-doc "Request clean passivation of a grain and wait up to the timeout.".
+-spec passivate(grain_key(), timeout()) -> passivation_result().
 passivate({GrainType, _Id} = Target, Timeout)
   when is_atom(GrainType),
        ((is_integer(Timeout) andalso Timeout >= 0) orelse Timeout =:= infinity) ->
@@ -452,9 +465,13 @@ passivate({GrainType, _Id} = Target, Timeout)
 passivate(_Target, _Timeout) ->
     erlang:error(badarg).
 
+-doc "Wait for the observed activation to passivate using the default timeout.".
+-spec await_passivation(grain_key()) -> passivation_result().
 await_passivation(Target) ->
     await_passivation(Target, 5000).
 
+-doc "Wait for the observed activation to passivate without starting passivation.".
+-spec await_passivation(grain_key(), timeout()) -> passivation_result().
 await_passivation({GrainType, _Id} = Target, Timeout)
   when is_atom(GrainType),
        ((is_integer(Timeout) andalso Timeout >= 0) orelse Timeout =:= infinity) ->
@@ -475,6 +492,8 @@ await_passivation({GrainType, _Id} = Target, Timeout)
 await_passivation(_Target, _Timeout) ->
     erlang:error(badarg).
 
+-doc "Move eligible grain activations away from the node.".
+-spec drain(atom() | binary()) -> {ok, non_neg_integer()} | {error, term()}.
 drain(TargetNode) when is_atom(TargetNode); is_binary(TargetNode) ->
     ReplyRef = erlang:make_ref(),
     case '__dreamvm_host':'__bif_drain__'(TargetNode, ReplyRef) of
@@ -490,6 +509,8 @@ drain(TargetNode) when is_atom(TargetNode); is_binary(TargetNode) ->
 drain(_TargetNode) ->
     erlang:error(badarg).
 
+-doc "Apply the registered schema upgrades to stored state for a grain type.".
+-spec rewrite(atom()) -> {ok, non_neg_integer()} | {error, term()}.
 rewrite(GrainType) when is_atom(GrainType) ->
     ensure_grain_host_loaded(),
     rewrite_loop(GrainType, 0, 0);
@@ -591,8 +612,12 @@ upcast_journal_items(
             Err
     end.
 
+-doc "Read summary information about the grain host.".
+-spec info() -> map().
 info() ->
     erlang:nif_error(undef).
 
+-doc "Read information about a registered grain type or grain instance.".
+-spec info(atom() | grain_key()) -> map() | undefined | {error, term()}.
 info(_Target) ->
     erlang:nif_error(undef).

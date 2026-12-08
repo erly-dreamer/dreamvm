@@ -216,11 +216,11 @@ async fn killing_its_process_stops_a_rust_grain() {
         .expect("register sync");
 
     let grain = host.grain::<Holding>("k").expect("ref");
-    assert_eq!(grain.call(false).await, Ok(1));
-    let mut running = std::pin::pin!(grain.call(true));
+    assert_eq!(grain.call(false, Duration::from_secs(5)).await, Ok(1));
+    let mut running = std::pin::pin!(grain.call(true, Duration::from_secs(5)));
     sent(running.as_mut()).await;
     HELD.acquire().await.expect("open").forget();
-    let mut queued = std::pin::pin!(grain.call(false));
+    let mut queued = std::pin::pin!(grain.call(false, Duration::from_secs(5)));
     sent(queued.as_mut()).await;
     kill_grain(&vm, "holding").await;
     let failed = tokio::time::timeout(HANG, running).await.expect("answered");
@@ -232,7 +232,7 @@ async fn killing_its_process_stops_a_rust_grain() {
     );
     let queued = tokio::time::timeout(HANG, queued).await.expect("answered");
     assert_eq!(queued, Ok(1), "a new activation");
-    assert_eq!(grain.call(false).await, Ok(2));
+    assert_eq!(grain.call(false, Duration::from_secs(5)).await, Ok(2));
     assert_eq!(grain_pids(&vm, "holding").await.len(), 1);
 
     let sync_grain = host.sync_grain::<SyncTotal<false>>("k").expect("ref");
@@ -292,12 +292,12 @@ async fn a_kill_ends_a_suspended_passivation() {
     host.register_grain::<Leaving>(Arc::new(InMemoryGrainStore::new()))
         .expect("register");
     let grain = host.grain::<Leaving>("k").expect("ref");
-    assert_eq!(grain.call(5).await, Ok(5));
+    assert_eq!(grain.call(5, Duration::from_secs(5)).await, Ok(5));
     let (passivating, key) = (Arc::clone(&host), grain.key().clone());
     let passivation =
         tokio::task::spawn_blocking(move || passivating.passivate_grain_blocking(&key, HANG * 2));
     LEAVING.acquire().await.expect("open").forget();
-    let mut queued = std::pin::pin!(grain.call(1));
+    let mut queued = std::pin::pin!(grain.call(1, Duration::from_secs(5)));
     sent(queued.as_mut()).await;
 
     kill_grain(&vm, "leaving").await;
@@ -433,7 +433,7 @@ async fn a_retired_worker_hands_its_work_on_while_it_wakes() {
     let worker = host.grain::<SlowWorker>("k").expect("ref");
     worker.cast(()).expect("accepted");
     WORKER_WAKES.acquire().await.expect("open").forget();
-    let mut waiting = std::pin::pin!(worker.call(()));
+    let mut waiting = std::pin::pin!(worker.call((), Duration::from_secs(5)));
     sent(waiting.as_mut()).await;
 
     host.register_grain::<SlowWorker>(Arc::new(InMemoryGrainStore::new()))
@@ -462,7 +462,7 @@ async fn a_rust_grain_gives_its_pid_back_however_it_stops() {
         async || eventually("the PIDs return", async || process_count(&vm).await == idle).await;
 
     for evicts in [false, true] {
-        grain.call(1).await.expect("call");
+        grain.call(1, Duration::from_secs(5)).await.expect("call");
         sync_grain.call_blocking(1, HANG).expect("sync call");
         assert_eq!(process_count(&vm).await, idle + 2, "one PID per grain");
         let (stopping, keys) = (
@@ -490,7 +490,10 @@ async fn a_rust_grain_gives_its_pid_back_however_it_stops() {
         }
         Ok(())
     });
-    grain.call(1).await.expect_err("the load fails");
+    grain
+        .call(1, Duration::from_secs(5))
+        .await
+        .expect_err("the load fails");
     sync_grain
         .call_blocking(1, HANG)
         .expect_err("the load fails");
@@ -526,7 +529,7 @@ async fn a_rust_grain_at_the_process_limit_leaves_its_store_alone() {
         }
     }
     assert_eq!(
-        grain.call(1).await,
+        grain.call(1, Duration::from_secs(5)).await,
         Err(GrainError::HandoffFailed("process limit reached".into()))
     );
     assert_eq!(
@@ -542,7 +545,7 @@ async fn a_rust_grain_at_the_process_limit_leaves_its_store_alone() {
         filler.iter().all(|h| !h.is_alive())
     })
     .await;
-    assert_eq!(grain.call(1).await, Ok(1));
+    assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
     let _ = vm.stop().await.expect("stop");
 }
 
@@ -560,7 +563,7 @@ async fn a_resident_rust_grain_answers_process_info_and_code_checks() {
         .expect("register");
     host.grain::<Total<false>>("k")
         .expect("ref")
-        .call(1)
+        .call(1, Duration::from_secs(5))
         .await
         .expect("call");
 
@@ -637,20 +640,26 @@ async fn a_waking_grain_counts_against_its_type_until_it_is_ready() {
         let second = host.grain::<OneWake>(second).expect("ref");
         let waking = tokio::spawn({
             let first = first.clone();
-            async move { first.call(()).await }
+            async move { first.call((), Duration::from_secs(5)).await }
         });
         WAKING.acquire().await.expect("open").forget();
 
-        assert_eq!(second.call(()).await, Err(GrainError::ActivationQueueFull));
+        assert_eq!(
+            second.call((), Duration::from_secs(5)).await,
+            Err(GrainError::ActivationQueueFull)
+        );
         if voters_seen == 3 {
             let other = host.grain::<Total<false>>("k").expect("ref");
-            other.call(1).await.expect("another type still wakes");
+            other
+                .call(1, Duration::from_secs(5))
+                .await
+                .expect("another type still wakes");
         }
 
         WAKE.add_permits(1);
         assert_eq!(waking.await.expect("join"), Ok(()));
         WAKE.add_permits(1);
-        assert_eq!(second.call(()).await, Ok(()));
+        assert_eq!(second.call((), Duration::from_secs(5)).await, Ok(()));
         WAKING.acquire().await.expect("open").forget();
     }
     assert_eq!(host.semaphore().in_flight(), 0);
@@ -668,7 +677,7 @@ async fn an_eviction_ends_a_suspended_wake() {
     let idle = process_count(&vm).await;
     let waking = tokio::spawn({
         let grain = grain.clone();
-        async move { grain.call(()).await }
+        async move { grain.call((), Duration::from_secs(5)).await }
     });
     WAKING.acquire().await.expect("open").forget();
 
@@ -681,7 +690,7 @@ async fn an_eviction_ends_a_suspended_wake() {
     assert_eq!(waking.await.expect("join"), Err(GrainError::GrainNotFound));
     eventually("the PID returns", async || process_count(&vm).await == idle).await;
     WAKE.add_permits(1);
-    assert_eq!(grain.call(()).await, Ok(()));
+    assert_eq!(grain.call((), Duration::from_secs(5)).await, Ok(()));
     let _ = vm.stop().await.expect("stop");
 }
 
@@ -709,7 +718,7 @@ async fn a_cancelled_start_holds_no_lock_and_frees_its_key() {
     let grain = host.grain::<Total<true>>("k").expect("ref");
     let caller = tokio::spawn({
         let grain = grain.clone();
-        async move { grain.call(1).await }
+        async move { grain.call(1, Duration::from_secs(5)).await }
     });
     loading.recv().await.expect("the load starts");
     let others = tokio::task::spawn_blocking({
@@ -736,7 +745,7 @@ async fn a_cancelled_start_holds_no_lock_and_frees_its_key() {
         host.semaphore().in_flight() == 0
     })
     .await;
-    assert_eq!(grain.call(1).await, Ok(1));
+    assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
 }
 
 /// Registering a type again with another store passivates its activations to the store they
@@ -761,9 +770,9 @@ async fn a_changed_registration_retires_the_activations_before_it() {
     let sync_kept = host.sync_grain::<SyncTotal<false>>("k").expect("ref");
     let moved = host.grain::<Total<true>>("k").expect("ref");
     let sync_moved = host.sync_grain::<SyncTotal<true>>("k").expect("ref");
-    assert_eq!(kept.call(5).await, Ok(5));
+    assert_eq!(kept.call(5, Duration::from_secs(5)).await, Ok(5));
     assert_eq!(sync_kept.call_blocking(5, HANG), Ok(5));
-    assert_eq!(moved.call(5).await, Ok(5));
+    assert_eq!(moved.call(5, Duration::from_secs(5)).await, Ok(5));
     assert_eq!(sync_moved.call_blocking(5, HANG), Ok(5));
 
     let passivations = host.info().total_passivations;
@@ -772,9 +781,17 @@ async fn a_changed_registration_retires_the_activations_before_it() {
         host.info().total_passivations == passivations + 2
     })
     .await;
-    assert_eq!(moved.call(1).await, Ok(1), "a new activation, new store");
+    assert_eq!(
+        moved.call(1, Duration::from_secs(5)).await,
+        Ok(1),
+        "a new activation, new store"
+    );
     assert_eq!(sync_moved.call_blocking(1, HANG), Ok(1));
-    assert_eq!(kept.call(1).await, Ok(6), "its registration did not change");
+    assert_eq!(
+        kept.call(1, Duration::from_secs(5)).await,
+        Ok(6),
+        "its registration did not change"
+    );
     assert_eq!(sync_kept.call_blocking(1, HANG), Ok(6));
     for key in [moved.key(), sync_moved.key()] {
         let saved = old.fence_bump_and_load(key, 1).expect("load").snapshot;
@@ -804,10 +821,10 @@ async fn a_call_waiting_for_a_start_outlives_a_changed_registration() {
     let grain = host.grain::<Total<true>>("k").expect("ref");
     let starting = tokio::spawn({
         let grain = grain.clone();
-        async move { grain.call(1).await }
+        async move { grain.call(1, Duration::from_secs(5)).await }
     });
     loading.recv().await.expect("the load starts");
-    let mut waiting = std::pin::pin!(grain.call(2));
+    let mut waiting = std::pin::pin!(grain.call(2, Duration::from_secs(5)));
     sent(waiting.as_mut()).await;
 
     host.register_grain::<Total<true>>(Arc::new(InMemoryGrainStore::new()))
@@ -843,7 +860,10 @@ async fn a_start_gives_way_to_a_later_activation_elsewhere() {
         }
         Ok(())
     });
-    assert_eq!(grain.call(1).await, Err(GrainError::GrainNotFound));
+    assert_eq!(
+        grain.call(1, Duration::from_secs(5)).await,
+        Err(GrainError::GrainNotFound)
+    );
     assert_eq!(host.directory().lookup(grain.key()), Some(elsewhere));
     assert_eq!(host.info().total_activations, 0);
 }
@@ -872,11 +892,14 @@ async fn a_failed_start_keeps_the_known_residence() {
         }
         Ok(())
     });
-    grain.call(1).await.expect_err("the load fails");
+    grain
+        .call(1, Duration::from_secs(5))
+        .await
+        .expect_err("the load fails");
     assert_eq!(host.directory().lookup(grain.key()), Some(elsewhere));
 
     store.hook(|_| Ok(()));
-    assert_eq!(grain.call(1).await, Ok(1));
+    assert_eq!(grain.call(1, Duration::from_secs(5)).await, Ok(1));
     let here = host.directory().lookup(grain.key()).expect("residence");
     assert!(here.epoch > elsewhere.epoch, "{here:?}");
 }
@@ -891,7 +914,10 @@ async fn every_blocking_wait_takes_the_longest_timeout() {
         .expect("register sync");
     let grain = host.grain::<Total<true>>("k").expect("ref");
     let sync_grain = host.sync_grain::<SyncTotal<true>>("k").expect("ref");
-    grain.call(0).await.expect("activate");
+    grain
+        .call(0, Duration::from_secs(5))
+        .await
+        .expect("activate");
     let waits = tokio::task::spawn_blocking(move || {
         let forever = Duration::MAX;
         for key in [grain.key(), sync_grain.key()] {
@@ -968,4 +994,105 @@ async fn self_stop_shuts_down_grains_before_extensions_close() {
         ),
         "init:stop(0) must complete cleanly: {outcome:?}"
     );
+}
+
+#[test]
+fn sync_grain_expired_local_call_does_not_run_a_turn() {
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<SyncTotal<false>>(InMemoryGrainStore::new())
+        .expect("register");
+    let grain = host.sync_grain::<SyncTotal<false>>("counter").expect("ref");
+    assert_eq!(
+        grain.call_blocking(1, Duration::ZERO),
+        Err(GrainError::CallTimedOut)
+    );
+    assert_eq!(grain.call_blocking(0, Duration::from_secs(2)), Ok(0));
+}
+
+#[tokio::test]
+async fn scoped_grain_call_inherits_the_incoming_deadline() {
+    struct Relay;
+
+    impl GrainSpec for Relay {
+        const GRAIN_TYPE: &'static str = "deadline_relay";
+
+        type Key = String;
+        type State = ();
+        type Call = ();
+        type Reply = ();
+        type Cast = NoMessage;
+
+        fn initial_state(_: &String) {}
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            if ctx.id() == "leaf" {
+                return std::future::pending().await;
+            }
+            let result = ctx.grain::<Self>("leaf").call(()).await;
+            ctx.config::<tokio::sync::mpsc::UnboundedSender<Result<(), GrainError>>>()
+                .expect("result observer")
+                .send(result.clone())
+                .expect("observer is alive");
+            result
+        }
+    }
+
+    let (_atoms, host) = standalone_host();
+    let (observed, mut results) = tokio::sync::mpsc::unbounded_channel::<Result<(), GrainError>>();
+    host.register_grain_with::<Relay, _>(Arc::new(InMemoryGrainStore::new()), observed)
+        .expect("register");
+    let relay = host.grain::<Relay>("relay").expect("ref");
+    assert_eq!(
+        relay.call((), Duration::from_millis(250)).await,
+        Err(GrainError::CallTimedOut)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), results.recv())
+            .await
+            .expect("nested call ends"),
+        Some(Err(GrainError::CallTimedOut)),
+    );
+}
+
+#[test]
+fn grain_state_decode_errors_identify_the_restored_schema() {
+    use dreamvm_core_actor::grain::{SnapshotPayloadKind, SnapshotRecord};
+
+    let (_atoms, host) = standalone_host();
+    let grain = host.sync_grain::<SyncTotal<true>>("counter").expect("ref");
+    let timeout = Duration::from_secs(2);
+    assert!(matches!(
+        grain.call_blocking(0, timeout),
+        Err(GrainError::UnregisteredGrainType { grain_type })
+            if grain_type.as_str() == "sync_total_saved"
+    ));
+
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<SyncTotal<true>>(Arc::clone(&store))
+        .expect("register");
+    let bytes = dreamvm_host_runtime::grain_host::encode_grain_bytes(&"old state").expect("ETF");
+    let epoch = store
+        .fence_bump_and_load(grain.key(), 1)
+        .expect("fence")
+        .epoch;
+    let snapshot = SnapshotRecord {
+        epoch,
+        last_turn_seq: 0,
+        schema: SyncTotal::<true>::OPTIONS.schema,
+        payload_kind: SnapshotPayloadKind::PortableEtf,
+        bytes: bytes.clone(),
+        dedup_entries: Vec::new(),
+    };
+    store
+        .put_snapshot(grain.key(), epoch, &snapshot, 0)
+        .expect("seed old shape");
+    assert!(matches!(
+        grain.call_blocking(0, timeout),
+        Err(GrainError::StateDecode { schema_version, .. })
+            if schema_version == snapshot.schema
+    ));
+    assert!(matches!(
+        decode_grain_bytes::<i64>(&bytes),
+        Err(GrainError::CorruptSnapshot(_))
+    ));
 }

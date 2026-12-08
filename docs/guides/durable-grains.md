@@ -264,7 +264,7 @@ one waits on an outbound call:
   reading and mutating state safely without holding a borrow across `.await`.
   Using `ctx.state`, `ctx.update`, or `ctx.persist` inside one of these closures
   panics.
-- `ctx.call_grain::<Target, _>(&id, req).await`: calls another grain while
+- `ctx.grain::<Target>(&id).call(req).await`: calls another grain while
   forwarding the active call chain for deadlock-free `A -> B -> A` reentrancy,
   with a `RequestId` unique to the call, and recording the reply or error in
   `Journal` mode. An error from the target, even `StaleEpoch` or

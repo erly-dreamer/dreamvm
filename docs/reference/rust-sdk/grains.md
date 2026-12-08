@@ -19,7 +19,7 @@ rationale and workload selection, see
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
 | `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `ActivationMode`, `DurabilityMode`, `FsWalConfig`, `FsWalGrainStore`, `GrainCodec`, `GrainEpoch`, `GrainError`, `GrainHost`, `GrainHostInfo`, `GrainId`, `GrainKey`, `GrainOptions`, `HotGrainSnapshot`, `InMemoryGrainStore`, `JournalFilter`, `MergeFn`, `Node::evict_and_purge_grain_blocking`, `Node::passivate_grain_barrier_blocking`, `Node::await_grain_passivation`, `Node::sweep_idle_grains_now`, `PassivationOutcome`, `SweepOutcome`, `PartitionPolicy`, `ReconcileRefusal`, `ReentrancyPolicy`, `ReminderDelivery`, `ReminderId`, `ReminderSchedule`, `RequestId`, `StorageError`, `SyncGrainCtx`, `SyncGrainRef`, `SyncGrainSpec`; custom storage SPI and fault-injection types live under `dreamvm::grain::storage` (`GrainStorageAdapter`, `StoreId`, `StaleEpoch`, `LoadedGrainRecord`, `RewriteLoadOutcome`, `ListKeysPage`, `SnapshotRecord`, `SnapshotPayloadKind`, `JournalRecord`, `JournalTurnKind`, `ReminderRecord`, `BranchId`, `BranchMeta`, `BranchRecord`, `ChainId`, `DedupEntry`, `DedupKey`, `MemFaultInjector`, `FaultAction`, `FaultOp`, `encode_grain_bytes`, `decode_grain_bytes`) |
-| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_in_memory`, `Node::grain`, `Node::call_dynamic_grain`, `Node::call_dynamic_grain_blocking`, `Node::cast_dynamic_grain`, `Node::passivate_grain_barrier`, `Node::sweep_idle_grains_now_async`, `GrainRef::call_with_timeout`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_blocking`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
+| `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_in_memory`, `Node::grain`, `Node::call_dynamic_grain`, `Node::call_dynamic_grain_blocking`, `Node::cast_dynamic_grain`, `Node::passivate_grain_barrier`, `Node::sweep_idle_grains_now_async`, `GrainRef::call`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_blocking`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
 | `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `NamedVm::enable_cluster_grains`, `GrainRef::migrate_to`, `GrainRef::migrate_to_blocking`, `ClusterGrainCoordinator`, `ClusterGrainResidence` |
 
 ## Identity, tokens, and codec traits
@@ -104,7 +104,7 @@ and restores its state as JSON.
   strictly below every live activation epoch `>= 1`). Volatile grains pack
   `GrainEpoch::volatile(ring_view_epoch, arbiter_seq)`; durable grains mint
   epochs via `GrainStorageAdapter::fence_bump_and_load`.
-- `ChainId(pub u128)`: causal call-tree token propagated across `ctx.call_grain`
+- `ChainId(pub u128)`: causal call-tree token propagated across `ctx.grain`
   to admit `ReentrancyPolicy::CallChain` cycles while queueing unrelated callers.
 - `RequestId(pub u128)`: caller-supplied or host-minted idempotency token for
   in-flight coalescing and post-commit duplicate suppression.
@@ -213,13 +213,11 @@ Available when `features = ["grains", "tokio"]` are active.
   change at once. If the turn fails, the state from before it is put back, unless
   another turn changed the state since. `state` and `update` panic when called
   inside a `state` or `update` closure of the same grain.
-- `call_grain<Target, Req>(&self, target_key: &<Target::Key as GrainId>::Ref<'_>, req: Req) -> Result<Req::Reply, GrainError>` (`async`):
-  calls `Target` propagating `chain_id`, with a `RequestId` unique to the call,
-  and logs the reply or error as an `EffectCompletion` in
-  `DurabilityMode::Journal`. During committed crash replay, returns the logged
-  reply or error directly without contacting `Target`. A target's error,
-  including `StaleEpoch` or `MinorityPartition`, is only the call's result: it
-  does not stop the calling activation.
+- `ctx.grain::<Target>(&id)` borrows a `ScopedGrainRef` for the turn. Its
+  `call(req).await` propagates the causal chain and the remaining time on the
+  incoming call. Use `call_with_timeout(req, timeout)` to tighten that bound
+  or `call_with_id(id, req)` to supply a stable deduplication ID. Journal mode
+  records call results and cast submission outcomes for replay.
 - `call_dynamic_grain<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
   invokes a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
   `DreamVM.Grain`) grain by `(grain_type, id)`, propagating `chain_id`,
@@ -281,8 +279,7 @@ and may also be implemented for individual request structs to project typed
 per-message replies.
 
 - `key(&self) -> &GrainKey`
-- `call<Req: GrainCall<G>>(&self, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
-- `call_with_timeout<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>` (`async`)
+- `call<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>` (`async`)
 - `call_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req) -> Result<Req::Reply, GrainError>` (`async`)
 - `call_blocking<Req: GrainCall<G>>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
 - `call_blocking_with_id<Req: GrainCall<G>>(&self, req_id: RequestId, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>`
@@ -291,6 +288,10 @@ per-message replies.
   cannot run meanwhile and the call fails after `timeout`, so async code on
   that runtime uses `call`)
 - `cast(&self, msg: G::Cast) -> Result<(), GrainError>`
+- `passivate(timeout).await` and `passivate_blocking(timeout)` wait for clean
+  passivation on this host. `evict_without_passivate(timeout)` discards the
+  activation without saving. `purge_persistent(timeout)` also removes the
+  stored snapshot, journal, branches, and reminders.
 - `migrate_to(&self, target_node: &NodeName) -> Result<ClusterGrainResidence, GrainError>` (`async`, `feature = "cluster"`, and blocking sibling `migrate_to_blocking(&self, target_node: &NodeName, timeout: Duration)`):
   preflights the target node before freezing the source (so a target that
   refuses the grain leaves it running), then transfers state,
@@ -333,22 +334,35 @@ configurations without Tokio:
   interleaving), `now_ms`, `effect`, `persist`, `schedule_reminder`,
   `cancel_reminder`, and `deactivate_on_idle`, none of them `async`.
 - `SyncGrainRef<G>`: provides `key`, `call_blocking(req, timeout)`,
-  `call_blocking_with_id(req_id, req, timeout)`, and `cast(msg)`.
+  `call_blocking_with_id(req_id, req, timeout)`, `cast(msg)`, and the same
+  lifecycle methods as `GrainRef`. Synchronous handlers and storage cannot
+  be interrupted. A caller waiting for admission can time out, and a handler
+  that completes after its deadline returns `GrainError::CallTimedOut`.
+- `SyncGrainCtx::grain::<Target>(&id)` provides synchronous scoped calls and
+  casts using the turn's remaining deadline and journal.
+
+An unknown type returns `GrainError::UnregisteredGrainType`. Registering
+an existing type with a different callback kind returns
+`GrainError::RegistrationKindMismatch`. If a persisted snapshot cannot be
+decoded into the registered state, `GrainError::StateDecode` reports the
+schema version. Bump the version and implement `upcast` when you change the
+stored state shape.
 
 ## `Node` and `GrainHost` management methods
 
 ### On `dreamvm::process::Node`
 
-- `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`:
-  registers a type, as `register_sync_grain` does. Registering it again with other options, another handler type, or another
+- `node.register_grain::<G: GrainSpec>(store: impl IntoGrainStore) -> Result<(), GrainError>`:
+  accepts an owned store or `Arc` of a store. `register_sync_grain` uses the
+  same conversion. Registering a type again with other options, another handler type, or another
   store passivates its resident grains to the store they ran on, once their
   running turns finish; their queued and later calls run on the new registration. A call
   that was starting a grain at that moment can fail with
   `GrainError::HandoffFailed`. Registering it unchanged keeps its grains running.
-- `node.register_grain_with::<G: GrainSpec, C: Send + Sync + 'static>(store: Arc<dyn GrainStorageAdapter>, config: C) -> Result<(), GrainError>`:
+- `node.register_grain_with::<G: GrainSpec, C: Send + Sync + 'static>(store: impl IntoGrainStore, config: C) -> Result<(), GrainError>`:
   like `register_grain` but attaches a typed `config` value
   that the grain receives through `GrainInitContext::config::<C>()` during `initial_state_with`.
-- `node.register_sync_grain_with::<G: SyncGrainSpec, C: Send + Sync + 'static>(store: Arc<dyn GrainStorageAdapter>, config: C) -> Result<(), GrainError>`:
+- `node.register_sync_grain_with::<G: SyncGrainSpec, C: Send + Sync + 'static>(store: impl IntoGrainStore, config: C) -> Result<(), GrainError>`:
   sync equivalent.
 - `node.register_grain_in_memory::<G: GrainSpec>() -> Result<Arc<InMemoryGrainStore>, GrainError>`
 - `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>`
@@ -359,7 +373,7 @@ configurations without Tokio:
   sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain.
 - `node.evict_and_purge_grain_blocking(key: &GrainKey, timeout: Duration) -> Result<bool, GrainError>`:
   evicts any resident activation for `key` and purges its stored state.
-- `node.register_sync_grain::<G: SyncGrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
+- `node.register_sync_grain::<G: SyncGrainSpec>(store: impl IntoGrainStore) -> Result<(), GrainError>`
 - `node.sync_grain::<G: SyncGrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> SyncGrainRef<G>`
 - `node.grain_host() -> Arc<GrainHost>`
 - `node.grain_info() -> GrainHostInfo`
@@ -516,7 +530,7 @@ configurations without Tokio:
 2. **Deterministic `Journal` recovery:** `TurnStart` is appended before running
    `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`;
    a turn the filter leaves out journals none of its records).
-   Each `effect`, `call_grain`, `call_dynamic_grain`, `now_ms`, `persist`,
+   Each `effect`, scoped grain call, `call_dynamic_grain`, `now_ms`, `persist`,
    `schedule_reminder`, and `cancel_reminder` records an
    `EffectCompletion { turn_seq, effect_idx, result_bytes }`, followed by
    `TurnCommit { turn_seq, reply_bytes }`, or by

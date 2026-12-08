@@ -1615,6 +1615,10 @@ fn restore_snapshot_to_slab(
         )
         .map_err(|e| match e {
             GrainSnapError::CorruptSnapshot(r) => GrainError::CorruptSnapshot(r.to_owned()),
+            error @ GrainSnapError::EtfDecode(_) => GrainError::StateDecode {
+                schema_version: snap.schema,
+                detail: error.to_string(),
+            },
             other => GrainError::CorruptSnapshot(other.to_string()),
         })?;
         let (slab_res, _) = owner
@@ -1629,7 +1633,13 @@ fn restore_snapshot_to_slab(
         return Ok((restored.schema, slab));
     }
 
-    let slab = decode_etf_to_slab(&snap.bytes, atoms, nodes, node_name, creation)?;
+    let slab =
+        decode_etf_to_slab(&snap.bytes, atoms, nodes, node_name, creation).map_err(|error| {
+            GrainError::StateDecode {
+                schema_version: snap.schema,
+                detail: error.to_string(),
+            }
+        })?;
     host.record_etf_fallback_restore();
     Ok((snap.schema, slab))
 }
@@ -1744,6 +1754,31 @@ pub(crate) fn alloc_grain_error_term<'call>(
 ) -> Result<RawWord, BifErr> {
     let err_atom = env.intern_atom("error")?;
     let reason = match err {
+        GrainError::UnregisteredGrainType { grain_type } => {
+            let tag = env.intern_atom("unregistered_grain_type")?;
+            let grain_type = env.intern_atom(grain_type.as_str())?;
+            env.alloc_tuple(&[tag, grain_type])?
+        }
+        GrainError::RegistrationKindMismatch {
+            grain_type,
+            registered,
+            requested,
+        } => {
+            let tag = env.intern_atom("registration_kind_mismatch")?;
+            let grain_type = env.intern_atom(grain_type.as_str())?;
+            let registered = env.alloc_bytes(registered.as_bytes())?;
+            let requested = env.alloc_bytes(requested.as_bytes())?;
+            env.alloc_tuple(&[tag, grain_type, registered, requested])?
+        }
+        GrainError::StateDecode {
+            schema_version,
+            detail,
+        } => {
+            let tag = env.intern_atom("state_decode")?;
+            let schema = env.alloc_u64(u64::from(*schema_version));
+            let detail = env.alloc_bytes(detail.as_bytes())?;
+            env.alloc_tuple(&[tag, schema, detail])?
+        }
         GrainError::GrainNotFound => env.intern_atom("grain_not_found")?,
         GrainError::MinorityPartition => env.intern_atom("minority_partition")?,
         GrainError::NestedInEffect => env.intern_atom("nested_in_effect")?,
@@ -2313,6 +2348,32 @@ fn deliver_reply_to_beam_caller_with_node(
 fn alloc_error_on_heap_mut(heap: &mut HeapMut<'_>, atoms: &AtomTable, err: &GrainError) -> RawWord {
     let err_atom = RawWord::atom(atoms.intern("error"));
     let reason = match err {
+        GrainError::UnregisteredGrainType { grain_type } => {
+            let tag = RawWord::atom(atoms.intern("unregistered_grain_type"));
+            let grain_type = RawWord::atom(atoms.intern(grain_type.as_str()));
+            heap.alloc_tuple(&[tag, grain_type])
+        }
+        GrainError::RegistrationKindMismatch {
+            grain_type,
+            registered,
+            requested,
+        } => {
+            let tag = RawWord::atom(atoms.intern("registration_kind_mismatch"));
+            let grain_type = RawWord::atom(atoms.intern(grain_type.as_str()));
+            let registered =
+                dreamvm_core_heap::binary::alloc_binary_raw(heap, registered.as_bytes());
+            let requested = dreamvm_core_heap::binary::alloc_binary_raw(heap, requested.as_bytes());
+            heap.alloc_tuple(&[tag, grain_type, registered, requested])
+        }
+        GrainError::StateDecode {
+            schema_version,
+            detail,
+        } => {
+            let tag = RawWord::atom(atoms.intern("state_decode"));
+            let schema = RawWord::small(i64::from(*schema_version));
+            let detail = dreamvm_core_heap::binary::alloc_binary_raw(heap, detail.as_bytes());
+            heap.alloc_tuple(&[tag, schema, detail])
+        }
         GrainError::GrainNotFound => RawWord::atom(atoms.intern("grain_not_found")),
         GrainError::MinorityPartition => RawWord::atom(atoms.intern("minority_partition")),
         GrainError::NestedInEffect => RawWord::atom(atoms.intern("nested_in_effect")),

@@ -883,7 +883,7 @@ impl GrainHost {
     ) -> Option<GrainEnvelope> {
         let runtime = self.tokio_handle_opt();
         forwarded.into_envelope(|origin_node, forward_id| {
-            let (reply, answer, ran_in) = ReplyResponder::new_routed();
+            let (reply, answer, ran_in) = ReplyResponder::new_routed(None);
             let cs = Arc::clone(cs);
             runtime?.spawn(async move {
                 let resp = match answer.await.unwrap_or(Err(GrainError::GrainNotFound)) {
@@ -1211,6 +1211,7 @@ impl GrainHost {
                                 let op = RoutedOp::Call {
                                     chain_id,
                                     request_id,
+                                    deadline: reply.deadline(),
                                     payload,
                                 };
                                 let ran = host.route_clustered_call(&cs, &key, op).await;
@@ -1220,11 +1221,12 @@ impl GrainHost {
                                 })
                             }
                             None => {
-                                host.dispatch_polyglot_async_call(
+                                host.dispatch_async_call(
                                     &key,
                                     Some(chain_id),
                                     request_id,
                                     payload,
+                                    reply.deadline(),
                                 )
                                 .await
                             }

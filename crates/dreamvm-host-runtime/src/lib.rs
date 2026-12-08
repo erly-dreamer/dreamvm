@@ -224,7 +224,9 @@ pub use sdk::{
 };
 #[cfg(feature = "runtime-base")]
 #[doc(hidden)]
-pub use sdk::{AsyncCallStep, CallCons, CallRequestTags, Dest, DispatchTypedCalls, unique_call_tags};
+pub use sdk::{
+    AsyncCallStep, CallCons, CallRequestTags, Dest, DispatchTypedCalls, unique_call_tags,
+};
 #[cfg(feature = "beam-core")]
 pub use snapshot::{
     PrevalidatedBootImage, SNAPSHOT_FORMAT_VERSION, SnapshotCaptureError, SnapshotDecodeError,

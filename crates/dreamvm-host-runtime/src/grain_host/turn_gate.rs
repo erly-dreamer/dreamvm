@@ -76,16 +76,47 @@ impl TurnGate {
 
     /// Wait for a request's turn, or refuse it while as many as allowed wait or run.
     pub(crate) fn enter_request(&self) -> Result<TurnGuard<'_>, GrainError> {
+        self.enter_request_by(None)
+    }
+
+    pub(crate) fn enter_request_by(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<TurnGuard<'_>, GrainError> {
         let mut state = self.lock();
         if state.requests >= self.max_requests {
             return Err(GrainError::ActivationQueueFull);
         }
         state.requests += 1;
-        while state.running || state.controls_waiting > 0 {
-            state = self
-                .request_ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let waiting = state.running || state.controls_waiting > 0;
+            match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        state.requests -= 1;
+                        if !waiting && state.requests > 0 {
+                            self.request_ready.notify_one();
+                        }
+                        return Err(GrainError::CallTimedOut);
+                    }
+                    if !waiting {
+                        break;
+                    }
+                    (state, _) = super::storage_exec::blocking(|| {
+                        self.request_ready
+                            .wait_timeout(state, left)
+                            .unwrap_or_else(PoisonError::into_inner)
+                    });
+                }
+                None if waiting => {
+                    state = self
+                        .request_ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                None => break,
+            }
         }
         state.running = true;
         Ok(TurnGuard {

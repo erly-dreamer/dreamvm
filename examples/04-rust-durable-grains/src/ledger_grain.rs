@@ -163,7 +163,7 @@ async fn transfer(
         settle_at_ms,
     };
     let LedgerReply::Received { fee_cents, receipt } =
-        ctx.call_grain::<LedgerGrain, _>(&recipient, credit).await?
+        ctx.grain::<LedgerGrain>(&recipient).call(credit).await?
     else {
         unreachable!("ReceiveTransfer always replies with Received");
     };
@@ -191,7 +191,8 @@ async fn receive_transfer(
     // still waiting for this reply, and `CallChain` lets the question in
     // because it belongs to the same transfer.
     let waiver = ctx
-        .call_grain::<LedgerGrain, _>(&sender, LedgerCall::FeeWaiver)
+        .grain::<LedgerGrain>(&sender)
+        .call(LedgerCall::FeeWaiver)
         .await?;
     let fee_cents = if waiver == LedgerReply::FeeWaiver(true) {
         0
@@ -204,14 +205,17 @@ async fn receive_transfer(
     // returned and the gateway is not called again. A crash between the call
     // and the record makes the rebuild call again; the transfer id is the
     // gateway's idempotency key, so that repeat returns the first receipt.
-    let receipt = ctx.effect(|| Ok(audit_gateway::report_transfer(&transfer_id, cents))).await?;
+    let receipt = ctx
+        .effect(|| Ok(audit_gateway::report_transfer(&transfer_id, cents)))
+        .await?;
 
     // A reminder is stored in the WAL too, so it fires even if the account is
     // asleep when settlement time arrives.
     let settlement = ReminderSchedule::OneShot {
         due_epoch_ms: settle_at_ms,
     };
-    ctx.schedule_reminder("settlement", settlement, receipt.clone().into_bytes()).await?;
+    ctx.schedule_reminder("settlement", settlement, receipt.clone().into_bytes())
+        .await?;
 
     ctx.update(|s| {
         s.balance_cents += cents;

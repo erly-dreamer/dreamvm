@@ -8,9 +8,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::grain::{EffectStep, LiveEffect};
+use dreamvm_nif::BeamEncode;
 
 use super::turn::{
     EffectScope, OwnedLiveEffectGuard, ReminderIds, TurnRecord, append_is_ambiguous, borrow_state,
@@ -27,6 +30,7 @@ use super::{
     decode_grain_bytes, defer_failed_snapshot, effect_outcome, effect_record, encode_grain_bytes,
     hydrate_and_replay_isolated_async, is_fence_error, merge_branches_into, merged_snapshot,
     mint_128_token, reminder_already_committed, reminder_dedup_key, should_auto_compact_journal,
+    tightest_deadline, within_call_deadline,
 };
 
 /// Tells an async activation to stop, and why. The first reason is kept.
@@ -204,6 +208,7 @@ impl<G: GrainSpec> AsyncActivation<G> {
         GrainCtx {
             act: Arc::clone(self),
             chain_id,
+            deadline: None,
             cell,
             turn_undo: Arc::default(),
             abandoned_write: Mutex::new(None),
@@ -777,17 +782,19 @@ impl<G: GrainSpec> AsyncActivation<G> {
         explicit_suspend_depth: Arc<AtomicU64>,
     ) -> TurnCompletion {
         let entered = self.enter_turn(chain_id, explicit_suspend_depth).await;
-        let (ctx, mut live, _branch_turn) = match entered {
+        let (mut ctx, mut live, _branch_turn) = match entered {
             Ok(entered) => (entered.ctx, entered.live, entered.branch_turn),
             Err(err) => return TurnCompletion::failed(admitted, err),
         };
         match admitted {
             AdmittedTurn::Call {
+                deadline,
                 request_id,
                 payload,
                 primary_reply,
                 ..
             } => {
+                ctx.deadline = deadline;
                 let outcome = async {
                     let kind = JournalTurnKind::Call;
                     let turn =
@@ -803,6 +810,7 @@ impl<G: GrainSpec> AsyncActivation<G> {
                 TurnCompletion::new(request_id, primary_reply, outcome.map(|((), bytes)| bytes))
             }
             AdmittedTurn::LocalCall { payload, reply, .. } => {
+                ctx.deadline = reply.deadline;
                 let turn = TurnRecord::local(JournalTurnKind::Call);
                 let outcome = self
                     .run_turn(&ctx, &mut live, &turn, async {
@@ -1191,6 +1199,7 @@ enum TurnJournalMode {
 pub struct GrainCtx<G: GrainSpec + ?Sized> {
     act: Arc<AsyncActivation<G>>,
     chain_id: ChainId,
+    deadline: Option<Instant>,
     /// The state this turn runs on: the main copy's, or its branch's.
     cell: StateCell<G::State>,
     turn_undo: Arc<Mutex<TurnUndoState>>,
@@ -1220,7 +1229,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         self.act.epoch
     }
 
-    /// Active causal [`ChainId`] propagated across outbound [`Self::call_grain`] calls.
+    /// Active causal [`ChainId`] propagated across outbound [`Self::grain`] calls.
     #[must_use]
     pub const fn chain_id(&self) -> ChainId {
         self.chain_id
@@ -1564,6 +1573,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     async fn outbound_call<F, Fut>(
         &self,
         prepared: Result<(GrainKey, Vec<u8>), GrainError>,
+        request_id: Option<RequestId>,
         dispatch: F,
     ) -> Result<Vec<u8>, GrainError>
     where
@@ -1575,7 +1585,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         }
         let call = async {
             let (dest_key, req_bytes) = prepared?;
-            let req_id = self.mint_call_id(&dest_key);
+            let req_id = request_id.unwrap_or_else(|| self.mint_call_id(&dest_key));
             let _suspended = SuspendGuard::enter(
                 &self.act.suspend_cb,
                 &self.explicit_suspend_depth,
@@ -1592,40 +1602,16 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         Ok(record)
     }
 
-    /// Call another grain, propagating [`Self::chain_id`] for deadlock-free `CallChain`
-    /// reentrancy, with a [`RequestId`] unique to this call for deduplication. In
-    /// `DurabilityMode::Journal` the reply or error is recorded in `EffectCompletion`, and
-    /// replay returns it without calling the target again.
+    /// Borrow a typed target for calls and casts from this turn.
     ///
-    /// # Errors
-    ///
-    /// Returns the target's error, live or replayed, [`GrainError::StaleEpoch`] once this
-    /// activation has been fenced, or a codec failure. A target's error does not fence this
-    /// activation. After a journal write with an unknown outcome, every later call in the
-    /// turn fails without contacting its target.
-    pub async fn call_grain<Target, Req>(
-        &self,
-        target_key: &<Target::Key as GrainId>::Ref<'_>,
-        req: Req,
-    ) -> Result<Req::Reply, GrainError>
-    where
-        Target: GrainSpec,
-        Req: GrainCall<Target>,
-    {
-        let target_id = <Target::Key as GrainId>::from_lookup(target_key);
-        let prepared = GrainKey::from_type_str(Target::GRAIN_TYPE, target_id.encode_grain_id())
-            .map_err(|e| GrainError::InvalidKey(e.to_string()))
-            .and_then(|dest_key| Ok((dest_key, encode_grain_bytes(&req.into_grain_call())?)));
-        let reply_bytes = self
-            .outbound_call(prepared, |dest_key, req_id, req_bytes| async move {
-                self.act
-                    .host
-                    .dispatch_async_call(&dest_key, Some(self.chain_id), Some(req_id), req_bytes)
-                    .await
-            })
-            .await?;
-        let target_reply: Target::Reply = decode_grain_bytes(&reply_bytes)?;
-        Req::from_grain_reply(target_reply)
+    /// The reference carries the current turn's causal chain. Calls inherit
+    /// its deadline and replay recorded outcomes in journal mode.
+    #[must_use]
+    pub fn grain<'a, Target: GrainSpec>(
+        &'a self,
+        id: &'a <Target::Key as GrainId>::Ref<'a>,
+    ) -> ScopedGrainRef<'a, Target> {
+        ScopedGrainRef { turn: self, id }
     }
 
     /// Invoke a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVM.Grain`) grain
@@ -1655,16 +1641,20 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             .map_err(|e| GrainError::InvalidKey(e.to_string()))
             .and_then(|dest_key| Ok((dest_key, encode_grain_bytes(req)?)));
         let reply_bytes = self
-            .outbound_call(prepared, |dest_key, req_id, req_bytes| async move {
-                self.act
-                    .host
-                    .dispatch_polyglot_async_call(
+            .outbound_call(prepared, None, |dest_key, req_id, req_bytes| async move {
+                let host = &self.act.host;
+                within_call_deadline(
+                    host,
+                    self.deadline,
+                    host.dispatch_async_call(
                         &dest_key,
                         Some(self.chain_id),
                         Some(req_id),
                         req_bytes,
-                    )
-                    .await
+                        self.deadline,
+                    ),
+                )
+                .await
             })
             .await?;
         decode_grain_bytes(&reply_bytes)
@@ -1836,5 +1826,147 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             TurnJournalMode::MinorityBranch { .. } => Err(GrainError::MinorityPartition),
             TurnJournalMode::Cursor | TurnJournalMode::ConcurrentLive(_) => Ok(()),
         }
+    }
+}
+
+/// A typed reference borrowed from an asynchronous grain turn.
+pub struct ScopedGrainRef<'a, Target: GrainSpec> {
+    turn: &'a dyn GrainOutbound,
+    id: &'a <Target::Key as GrainId>::Ref<'a>,
+}
+
+impl<Target: GrainSpec> ScopedGrainRef<'_, Target> {
+    fn prepare(&self, value: &impl BeamEncode) -> Result<(GrainKey, Vec<u8>), GrainError> {
+        let id = Target::Key::from_lookup(self.id);
+        let key = GrainKey::from_type_str(Target::GRAIN_TYPE, id.encode_grain_id())
+            .map_err(|error| GrainError::InvalidKey(error.to_string()))?;
+        Ok((key, encode_grain_bytes(value)?))
+    }
+
+    /// Call the target using the time left in this turn's deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a routing, timeout, handler, or journal error.
+    pub async fn call<Req: GrainCall<Target>>(&self, req: Req) -> Result<Req::Reply, GrainError> {
+        self.call_inner(req, None, None).await
+    }
+
+    /// Call the target with a shorter deadline if `timeout` is smaller than the time left.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::call`].
+    pub async fn call_with_timeout<Req: GrainCall<Target>>(
+        &self,
+        req: Req,
+        timeout: Duration,
+    ) -> Result<Req::Reply, GrainError> {
+        self.call_inner(req, None, Some(timeout)).await
+    }
+
+    /// Call the target with a stable request ID to deduplicate retries.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::call`].
+    pub async fn call_with_id<Req: GrainCall<Target>>(
+        &self,
+        id: RequestId,
+        req: Req,
+    ) -> Result<Req::Reply, GrainError> {
+        self.call_inner(req, Some(id), None).await
+    }
+
+    async fn call_inner<Req: GrainCall<Target>>(
+        &self,
+        req: Req,
+        id: Option<RequestId>,
+        timeout: Option<Duration>,
+    ) -> Result<Req::Reply, GrainError> {
+        let prepared = self.prepare(&req.into_grain_call());
+        let reply = self
+            .turn
+            .send(prepared, ScopedOp::Call { id, timeout })
+            .await?;
+        Req::from_grain_reply(decode_grain_bytes(&reply)?)
+    }
+
+    /// Submit a cast and record the submission outcome in a journaled turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns a codec, delivery, or journal error.
+    pub async fn cast(&self, cast: Target::Cast) -> Result<(), GrainError> {
+        self.turn
+            .send(self.prepare(&cast), ScopedOp::Cast)
+            .await
+            .map(drop)
+    }
+}
+
+enum ScopedOp {
+    Call {
+        id: Option<RequestId>,
+        timeout: Option<Duration>,
+    },
+    Cast,
+}
+
+type OutboundFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, GrainError>> + Send + 'a>>;
+
+trait GrainOutbound: Sync {
+    fn send(
+        &self,
+        prepared: Result<(GrainKey, Vec<u8>), GrainError>,
+        op: ScopedOp,
+    ) -> OutboundFuture<'_>;
+}
+
+impl<G: GrainSpec + ?Sized> GrainOutbound for GrainCtx<G> {
+    fn send(
+        &self,
+        prepared: Result<(GrainKey, Vec<u8>), GrainError>,
+        op: ScopedOp,
+    ) -> OutboundFuture<'_> {
+        Box::pin(async move {
+            let host = &self.act.host;
+            match op {
+                ScopedOp::Call { id, timeout } => {
+                    let deadline = tightest_deadline(self.deadline, timeout);
+                    self.outbound_call(prepared, id, |key, id, payload| async move {
+                        within_call_deadline(
+                            host,
+                            deadline,
+                            host.dispatch_async_call(
+                                &key,
+                                Some(self.chain_id),
+                                Some(id),
+                                payload,
+                                deadline,
+                            ),
+                        )
+                        .await
+                    })
+                    .await
+                }
+                ScopedOp::Cast => {
+                    if !self.is_replaying() {
+                        self.ensure_live()?;
+                    }
+                    let cast = async {
+                        let (key, payload) = prepared?;
+                        host.dispatch_async_cast(&key, Some(self.chain_id), payload)?;
+                        Ok(Vec::new())
+                    };
+                    if EffectScope::is_running(EffectScope::of(self)) {
+                        return cast.await;
+                    }
+                    let recorded = self.run_effect(cast).await?;
+                    effect_outcome(&recorded)?;
+                    Ok(Vec::new())
+                }
+            }
+        })
     }
 }
