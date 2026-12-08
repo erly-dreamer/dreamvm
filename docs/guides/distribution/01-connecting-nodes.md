@@ -1,17 +1,18 @@
 # Connecting nodes
 
-Ask a DREAM node its name from an Erlang or Elixir shell. You'll get back
-the name of the VM that ran the function, even though you typed the call in
-a different VM. In BEAM terms, each VM with a distribution name is a
-**node**. If you're embedding DREAM in Rust, you can make the same connection
-with [a named VM](#join-from-rust).
+Connect an Erlang shell or IEx to a DREAM worker and verify the connection
+by asking the worker for its name. You'll then start a process on that
+worker, observe its exit from your shell, and find a service by name.
+Each VM with a distribution name is a **node**. From Rust, you can join
+the same network with [a named VM](#join-from-rust).
 
 ## Call DREAM from a stock shell
 
 You'll need [the DREAM executable](../install.md) and Erlang/OTP on your
-path. For the Elixir version, you'll also need IEx. In a terminal, start a
-daemon and leave it running. Use an empty working directory so the daemon
-starts with its defaults. The cookie here is just for this local exercise.
+path. For the Elixir version, you'll also need IEx, Elixir's interactive
+shell. Start a daemon in an empty working directory so it uses its defaults,
+and leave it running. The cookie is a shared secret that authenticates a
+peer. Use this example value only for the local exercise.
 
 ```sh
 dreamvm daemon --name worker@127.0.0.1 --cookie arc-demo --otp-root auto --start kernel
@@ -24,7 +25,8 @@ above. For short names, use `--sname worker` and let the daemon supply the
 short hostname. Use the same name domain on both ends. A dotted host such as
 `127.0.0.1` is invalid with `--sname`.
 
-In a second terminal, start stock Erlang with the same cookie. At the Erlang
+In a second terminal, choose stock Erlang or IEx. Start either shell with
+the same cookie as the worker. At the Erlang
 prompt, end each expression with a period. The single quotes make the whole
 node name an *atom*, Erlang's type for a symbolic name.
 
@@ -43,8 +45,7 @@ The second reply tells you more. You asked the remote node to run
 `erlang:node()` with no arguments, and the name that came back belongs to
 the worker. The last argument gives the call a five-second timeout.
 
-If you'd like to try the same exchange from IEx, start it in another
-terminal under its own name. Elixir spells a quoted atom with a leading
+For IEx, use the following command and expressions. Elixir spells a quoted atom with a leading
 colon and calls Erlang modules such as `:erpc` directly.
 
 ```sh
@@ -57,9 +58,9 @@ Node.ping(peer)                           # :pong
 :erpc.call(peer, :erlang, :node, [], 5000) # :"worker@127.0.0.1"
 ```
 
-IEx got the same answer using the same distribution protocol. With both
-shells still open, try `Node.list()` in IEx to see which visible nodes it
-has a connection to.
+IEx got the same answer using the same distribution protocol. Check which
+visible nodes your shell is connected to with `nodes().` in Erlang or
+`Node.list()` in IEx.
 
 ## From a name to a connection
 
@@ -107,10 +108,10 @@ it over this local TCP connection with
 
 ## Find a process and observe its lifetime
 
-A node name gets you to a VM. A **pid** identifies one process running
-there. In the Erlang shell you can ask the worker to start a short-lived
-process and watch it finish. `spawn_monitor` returns the new pid and a
-reference that identifies this particular monitor.
+A node name gets you to a VM, while a **pid** identifies one process running
+there. From either shell, start a short-lived process on the worker and watch
+it finish; the spawn returns both the pid and a monitor reference so you can
+match its exit message.
 
 ```erlang
 {Pid, Ref} = spawn_monitor(Peer, timer, sleep, [100]).
@@ -120,18 +121,29 @@ after 5000 -> timeout
 end.                                       % normal
 ```
 
+In IEx, the pins (`^`) match the reference and pid you already hold.
+
+```elixir
+{pid, ref} = Node.spawn_monitor(peer, :timer, :sleep, [100])
+receive do
+  {:DOWN, ^ref, :process, ^pid, reason} -> reason
+after
+  5_000 -> :timeout
+end                                        # :normal
+```
+
 The process slept on the worker, while the shell on your desk received its
 exit reason in its own mailbox. A monitor observes in one direction. A link
-with `link(Pid)` lets exit signals travel in both directions, so an abnormal
-exit can take down a linked process unless it traps exits. If the connection
+with `link(Pid)` in Erlang or `Process.link(pid)` in Elixir lets exit
+signals travel in both directions, so an abnormal exit can take down a
+linked process unless it traps exits. If the connection
 breaks, a remote monitor can report `noconnection` even while its target
 continues running.
 
-You can also find a process by the job it does. Suppose several workers
-can handle orders and one process coordinates the batch. Start a `pg`
-scope (a namespace for groups) on both participating nodes. In the same
-Erlang shell, join your shell process as the first worker and register it
-under the coordinator's name.
+You can also find a process by the job it does, such as a pool of order workers
+paired with one batch coordinator. Start a `pg` scope (a namespace for groups)
+on both participating nodes, then run one of the blocks below in your connected
+shell to join the worker group and register that shell as the coordinator.
 
 ```erlang
 {ok, _} = pg:start(orders_scope).
@@ -142,14 +154,27 @@ erpc:call(Peer, pg, get_members, [orders_scope, workers], 5000).
 erpc:call(Peer, global, whereis_name, [batch_coordinator], 5000).
 ```
 
+In IEx the same names are atoms, written with a leading colon.
+
+```elixir
+{:ok, _} = :pg.start(:orders_scope)
+{:ok, _} = :erpc.call(peer, :pg, :start, [:orders_scope], 5_000)
+:ok = :pg.join(:orders_scope, :workers, self())
+:yes = :global.register_name(:batch_coordinator, self())
+:erpc.call(peer, :pg, :get_members, [:orders_scope, :workers], 5_000)
+:erpc.call(peer, :global, :whereis_name, [:batch_coordinator], 5_000)
+```
+
 Once membership has propagated, the first lookup returns a list containing
 your shell pid. If it's still empty, repeat that lookup. The second returns
 the pid under one shared name. Use `pg` when you want a group whose members
 can come and go, and `global` when callers need one named process in the
 connected cluster. During a partition each side can see a different group
 or register the same name. When the nodes reconnect, `pg` updates the group
-and `global` resolves conflicting registrations. In an application, supervise the scope with
-`pg:start_link(orders_scope)` so it restarts with the application.
+and `global` resolves conflicting registrations. In an application, supervise
+the scope with `pg:start_link(orders_scope)` or `:pg.start_link(:orders_scope)`
+so it restarts with the application. If you already run the default scope,
+join it with `pg:join(workers, self())` or `:pg.join(:workers, self())`.
 
 ## Join from Rust
 

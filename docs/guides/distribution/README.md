@@ -1,9 +1,9 @@
 # Distribution
 
-A process on a DREAM node can receive a message from an Erlang shell on
-another machine. All the sender needs is the process address and a connection
-to its node. You can try that connection on your laptop before deciding how
-your servers will find and authenticate each other.
+Connect an Erlang shell, IEx, or a Rust program to a DREAM worker and ask
+it to run a function on your behalf. Once the call works on your laptop,
+you can give each deployed worker a reachable name, secure the connection,
+and trace a failed call back to the step that stopped it.
 
 - [Connecting nodes](01-connecting-nodes.md) starts with a stock Erlang or
   Elixir shell calling a DREAM daemon. Follow the node name through EPMD and

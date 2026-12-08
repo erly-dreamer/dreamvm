@@ -1,8 +1,8 @@
 # Observability and debugging
 
-What brought you to the node? A growing queue, a slow request, and a worker
-that keeps restarting each leave different evidence. Start with the one you
-have, whether the worker runs Rust, Erlang, Elixir, or Gleam.
+Find the worker behind a growing queue, measure where a slow request spends
+its time, or replay the messages that led to a crash. Start with the symptom
+you can observe, whether the worker runs Rust, Erlang, Elixir, or Gleam.
 
 - **The service is running.** Use [Metrics, logging, and top](01-metrics-logging-and-top.md)
   to find the process with a backlog and read its state. If someone has

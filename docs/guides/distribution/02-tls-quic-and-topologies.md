@@ -1,11 +1,9 @@
 # TLS, QUIC, and cluster topologies
 
-Suppose your worker is moving from a laptop to a pair of containers. The
-first question is what name the caller will dial. For a node named
-`worker@worker-0.beam.internal`, the caller needs an address for
-`worker-0.beam.internal`, a distribution port, and credentials the worker
-will accept. You can check each of those before sending any application
-traffic.
+To connect workers across containers, give each one a node name, a reachable
+port, and credentials its peers can verify. You'll choose between TLS over
+TCP and QUIC, configure how callers find the port, and trace a failed
+connection from the DNS lookup through authentication.
 
 ## Put the name on the certificate
 
@@ -35,10 +33,10 @@ You can inspect the leaf certificate before you start the worker.
 openssl x509 -in /run/secrets/node-chain.pem -noout -ext subjectAltName
 ```
 
-For this node, look for `DNS:worker-0.beam.internal`. That entry is a
-**Subject Alternative Name** (SAN). It ties the host you'll dial to the
-certificate the worker presents. If you dial an IP literal, the certificate
-needs a matching IP SAN. DREAM's node-name check compares DNS names exactly
+For this node, look for `DNS:worker-0.beam.internal`, a **Subject Alternative
+Name** (SAN) that ties the host you'll dial to the certificate the worker
+presents. If you dial an IP literal instead, the certificate needs a matching
+IP SAN. DREAM's node-name check compares DNS names exactly
 apart from case, so a wildcard won't cover a pod name. A DNS or IP SAN also
 takes precedence over the certificate's common name.
 
@@ -64,8 +62,9 @@ fn with_cluster_tls(node: NamedNodeConfig) -> NamedNodeConfig {
 `NodeTlsConfig::server_auth` selects `TlsVerifyMode::ServerAuth` when only
 the accepting node needs to present a certificate. In either mode the
 initiator verifies the server. When connecting to stock OTP over TLS,
-configure the OTP peer for TLS distribution (`-proto_dist inet_tls`) with
-matching certificate and trust settings.
+configure the OTP peer with matching certificate and trust settings. Select
+TLS distribution with `-proto_dist inet_tls` on `erl` or
+`--erl "-proto_dist inet_tls"` on `iex`.
 
 ### Carry distribution over QUIC
 
@@ -174,9 +173,10 @@ a changing seed list, have the discovery service supply complete
 
 ## See a connection go down
 
-From the Erlang shell in [Connecting nodes](01-connecting-nodes.md),
-subscribe to node changes before stopping the worker in its terminal.
-This expression waits up to 90 seconds for that particular connection.
+In the Erlang shell or IEx session from [Connecting nodes](01-connecting-nodes.md),
+subscribe to node changes, then stop the worker in its terminal. Use the
+peer name you bound when you connected. Either shell waits up to 90
+seconds for that particular connection to close.
 
 ```erlang
 ok = net_kernel:monitor_nodes(true).
@@ -186,24 +186,36 @@ after 90000 -> timeout
 end.
 ```
 
-When the shell returns `disconnected`, you know the desk lost its connection
+The IEx pattern pins the name so another node going down won't match.
+
+```elixir
+:ok = :net_kernel.monitor_nodes(true)
+receive do
+  {:nodedown, ^peer} -> :disconnected
+after
+  90_000 -> :timeout
+end
+```
+
+When the shell returns `disconnected` or `:disconnected`, it lost its connection
 to the worker. A clean socket close can report that immediately. If a
 network partition silently drops packets, keepalive ticks let the desk
 detect a peer that has stopped answering. The worker may still be serving
 other peers on its side of the partition.
 
 The default `net_ticktime` is 60 seconds, with four tick intervals per
-period. Keep the setting consistent across peers. From an Erlang shell,
-`net_kernel:get_net_ticktime()` reports the setting in seconds. A daemon
-can set it at startup with the trailing Erlang arguments
+period. Keep the setting consistent across peers. Read it in seconds with
+`net_kernel:get_net_ticktime()` in Erlang or `:net_kernel.get_net_ticktime()`
+in IEx. A daemon can set it at startup with the trailing Erlang arguments
 `-- -kernel net_ticktime 60`. When embedding, use
 `NamedNodeConfig::net_ticktime` with a Rust `Duration`.
 
 For an observer that shouldn't appear in the normal mesh, use
 `node.hidden(true)` on a `NamedNodeConfig` in Rust or the trailing Erlang argument
 `-hidden` after the daemon's option delimiter. A connected peer can see the
-observer with `nodes(hidden)`, while `nodes()` lists visible peers. A hidden
-connection still needs the same transport and authentication.
+observer with `nodes(hidden)` in Erlang or `Node.list(:hidden)` in IEx.
+Use `nodes()` or `Node.list()` for visible peers. A hidden connection still
+needs the same transport and authentication.
 
 ## Trace a failed connection
 
@@ -225,7 +237,7 @@ with that deployment's transport and discovery settings.
 | The host resolves but the name lookup fails | In EPMD mode, check the configured registry and whether the worker registered its name there. In fixed-port mode, check `ERL_DIST_PORT` on both daemons. |
 | The registry answers but the listener times out | Check ingress and egress for the returned port, or the agreed fixed port. Match TCP for plain distribution or TLS, and UDP for QUIC. |
 | The listener answers but authentication fails | Match transports, compare the dialled host with the certificate SAN, and check the trust roots on both sides. Then check that both nodes read the intended cookie file with owner-only permissions. |
-| The node connects but a call fails | Ask it to run `erlang:node()` as in Chapter 1. If that works, inspect the target module or registered process and the call timeout. |
+| The node connects but a call fails | Repeat the [remote call from Erlang or IEx](01-connecting-nodes.md#call-dream-from-a-stock-shell). If the worker returns its name, inspect the target module or registered process and the call timeout. |
 
 Try the same remote call from each worker. Once each returns the other's
 node name, you've checked discovery, transport, authentication, and a reply

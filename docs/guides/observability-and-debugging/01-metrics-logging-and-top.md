@@ -1,9 +1,9 @@
 # Metrics, logging, and top
 
-When requests start to queue, it helps to see the process that owns the work.
-On a running DREAM node, a Rust service has a process identifier (pid) and a
-mailbox just like an Erlang or Elixir server. You can find it with the same
-command and ask it how far it's got.
+When requests pile up, use `dreamvm top` to find the process with the
+growing mailbox and inspect its state to see whether it's making progress.
+You'll check a Rust token vault's counter from Erlang or Elixir while its
+signing key stays redacted.
 
 ## Find the worker
 
@@ -16,8 +16,9 @@ dreamvm top --node ops_demo@127.0.0.1 --cookie-file "$HOME/.erlang.cookie" \
   --sort mailbox --limit 10
 ```
 
-Read down the `MBOX` column to find the process with the most unread messages.
-Run the command again during a burst. If the same pid's queue keeps growing,
+Read down the `MBOX` column to find the process with the most unread messages
+and note its process identifier (pid). Run the command again during a burst.
+If the same pid's queue keeps growing,
 you've found a consumer that isn't keeping up. `EXEC_US` shows how much time
 that process has accumulated on a scheduler, so the change between samples
 helps you tell whether it's getting time to work.
@@ -27,6 +28,10 @@ processes by VM storage plus attributed Rust heap bytes. For a service built
 around grains (workers addressed by a key, such as a session ID), add
 `--grains` to the live query. Look at active grains and passivations alongside
 the mailbox depths of the busiest grains.
+
+Already in a shell on the affected DREAM node? Call `dreamvm:top().` in
+Erlang or `DreamVM.top()` in IEx to get a map with process rows and
+scheduler queues.
 
 Bare `dreamvm top` starts its own short-lived VM. To try the tool without a
 server, the [token-vault example](../../../examples/13-single-binary-and-ops/README.md)
@@ -67,8 +72,17 @@ For your own typed service, pass its constructor to
 `TypedGenServer::inspect` method. Both let the caller use ordinary BEAM
 inspection while the Rust service owns its key.
 
-From an Elixir shell on a node running the vault, you can look it up by
-its registered name and match the fields you're interested in.
+In a shell on a node running the vault, look it up by its registered name
+and match the fields you're interested in. In Erlang, bind the count and
+require the redaction marker in the same pattern.
+
+```erlang
+Pid = whereis(token_vault).
+{ok, #{tokens_issued := Count, signing_key := '$redacted'}} =
+    dreamvm_native:inspect_state(Pid).
+```
+
+In IEx, match those fields in the returned map.
 
 ```elixir
 pid = Process.whereis(:token_vault)
@@ -76,9 +90,9 @@ pid = Process.whereis(:token_vault)
   DreamVM.Native.inspect_state(pid)
 ```
 
-Now `count` tells you how many tokens the service issued, and the marker
-confirms the key was redacted in this view. In an Erlang shell,
-`sys:get_state(whereis(token_vault))` returns the state map directly.
+The count tells you how many tokens the service issued, and the marker
+confirms the key was redacted in this view. If you just need the map,
+`sys:get_state(Pid)` in Erlang and `:sys.get_state(pid)` in IEx return it directly.
 For a dashboard, the [tagged inspection result](../../reference/rust-sdk/observability.md)
 also lets you distinguish a busy service from one that has exited. Redaction
 applies to the state projection, so keep secrets out of application logs too.
@@ -101,14 +115,26 @@ returns 200, and it returns to 503 when shutdown begins.
 
 **Which requests are slow?** In an application using the BEAM `telemetry`
 library, emit an event when a token request completes. With a duration
-already measured in microseconds, call
-`:telemetry.execute([:vault, :issue, :stop], %{duration_us: elapsed_us}, %{})`
-in Elixir. Attach your application's metrics handler to that event to build a
-latency distribution. DREAM leaves export to the handler. For host pressure
-on Linux, start OTP's operating-system monitor with
-`application:ensure_all_started(os_mon)` in Erlang, then read
-`memsup:get_system_memory_data()` for host memory or `cpu_sup:avg1()` for the
-one-minute load average (divide by 256 to compare it with Unix `top`).
+already measured in microseconds, record it under the same event name in
+either language.
+
+```erlang
+telemetry:execute([vault, issue, stop], #{duration_us => ElapsedUs}, #{}).
+```
+
+```elixir
+:telemetry.execute([:vault, :issue, :stop], %{duration_us: elapsed_us}, %{})
+```
+
+Attach your metrics handler to that event to build a latency distribution.
+To compare request latency with pressure on the Linux host, use OTP's
+operating-system monitor.
+
+| What to read | Erlang | Elixir |
+| --- | --- | --- |
+| Start the monitor | `application:ensure_all_started(os_mon)` | `Application.ensure_all_started(:os_mon)` |
+| Host memory | `memsup:get_system_memory_data()` | `:memsup.get_system_memory_data()` |
+| One-minute load, in Unix `top` units | `cpu_sup:avg1() / 256` | `:cpu_sup.avg1() / 256` |
 
 **Are Rust handles accumulating?** Call `dreamvm_native:resource_info()` in
 Erlang or `DreamVM.Native.resource_info()` in Elixir. Each registered

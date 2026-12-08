@@ -1,24 +1,29 @@
 # Time travel and forensics
 
-A checkout worker reserved one item, then got a message asking it to confirm
-two. Its supervisor can start a healthy replacement, but querying that new
-pid won't tell you who sent the second quantity. You can keep the failed
-worker's history, then replay the exchange away from the node.
+When a worker crashes and its supervisor starts a replacement, use a
+snapshot to inspect the failed worker's recent messages and state changes.
+You'll replay a checkout that was asked to confirm more items than it
+reserved, then run the same exchange against a fix.
 
 If you already have a DREAM CBOR dump, start at
 [Find the checkout incident](#find-the-checkout-incident). To make a small
-incident of your own, save this as `checkout.erl` in an empty directory.
-`submit/0` means the function takes no arguments, so both a live node and
-the simulator can start the same request.
+incident of your own, choose one of the two modules below and save it in
+an empty directory. In both modules, `capture/0` (the `/0` suffix means it
+takes no arguments) arms the live diagnostics before calling `submit/0`,
+leaving `submit/0` clean for the simulator to call directly. For Erlang, save
+`checkout.erl`.
 
 ```erlang
 -module(checkout).
--export([submit/0]).
+-export([capture/0, submit/0]).
 
-submit() ->
+capture() ->
     ok = dreamvm_debug:shadow_stack(self(), true),
     ok = dreamvm_debug:arm_lineage(self(), true),
     {ok, _} = dreamvm:context(<<"checkout">>),
+    submit().
+
+submit() ->
     Worker = self(),
     spawn(fun() -> Worker ! {reserve, 1}, Worker ! {confirm, 2} end),
     loop(0).
@@ -31,17 +36,67 @@ loop(Reserved) ->
     end.
 ```
 
-The two sends (the `!` operator) come from one process. The worker changes
-its state after the first message and fails on the second. A monitor lets
-another process wait for that exit and take a snapshot while the VM is up.
+For Elixir, save `checkout.ex`. The two sends come from one process, so the
+worker receives the reservation before the confirmation in either version.
+
+```elixir
+defmodule Checkout do
+  def capture do
+    :ok = DreamVM.Debug.shadow_stack(self(), true)
+    :ok = DreamVM.Debug.arm_lineage(self(), true)
+    {:ok, _} = DreamVM.context("checkout")
+    submit()
+  end
+
+  def submit do
+    worker = self()
+
+    spawn(fn ->
+      send(worker, {:reserve, 1})
+      send(worker, {:confirm, 2})
+    end)
+
+    loop(0)
+  end
+
+  defp loop(reserved) do
+    receive do
+      {:reserve, n} -> loop(reserved + n)
+      {:confirm, n} when n <= reserved -> :ok
+      {:confirm, n} -> :erlang.error({:short_reservation, reserved, n})
+    end
+  end
+end
+```
+
+In the terminal, compile the module you chose and start it under a monitor.
+The monitor lets another process wait for the worker's exit and save a
+snapshot while the VM is still up. These Erlang commands also set the
+module name and compiled file for the replay commands below.
 
 ```sh
 dreamvm erlc +debug_info checkout.erl
+MODULE=checkout
+BEAM=checkout.beam
 dreamvm erl -noshell -pa . -eval "
-  {Pid, Ref} = spawn_monitor(checkout, submit, []),
+  {Pid, Ref} = spawn_monitor(checkout, capture, []),
   receive {'DOWN', Ref, process, Pid, _} -> ok end,
   ok = dreamvm:snapshot(#{path => <<\"checkout.dump.cbor\">>, tier => full}),
   halt()."
+```
+
+For Elixir, the compiled module name includes the `Elixir.` prefix.
+
+```sh
+dreamvm elixirc checkout.ex
+MODULE=Elixir.Checkout
+BEAM=Elixir.Checkout.beam
+dreamvm elixir -pa . -e '
+  {pid, ref} = spawn_monitor(&Checkout.capture/0)
+  receive do
+    {:DOWN, ^ref, :process, ^pid, _} -> :ok
+  end
+  :ok = DreamVM.snapshot(path: "checkout.dump.cbor", tier: :full)'
 ```
 
 By the time the command returns, both the worker and the VM have exited.
@@ -60,9 +115,10 @@ to keep at the start of the request.
   received message with before-and-after digests when the state changes at
   a loop boundary. The digests can show which message changed the state.
   Read the actual quantities from the exception, which includes both.
-- **`CausalToken` follows a request.** The call to `dreamvm:context/1` tags
-  this checkout with an ID and a route. The context travels through sends
-  and spawns, so a downstream error can still point back to its ingress.
+- **`CausalToken` follows a request.** The call to `dreamvm:context/1` or
+  `DreamVM.context/1` tags this checkout with an ID and a route.
+  The context travels through sends and spawns, so a downstream error can
+  still point back to the request that started it.
 
 ## Find the checkout incident
 
@@ -97,9 +153,9 @@ application, supply its compiled modules with `--pa` and either let DREAM
 infer the entry or name an exported zero-argument reproducer.
 
 ```sh
-dreamvm debug export "$INCIDENT" --dump checkout.dump.cbor --pa checkout.beam \
-  --module checkout --function submit --out checkout.sim.cbor
-dreamvm debug replay checkout.sim.cbor --pa checkout.beam --interactive
+dreamvm debug export "$INCIDENT" --dump checkout.dump.cbor --pa "$BEAM" \
+  --module "$MODULE" --function submit --out checkout.sim.cbor
+dreamvm debug replay checkout.sim.cbor --pa "$BEAM" --interactive
 ```
 
 Export runs the entry in simulation and minimizes a failing scenario. The
@@ -112,7 +168,7 @@ process has control on either side of a scheduler turn. Leave with `quit`.
 To jump across processes to the sender, start replay with `--step-cause`.
 
 ```sh
-dreamvm debug replay checkout.sim.cbor --pa checkout.beam --step-cause --json
+dreamvm debug replay checkout.sim.cbor --pa "$BEAM" --step-cause --json
 ```
 
 When the sampled receive has a unique matching send, the result names the
@@ -124,19 +180,28 @@ If more than one send fits the evidence, the result reports `found: false`.
 
 In the application's Git repository, choose a passing revision (`GOOD`) and
 a failing revision (`BAD`) on a linear stretch of history. For this worker,
-use revisions that both contain `checkout.erl` with the same exported entry.
-Run from the repository root with the exported scenario there and point
-`--pa` at the directory containing the versioned source.
+use revisions that both contain the checkout module with the same exported
+entry. Run from the repository root with the exported scenario there. For
+Erlang, point `--pa` at the directory containing the versioned source.
 
 ```sh
 dreamvm debug bisect --scenario checkout.sim.cbor --good "$GOOD" --bad "$BAD" \
   --pa . --json
 ```
 
-Bisect compiles that revision's Erlang source in a temporary worktree and
-probes it with the fixed scenario. A skipped revision can leave more than
-one possible culprit. In that case the result distinguishes the first
-testable bad revision from a proven first bad commit. Use the
+Bisect compiles each revision's Erlang source in a temporary worktree and
+probes it with the fixed scenario. For Elixir, supply a probe that compiles
+`checkout.ex` at each revision before replaying the scenario.
+
+```sh
+dreamvm debug bisect --scenario checkout.sim.cbor --good "$GOOD" --bad "$BAD" \
+  --command 'dreamvm elixirc checkout.ex || exit 125
+    dreamvm test --sim --replay "$DREAMVM_BISECT_SCENARIO" --pa Elixir.Checkout.beam' --json
+```
+
+A skipped revision can leave more than one possible culprit. In that
+case the result distinguishes the first testable bad revision from a
+proven first bad commit. Use the
 [bisect reference](../../reference/cli/debug-and-inspect.md#bisect-a-regression)
 if your project needs a custom build or a more specific failure check.
 
@@ -144,8 +209,8 @@ if your project needs a custom build or a more specific failure check.
 
 On a deployed service you can arm the worker by its registered name and tag
 requests at an ingress function, without changing its source. For a service
-named `checkout_worker`, these terminal commands **print the Erlang calls**
-you'll need on the node.
+named `checkout_worker` whose ingress is the Erlang module `checkout`, these
+terminal commands **print the Erlang calls** you'll need on the node.
 
 ```sh
 dreamvm debug arm-shadow checkout_worker
@@ -153,19 +218,33 @@ dreamvm debug lineage checkout_worker
 dreamvm debug arm-context --match checkout:submit/0 --route checkout
 ```
 
-Evaluate the printed `dreamvm_debug:shadow_stack/2`, `arm_lineage/2`, and
-`arm_context/2` calls in the target node's Erlang shell. The ingress rule
-tags matching calls for five minutes by default. To pause just that worker,
+Evaluate the printed calls in the target node's Erlang shell. In IEx, use
+the corresponding calls below. For an ingress implemented in Elixir, use
+`Checkout` as the module in the rule instead of `:checkout`.
+
+```elixir
+DreamVM.Debug.shadow_stack(:checkout_worker, head: 16, tail: 48)
+DreamVM.Debug.arm_lineage(:checkout_worker, true)
+DreamVM.Debug.arm_context({:checkout, :submit, 0}, %{route: "checkout", ttl_ms: 300_000})
+```
+
+The ingress rule tags matching calls for five minutes. Read the recorded
+state transitions with `dreamvm_debug:lineage(checkout_worker).` in Erlang
+or `DreamVM.Debug.lineage(:checkout_worker)` in IEx. To pause just that worker,
 `dreamvm debug freeze checkout_worker --scope process --lease-ms 30000`
-prints the call to evaluate. Its live result is `{ok, LeaseId, Pids}`.
-Pass that numeric ID to `dreamvm debug thaw` and evaluate the printed
-`dreamvm_debug:thaw/1` call to release it early. Otherwise the lease expires.
+prints the call to evaluate. In Erlang, bind the lease ID with
+`{ok, LeaseId, _} = dreamvm_debug:freeze(checkout_worker, process, 30000).`
+and release it early with `dreamvm_debug:thaw(LeaseId).` In IEx, use
+`{:ok, id, _} = DreamVM.Debug.freeze(:checkout_worker, :process, 30_000)`
+and `DreamVM.Debug.thaw(id)`. Otherwise the lease expires.
 
 ## Inspect the case with an editor or an assistant
 
-For source breakpoints, have your editor start `dreamvm debug dap --stdio
---pa checkout.beam` as its Debug Adapter Protocol server. Launch module
-`checkout`, function `submit`, with an empty argument list. The editor runs
+For source breakpoints, configure your editor's Debug Adapter Protocol
+server to run `dreamvm debug dap --stdio --pa checkout.beam` for Erlang
+or `dreamvm debug dap --stdio --pa Elixir.Checkout.beam` for Elixir.
+Launch module `checkout` or `Elixir.Checkout`, respectively, and function
+`submit` with an empty argument list. The editor runs
 a fresh simulation from that call and can step backward through its own
 execution. Use CLI replay when you need the schedule in `checkout.sim.cbor`.
 
@@ -183,11 +262,12 @@ From there, request one section at a time and use the 2 KiB
 `dreamvm://session/summary` card to see which sections the client has read.
 
 To check the fix in this example, change the sender's confirmation to
-`{confirm, 1}`. Recompile and run the saved scenario as a regression test.
+`{confirm, 1}` in Erlang or `{:confirm, 1}` in Elixir. Recompile with
+`dreamvm erlc +debug_info checkout.erl` or `dreamvm elixirc checkout.ex`,
+then run the saved scenario as a regression test.
 
 ```sh
-dreamvm erlc +debug_info checkout.erl
-dreamvm test --sim --replay checkout.sim.cbor --pa checkout.beam --json
+dreamvm test --sim --replay checkout.sim.cbor --pa "$BEAM" --json
 ```
 
 Look for `"outcome":"resolved"`. The same entry now completes under the
