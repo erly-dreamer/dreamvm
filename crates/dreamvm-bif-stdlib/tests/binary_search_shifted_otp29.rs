@@ -147,11 +147,11 @@ fn matches_and_split_search_a_shifted_whole_byte_binary() {
             let matches_res = (matches_bif.func)(&mut env, &args)
                 .into_result()
                 .unwrap_or_else(|err| panic!("binary:matches/2 failed: {err:?}"))
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             let split_res = (split_bif.func)(&mut env, &args)
                 .into_result()
                 .unwrap_or_else(|err| panic!("binary:split/2 failed: {err:?}"))
-                .raw();
+                .raw(dreamvm_core_bif::BIF_RAW);
             (matches_res, split_res)
         })
         .unwrap();

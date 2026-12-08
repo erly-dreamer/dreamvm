@@ -2050,3 +2050,6 @@ mod wave_f_sdk_facade_contracts {
         assert_eq!(stop, ShutdownOutcome::Drained);
     }
 }
+
+#[cfg(test)]
+mod bif_projection;
