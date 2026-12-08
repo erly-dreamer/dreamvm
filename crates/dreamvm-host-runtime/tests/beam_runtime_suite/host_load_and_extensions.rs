@@ -161,7 +161,7 @@ fn load_beam_bytes_async_needs_no_tokio_runtime_of_its_own() {
         "badfile",
     );
     assert_raised(&node.load_beam_bytes(b"no beam"), "badfile");
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn load_beam_bytes_reports_old_code_in_use() {
         .expect("a process holds the first generation");
     node.load_beam_bytes(&HELD).expect("second load");
     assert_raised(&node.load_beam_bytes(&HELD), "not_purged");
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn load_beam_future_dropped_mid_load_still_loads() {
     drop(load);
     release_on_load(&vm);
     assert_gate_loads(&vm);
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn load_beam_bytes_reports_a_vm_that_stops_mid_load() {
         std::thread::spawn(move || node.load_beam_bytes(&GATED))
     };
     gate.recv_timeout(TIMEOUT).expect("on_load starts");
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
     let loaded = blocked.join().expect("loading thread");
     assert!(matches!(loaded, Err(EvalError::VmStopped)), "{loaded:?}");
     let loaded = node.load_beam_bytes(&GATED);
@@ -314,7 +314,7 @@ fn extension_schema_keys_are_checked_by_the_node() {
         .map(|i| Atom::from_utf8(format!("key_{i}").as_bytes()).expect("atom"))
         .collect();
     assert_raised(&node.pin_atom_map_schema(&many), "system_limit");
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
     assert!(matches!(
         node.pin_atom_map_schema(&[atom("x")]),
         Err(EvalError::VmStopped)

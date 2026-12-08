@@ -801,7 +801,6 @@ impl LiveVm {
     }
 
     /// Stop the VM, draining its processes, and report how shutdown ended.
-    #[must_use]
     pub fn stop(mut self) -> ShutdownOutcome {
         let _ = self.sink.exit("kill");
         match self.vm.take() {

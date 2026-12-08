@@ -6,12 +6,14 @@
 ///
 /// Outside Tokio this calls `operation` directly. On a multi-thread Tokio
 /// worker, `block_in_place` hands the worker core to another thread for the
-/// duration of the call. Tokio deliberately panics on a current-thread runtime,
-/// where no worker exists to take over. A `spawn_blocking` closure is already a
-/// blocking region and is accepted by `block_in_place` in either runtime
-/// flavor. All of that Tokio behavior requires the crate's `tokio` feature:
-/// without it no Tokio integration is compiled and `operation` runs directly
-/// on the calling thread after the guards below.
+/// duration of the call. A `spawn_blocking` closure is already a blocking
+/// region and is accepted by `block_in_place` in either runtime flavor.
+///
+/// On a single-threaded Tokio `current_thread` runtime, `block_in_place`
+/// panics before entering the closure. This function catches that panic and
+/// replaces it with an actionable DREAM message pointing to the async
+/// alternative, `spawn_blocking`, or `#[tokio::test(flavor = "multi_thread")]`.
+/// A user panic inside `operation()` propagates untouched.
 ///
 /// DREAM scheduler slots and fibers cannot use this escape hatch: their VM
 /// would need the same thread to make progress on the operation being awaited.
@@ -21,8 +23,9 @@
 /// Panics if called from a DREAM scheduler thread or while a fiber body is
 /// executing on the calling thread (the fiber's installed per-step channel
 /// marks it), or if called directly on a single-threaded Tokio current-thread
-/// runtime. A fiber that has parked and returned to its host is outside the
-/// active step and is not rejected.
+/// runtime (or from `tokio::spawn` on a current-thread runtime). A fiber that
+/// has parked and returned to its host is outside the active step and is not
+/// rejected.
 #[doc(hidden)]
 #[track_caller]
 pub fn run<R>(operation: impl FnOnce() -> R) -> R {
@@ -42,7 +45,23 @@ pub fn run<R>(operation: impl FnOnce() -> R) -> R {
     );
     #[cfg(feature = "tokio")]
     {
-        tokio::task::block_in_place(operation)
+        let mut entered = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokio::task::block_in_place(|| {
+                entered = true;
+                operation()
+            })
+        }));
+        match result {
+            Ok(value) => value,
+            Err(_) if !entered => panic!(
+                "cannot call a DREAM *_blocking API directly on a single-threaded Tokio \
+                 runtime (such as #[tokio::test]); use the async method (e.g. \
+                 Vm::start(...).await, node.eval(...).await), run inside \
+                 tokio::task::spawn_blocking, or use #[tokio::test(flavor = \"multi_thread\")]"
+            ),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
     #[cfg(not(feature = "tokio"))]
     {
@@ -54,7 +73,6 @@ pub fn run<R>(operation: impl FnOnce() -> R) -> R {
 mod tests {
     use super::run;
 
-    #[cfg(any(feature = "tokio", feature = "fiber"))]
     fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         match payload.downcast::<String>() {
             Ok(message) => *message,
@@ -112,7 +130,7 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[test]
-    fn current_thread_runtime_panics_directly_and_allows_spawn_blocking() {
+    fn current_thread_block_on_panics_with_dream_message() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -124,12 +142,61 @@ mod tests {
         .expect_err("current-thread runtime must reject direct blocking");
         let msg = panic_message(panic);
         assert!(
-            msg.contains("block_in_place") || msg.contains("multi-threaded runtime"),
-            "Tokio must report the current-thread block_in_place misuse, got: {msg}"
+            msg.contains("DREAM") && msg.contains("*_blocking"),
+            "must emit DREAM's actionable message, got: {msg}"
         );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn current_thread_tokio_spawn_panics_with_dream_message() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                tokio::spawn(async { run(|| 42) })
+                    .await
+                    .expect("join spawned task")
+            })
+        }))
+        .expect_err("tokio::spawn on current-thread must reject blocking");
+        let msg = panic_message(panic);
+        assert!(
+            msg.contains("DREAM") && msg.contains("*_blocking"),
+            "must emit DREAM's actionable message, got: {msg}"
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn current_thread_spawn_blocking_succeeds() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
 
         let spawned = runtime.block_on(async { tokio::task::spawn_blocking(|| run(|| 42)).await });
         assert_eq!(spawned.expect("join spawn_blocking"), 42);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn user_panic_propagates_untouched() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build multi-thread runtime");
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async { run(|| panic!("user error")) })
+        }))
+        .expect_err("user panic must propagate");
+        let msg = panic_message(panic);
+        assert_eq!(msg, "user error", "user panic must propagate untouched");
     }
 
     #[cfg(feature = "fiber")]

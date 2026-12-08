@@ -243,7 +243,7 @@ async fn killing_its_process_stops_a_rust_grain() {
     .await;
     assert_eq!(sync_grain.call_blocking(1, HANG), Ok(1), "a new activation");
     assert_eq!(grain_pids(&vm, "sync_total").await.len(), 1);
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// Suspends in its first `on_passivate`, which never ends.
@@ -305,7 +305,7 @@ async fn a_kill_ends_a_suspended_passivation() {
     let exited = GrainError::HandoffFailed("the grain's process exited".into());
     assert_eq!(passivation.await.expect("join"), Err(exited));
     assert_eq!(grain_pids(&vm, "leaving").await.len(), 1);
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// Its first `on_passivate` waits for a release, then fails.
@@ -382,7 +382,7 @@ async fn a_failed_passivation_does_not_revive_a_killed_grain() {
     assert_eq!(failed, Err(GrainError::MinorityPartition));
     let waited = calls.join_next().await.expect("a call").expect("join");
     assert_eq!(waited, Ok(1), "a new activation");
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// A stateless type whose first worker never finishes `on_activate`.
@@ -494,7 +494,7 @@ async fn a_rust_grain_gives_its_pid_back_however_it_stops() {
         .call_blocking(1, HANG)
         .expect_err("the load fails");
     drained().await;
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// At the process limit a Rust grain fails to start before its store is touched, and starts
@@ -542,7 +542,7 @@ async fn a_rust_grain_at_the_process_limit_leaves_its_store_alone() {
     })
     .await;
     assert_eq!(grain.call(1).await, Ok(1));
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// The PID of a resident Rust grain answers like any process, so inspecting every process,
@@ -581,7 +581,7 @@ async fn a_resident_rust_grain_answers_process_info_and_code_checks() {
         1,
         "the resident grain is one process"
     );
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// Wakes wait here until a test lets them finish.
@@ -680,7 +680,7 @@ async fn an_eviction_ends_a_suspended_wake() {
     eventually("the PID returns", async || process_count(&vm).await == idle).await;
     WAKE.add_permits(1);
     assert_eq!(grain.call(()).await, Ok(()));
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }
 
 /// While one grain's store loads it, other grains of every directory and slot shard start.

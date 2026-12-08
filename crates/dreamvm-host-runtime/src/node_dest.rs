@@ -252,6 +252,14 @@ impl From<DestError> for SendError {
 /// Only a `&str` can fail: a registered name longer than an atom allows is
 /// refused with [`NodeDestError::InvalidName`], which `Node`'s send, cast and
 /// call return as their `Destination` error.
+///
+/// Implemented for `ProcessHandle`, `Atom`, `&str`, `Pid`,
+/// `(Atom, NodeName)`, and `NodeDest`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a process destination",
+    label = "not a valid process destination",
+    note = "use a `ProcessHandle`, `Atom` (registered name), `&str`, `Pid`, `(Atom, NodeName)`, or `NodeDest`"
+)]
 pub trait IntoNodeDest {
     /// The destination.
     ///

@@ -318,6 +318,7 @@ mod tests {
                     ref module,
                     ref function,
                     arity: 0,
+                    ..
                 }) if module == "arith" && function == "missing_export_fn"
             ),
             "loaded module with absent export must preserve EvalError::Undef, got {missing_export:?}"
@@ -363,6 +364,7 @@ mod tests {
                     ref module,
                     ref function,
                     arity: 0,
+                    ..
                 }) if module == "on_load_fail" && function == "answer"
             ),
             "module on code path whose -on_load failed must preserve EvalError::Undef, got {err:?}"

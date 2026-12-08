@@ -184,7 +184,8 @@ impl fmt::Display for CoreDecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WrongType { expected, actual } => {
-                write!(f, "expected {expected}, got {actual}")
+                write!(f, "expected {expected}, got {actual}")?;
+                write_wrong_type_hint(f, expected, actual)
             }
             Self::MissingField { field } => write!(f, "missing map field `{field}`"),
             Self::DuplicateField { field } => write!(f, "duplicate map field `{field}`"),
@@ -197,6 +198,30 @@ impl fmt::Display for CoreDecodeError {
             }
         }
     }
+}
+
+fn write_wrong_type_hint(f: &mut fmt::Formatter<'_>, expected: &str, actual: &str) -> fmt::Result {
+    let exp_lower = expected.to_ascii_lowercase();
+    let act_lower = actual.to_ascii_lowercase();
+    let is_string_target = exp_lower.contains("binary") || exp_lower.contains("utf-8");
+    let got_list = act_lower.contains("list");
+    if is_string_target && got_list {
+        f.write_str(
+            " (in Erlang, double-quoted \"hi\" is a charlist [code points] while \
+             <<\"hi\">> is a binary; in Elixir, ~c\"hi\" is a charlist and \"hi\" \
+             is a binary; decode byte lists as ByteList or Unicode charlists as Vec<u32>)",
+        )?;
+    }
+    let exp_atom = exp_lower.contains("atom");
+    let act_binary = act_lower.contains("binary");
+    let exp_binary = exp_lower.contains("binary");
+    let act_atom = act_lower.contains("atom");
+    if exp_atom && act_binary {
+        f.write_str(" (expected atom like :ok, got binary <<\"ok\">>)")?;
+    } else if exp_binary && act_atom {
+        f.write_str(" (expected binary <<\"ok\">>, got atom like :ok)")?;
+    }
+    Ok(())
 }
 
 impl std::error::Error for CoreDecodeError {
@@ -2691,6 +2716,17 @@ pub fn encode_to_detached_slab<T: BeamEncode>(
 // ---------------------------------------------------------------------------
 
 /// Direct zero-AST encoder writing a Rust value into any [`TermSink`].
+///
+/// Derive with `#[derive(Encode)]` from `dreamvm::codec` or `dreamvm-nif`.
+/// Primitive types (`bool`, `i64`, `String`, `Bytes`, `Atom`, `Pid`, ...),
+/// `Vec<T>`, `Option<T>`, tuples, and `Result<T, E>` already implement this.
+/// `Vec<u8>` encodes as a BEAM list of bytes; use [`Bytes`] for a binary.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `BeamEncode` (DREAM term encoder)",
+    label = "this type cannot be encoded as a BEAM term",
+    note = "add `#[derive(Encode)]` to your type, or use a built-in encodable type",
+    note = "`Vec<u8>` encodes as a BEAM list; use `dreamvm::codec::Bytes` for a binary"
+)]
 pub trait BeamEncode {
     /// Write `self` directly into `sink`, returning its root [`RawWord`].
     ///
@@ -2706,6 +2742,13 @@ pub trait BeamEncode {
 /// inline and shifted binaries pin bytes into [`TurnByteScratch`], which
 /// allocates pages on first use. Implementations whose Rust output owns
 /// memory (`String`, `Vec<T>`, `BigInt`, `OwnedTerm`) allocate that output.
+///
+/// Derive with `#[derive(Decode)]` from `dreamvm::codec` or `dreamvm-nif`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `BeamDecode` (DREAM term decoder)",
+    label = "this type cannot be decoded from a BEAM term",
+    note = "add `#[derive(Decode)]` to your type, or use a built-in decodable type"
+)]
 pub trait BeamDecode<'a>: Sized {
     /// Decode `Self` from `word` inside `dec`.
     ///

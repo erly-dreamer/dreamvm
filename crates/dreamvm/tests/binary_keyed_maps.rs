@@ -88,7 +88,7 @@ fn facade_binary_keyed_struct_and_map_view_in_running_vm() {
     assert_eq!(host, "localhost");
     assert_eq!(port, 8080);
 
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
 }
 
 #[test]
@@ -110,5 +110,5 @@ fn facade_binary_keyed_enum_with_atom_override_in_running_vm() {
         assert_eq!(decoded, ev);
     }
 
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
 }

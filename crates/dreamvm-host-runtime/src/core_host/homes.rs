@@ -514,6 +514,7 @@ pub enum CoreBootError {
 
 /// Outcome of [`CoreVm::stop`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
 pub enum CoreShutdownOutcome {
     /// All live actors finished within the shutdown drain timeout.
     Drained,
@@ -7795,6 +7796,7 @@ impl CoreNode {
                 module: module.to_owned(),
                 function: function.to_owned(),
                 arity: det_args.len() as u32,
+                hint: None,
             });
         }
         if Instant::now() >= deadline {
@@ -7814,6 +7816,7 @@ impl CoreNode {
                         module: module.to_owned(),
                         function: function.to_owned(),
                         arity: det_args.len() as u32,
+                        hint: None,
                     });
                 }
                 return Err(self.inner.raise_completed(done));
@@ -7960,6 +7963,7 @@ impl CoreNode {
                     module: module.to_owned(),
                     function: function.to_owned(),
                     arity: args.len() as u32,
+                    hint: None,
                 }));
             };
             let phase_turns = total_turns();
@@ -7979,6 +7983,7 @@ impl CoreNode {
                     module: module.to_owned(),
                     function: function.to_owned(),
                     arity: args.len() as u32,
+                    hint: None,
                 }));
             }
         }
@@ -7996,6 +8001,7 @@ impl CoreNode {
                 module: module.to_owned(),
                 function: function.to_owned(),
                 arity: args.len() as u32,
+                hint: None,
             }));
         }
         Err(BoundedEvalError::Eval(self.inner.raise_completed(done)))

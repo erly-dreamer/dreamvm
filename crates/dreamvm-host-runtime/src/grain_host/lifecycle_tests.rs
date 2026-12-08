@@ -815,7 +815,7 @@ late() ->
             .expect("late");
         assert!(!late, "the drain's answer arrived after its timeout");
         for vm in vms {
-            vm.stop().await.expect("stop");
+            let _ = vm.stop().await.expect("stop");
         }
     }
 }

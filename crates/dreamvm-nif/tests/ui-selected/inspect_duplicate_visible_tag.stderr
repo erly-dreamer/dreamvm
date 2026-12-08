@@ -1,0 +1,5 @@
+error: duplicate Inspect tag "running": variant `Running` and `Active` both produce the same visible tag; use `#[inspect(rename = "...")]` on one or `#[inspect(redact)]` to hide it
+ --> tests/ui-selected/inspect_duplicate_visible_tag.rs:7:5
+  |
+7 |     Active,
+  |     ^^^^^^

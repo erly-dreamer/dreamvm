@@ -96,35 +96,6 @@ impl std::fmt::Display for BeamException {
 
 impl std::error::Error for BeamException {}
 
-/// Shape mismatch error returned by `EtfTerm` and raw term-conversion helpers
-/// when a BEAM term does not match the expected value type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConvError {
-    expected: &'static str,
-    observed: &'static str,
-}
-
-impl ConvError {
-    /// Construct a shape mismatch error.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn wrong_type(expected: &'static str, observed: &'static str) -> Self {
-        Self { expected, observed }
-    }
-}
-
-impl std::fmt::Display for ConvError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "expected {}, observed {}",
-            self.expected, self.observed
-        )
-    }
-}
-
-impl std::error::Error for ConvError {}
-
 /// Owned byte buffer encoded as a BEAM binary (`<<...>>`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Bytes(pub(crate) Vec<u8>);
@@ -327,6 +298,13 @@ impl std::borrow::Borrow<[u8]> for ByteList {
 }
 
 /// Associates a typed synchronous `$gen_call` request with its reply type.
+///
+/// Derive with `#[derive(Request)]` and `#[reply(ReplyType)]`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `Request`",
+    label = "this type is not a typed request",
+    note = "add `#[derive(Request)]` and `#[reply(YourReplyType)]` to your request struct"
+)]
 pub trait Request: crate::core_codec::BeamEncode {
     /// Reply value returned to callers for this request.
     type Reply: crate::core_codec::BeamEncode + for<'a> crate::core_codec::BeamDecode<'a>;

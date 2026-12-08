@@ -343,6 +343,7 @@ impl From<ImportError> for BifCallError {
                 module,
                 function,
                 arity,
+                hint: None,
             }),
             ImportError::Timeout => Self::from(EvalError::Timeout),
             ImportError::Unavailable => Self::from(EvalError::Unavailable),
@@ -785,6 +786,16 @@ where
 
 /// Tier-2 autoref return lowering for any `R: BeamEncode` (including `Result<T, DomainErr>`
 /// encoded as `{ok, T} | {error, DomainErr}`).
+///
+/// `Result<T, E>` where `E: Encode` encodes as `{ok, T}` or `{error, E}`.
+/// `Result<T, BifErr>` or `Result<T, BifCallError>` raises a BEAM exception instead.
+/// Changing `.map_err(...)` between these changes the BEAM contract.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be returned from a reentrant `#[bif(typed)]` function",
+    label = "this return type is not encodable as a BEAM term",
+    note = "the return type must implement `Encode` (add `#[derive(Encode)]`)",
+    note = "`Result<T, E: Encode>` returns `{{ok, T}} | {{error, E}}`; `Result<T, BifErr>` raises a BEAM exception"
+)]
 #[doc(hidden)]
 pub trait ReentrantLowerEncode {
     /// Lowers a single-use `TypedBifOut<R>` into an [`AsyncFunOutcome`].
@@ -2362,6 +2373,7 @@ impl ReentrantBifHost {
                 module: "erlang".to_owned(),
                 function: "send".to_owned(),
                 arity: 2,
+                hint: None,
             }))
         }
     }
@@ -2378,6 +2390,7 @@ impl ReentrantBifHost {
                 module: "erlang".to_owned(),
                 function: function.to_owned(),
                 arity,
+                hint: None,
             }))
         }
     }
@@ -3512,6 +3525,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                                 module: "erlang".to_owned(),
                                 function: "get".to_owned(),
                                 arity: 1,
+                                hint: None,
                             }))
                         }
                         _ => Err(BifCallError::Cancelled),
@@ -3607,6 +3621,7 @@ impl<'inv> BifAsyncCtx<'inv> {
                                 module: "erlang".to_owned(),
                                 function: "put".to_owned(),
                                 arity: 2,
+                                hint: None,
                             }))
                         }
                         _ => Err(BifCallError::Cancelled),
@@ -3915,6 +3930,7 @@ impl<'inv> BifFiberCtx<'inv> {
                         module,
                         function,
                         arity,
+                        hint: None,
                     })),
                     Some(FiberResume::ApplyResult(Err(FiberApplyError::BeamUnavailable))) => {
                         Err(BifCallError::from(EvalError::Unavailable))
@@ -4595,6 +4611,7 @@ impl<'inv> BifFiberCtx<'inv> {
                     module: "erlang".to_owned(),
                     function: "get".to_owned(),
                     arity: 1,
+                    hint: None,
                 })),
                 _ => Err(BifCallError::Cancelled),
             };
@@ -4673,6 +4690,7 @@ impl<'inv> BifFiberCtx<'inv> {
                     module: "erlang".to_owned(),
                     function: "put".to_owned(),
                     arity: 2,
+                    hint: None,
                 })),
                 _ => Err(BifCallError::Cancelled),
             };
@@ -4817,6 +4835,7 @@ impl FiberProcessImportHost for BifFiberCtx<'_> {
                     module,
                     function,
                     arity,
+                    ..
                 } => Err(ImportError::Undef {
                     module,
                     function,
@@ -5719,6 +5738,7 @@ mod tests {
                     module: "m".into(),
                     function: "f".into(),
                     arity: 1,
+                    hint: None,
                 }),
                 ATOM_ERROR,
                 "undef",

@@ -133,6 +133,6 @@ fn native_functions_read_their_own_vms_extensions() {
         .expect("point");
     assert_eq!(map, BTreeMap::from([(atom("y"), 1), (atom("x"), 2)]));
     for (vm, _) in vms {
-        vm.stop_blocking();
+        let _ = vm.stop_blocking();
     }
 }

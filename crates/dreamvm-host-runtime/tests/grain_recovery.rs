@@ -5139,7 +5139,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
                 .expect("write"),
             1
         );
-        newer.stop().await.expect("stop vm");
+        let _ = newer.stop().await.expect("stop vm");
 
         let older = Vm::start(VmConfig::new().native_only())
             .await
@@ -5175,7 +5175,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
                 tokio::task::yield_now().await;
             }
         }
-        older.stop().await.expect("stop vm");
+        let _ = older.stop().await.expect("stop vm");
 
         // Exercise the same concurrent wake failure against an in-memory store so the spawned
         // actor fails synchronously before its first `.await` and races `claim.publish`.
@@ -5196,7 +5196,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
                 .expect("write"),
             1
         );
-        newer_mem.stop().await.expect("stop vm");
+        let _ = newer_mem.stop().await.expect("stop vm");
 
         let older_mem = Vm::start(VmConfig::new().native_only())
             .await
@@ -5232,7 +5232,7 @@ async fn every_call_to_a_grain_that_cannot_wake_gets_the_reason() {
                 tokio::task::yield_now().await;
             }
         }
-        older_mem.stop().await.expect("stop vm");
+        let _ = older_mem.stop().await.expect("stop vm");
     })
     .await
     .expect("every_call_to_a_grain_that_cannot_wake_gets_the_reason timed out");
@@ -5324,7 +5324,7 @@ async fn async_grain_recovers_after_transient_wake_failure() {
         assert_eq!(vm.node().grain_info().active_grains, 1);
         assert_eq!(grain2.call(7).await.expect("recover after store fault"), 17);
         assert_eq!(vm.node().grain_info().active_grains, 2);
-        vm.stop().await.expect("stop vm");
+        let _ = vm.stop().await.expect("stop vm");
     })
     .await
     .expect("async_grain_recovers_after_transient_wake_failure timed out");
@@ -5433,7 +5433,7 @@ async fn async_and_blocking_resolvers_surface_wake_error_across_transient_failur
             }
             assert!(saw_wake_err, "round {round} must observe the wake error");
         }
-        vm.stop().await.expect("stop vm");
+        let _ = vm.stop().await.expect("stop vm");
     })
     .await
     .expect("async_and_blocking_resolvers_surface_wake_error_across_transient_failure timed out");
@@ -5604,8 +5604,8 @@ async fn handoff_forwarded_calls_surface_destination_wake_error() {
             "forwarded calls must not have executed locally on n1"
         );
 
-        vm1.stop().await.expect("stop vm1");
-        vm2.stop().await.expect("stop vm2");
+        let _ = vm1.stop().await.expect("stop vm1");
+        let _ = vm2.stop().await.expect("stop vm2");
         drop(epmd_lease);
     })
     .await

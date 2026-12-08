@@ -489,7 +489,6 @@ impl NamedVm {
     /// # Panics
     ///
     /// Panics when called from inside a Tokio runtime; use [`Self::stop`] there.
-    #[must_use]
     pub fn stop_blocking(self) -> ShutdownOutcome {
         if let Some(parts) = self.vm.core().distribution_parts() {
             let _ = parts.tokio.block_on(self.hooks.finish_shutdown());
@@ -1015,6 +1014,7 @@ impl VmCluster {
 
     /// Stops every member, then the cluster's EPMD, and reports each member's
     /// shutdown outcome in declaration order.
+    #[must_use = "the shutdown outcome reports whether each member drained, timed out, or halted"]
     pub async fn stop(self) -> Vec<(NodeName, Result<ShutdownOutcome, ShutdownError>)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
         for member in self.members {

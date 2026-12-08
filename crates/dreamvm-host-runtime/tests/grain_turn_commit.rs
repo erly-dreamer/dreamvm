@@ -1796,5 +1796,5 @@ async fn a_branch_starts_from_a_fence_read_in_its_own_partition() {
     let branches = store.list_branches(&key).expect("branches");
     let origins: Vec<u64> = branches.iter().map(|branch| branch.origin_epoch).collect();
     assert_eq!(origins, [9]);
-    vm.stop().await.expect("stop");
+    let _ = vm.stop().await.expect("stop");
 }

@@ -10936,7 +10936,7 @@ kill_worker() ->
         });
         let shutdown = tokio::time::timeout(hang, shutdown).await;
         shutdown.expect("no hang").expect("no overflow");
-        vm.stop().await.expect("stop");
+        let _ = vm.stop().await.expect("stop");
     }
 
     /// A worker whose process died leaves its pool, so the pool never hands it out again.

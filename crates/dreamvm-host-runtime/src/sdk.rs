@@ -441,7 +441,10 @@ pub enum RegisteredNameOwner {
 #[derive(Debug, thiserror::Error)]
 pub enum EvalError {
     /// Runtime was built or booted without `.beam` execution.
-    #[error("BEAM execution engine is unavailable")]
+    #[error(
+        "BEAM execution engine is unavailable (enable the `beam-core` Cargo feature, \
+         or use `VmConfig::with_beam()` instead of `native_only()`)"
+    )]
     Unavailable,
     /// Target VM has stopped.
     #[error("VM is stopped")]
@@ -465,7 +468,7 @@ pub enum EvalError {
         source: erly_symbols::AtomError,
     },
     /// Target `M:F/A` is not exported.
-    #[error("undef: {module}:{function}/{arity}")]
+    #[error("undef: {module}:{function}/{arity}{}", hint.as_deref().map(|h| format!(" ({h})")).unwrap_or_default())]
     Undef {
         /// Module name.
         module: String,
@@ -473,6 +476,8 @@ pub enum EvalError {
         function: String,
         /// Arity.
         arity: u32,
+        /// Diagnostic suggestion (available arities, Elixir prefix, etc.).
+        hint: Option<String>,
     },
     /// The arguments did not match the arity of the requested `Mfa` (checked
     /// before encoding arguments).
@@ -608,6 +613,16 @@ mod private_home {
 }
 
 /// Sealed marker trait implemented by [`home`] variants.
+///
+/// Three homes are available: `home::AsyncTask` (Tokio task),
+/// `home::Thread` (bounded OS thread), and `home::Fiber` (VM fiber,
+/// with the `fiber` feature). Most code infers the home from the spec
+/// constructor (`ProcessSpec::async_task`, `thread`, or `fiber`).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a valid DREAM process home",
+    label = "not a process home type",
+    note = "use `ProcessSpec::async_task(...)`, `ProcessSpec::thread(...)`, or `ProcessSpec::fiber(...)` to create a process"
+)]
 pub trait ProcessHome: private_home::Sealed + Send + 'static {}
 impl ProcessHome for home::AsyncTask {}
 impl ProcessHome for home::Thread {}
@@ -11757,6 +11772,15 @@ pub struct TupleEvalArgs;
 /// Implemented for homogeneous slices/arrays/vectors of any [`BeamEncode`] type (`&[T]`,
 /// `&[T; N]`, `[T; N]`, `Vec<T>`, `&Vec<T>`) as well as heterogeneous tuples (`()`, `(T0,)`,
 /// ..., up to 16-tuples).
+///
+/// `()` passes zero arguments, `(value,)` passes one argument (note the
+/// trailing comma), `((x, y),)` passes one BEAM tuple, `(items,)` passes
+/// one BEAM list, and `&[OwnedTerm]` passes a dynamic mixed argument list.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as BEAM eval arguments",
+    label = "not a valid eval argument list",
+    note = "`()` = 0 args, `(value,)` = 1 arg (note trailing comma), `((x, y),)` = 1 tuple arg, `&[OwnedTerm]` = dynamic args"
+)]
 pub trait EvalArgs<Marker: ?Sized = Self> {
     /// Number of arguments supplied by this value.
     fn arity(&self) -> usize;

@@ -35,7 +35,7 @@ fn eval_errors_follow_the_raised_exception() {
     // Only a missing evaluated function is Undef; an undef deeper down is a raise.
     let missing = node.eval_blocking::<OwnedTerm, OwnedTerm>("no_such_mod", "f", &[], TIMEOUT);
     assert!(
-        matches!(&missing, Err(EvalError::Undef { module, function, arity: 0 })
+        matches!(&missing, Err(EvalError::Undef { module, function, arity: 0, .. })
             if module == "no_such_mod" && function == "f"),
         "{missing:?}"
     );
@@ -630,7 +630,7 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
         TIMEOUT,
     );
     assert!(
-        matches!(&eval_missing, Err(EvalError::Undef { module, function, arity: 0 })
+        matches!(&eval_missing, Err(EvalError::Undef { module, function, arity: 0, .. })
             if module == "dream_missing_bt1_mod" && function == "missing"),
         "missing target with backtrace_depth = 1 in eval_blocking must report Undef, got {eval_missing:?}"
     );
@@ -644,7 +644,7 @@ fn spoofed_undef_stacktrace_and_backtrace_depth_one_classify_accurately() {
         },
     );
     assert!(
-        matches!(&bounded_missing, Err(BoundedEvalError::Eval(EvalError::Undef { module, function, arity: 0 }))
+        matches!(&bounded_missing, Err(BoundedEvalError::Eval(EvalError::Undef { module, function, arity: 0, .. }))
             if module == "dream_missing_bt1_mod" && function == "missing"),
         "missing target with backtrace_depth = 1 in eval_bounded_blocking must report Undef, got {bounded_missing:?}"
     );

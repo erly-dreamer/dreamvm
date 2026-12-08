@@ -1,113 +1,13 @@
-error[E0521]: borrowed data escapes outside of function
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  | |
-  | `__env` is only valid in the function body
-  | `__env` escapes the function body here
-  | lifetime `'ctx` defined here
-  | argument requires that `'ctx` must outlive `'static`
-  |
-note: `'static` lifetime requirement from `__dreamvm_assert_reentrant_arg` introduced here
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ lifetime requirement introduced here
-  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0521]: borrowed data escapes outside of function
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  | |
-  | `__env` is only valid in the function body
-  | `__env` escapes the function body here
-  | lifetime `'call` defined here
-  | argument requires that `'call` must outlive `'static`
-  |
-note: `'static` lifetime requirement from `__dreamvm_assert_reentrant_arg` introduced here
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ lifetime requirement introduced here
-  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0521]: borrowed data escapes outside of function
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  | |
-  | `__env` is only valid in the function body
-  | `__env` escapes the function body here
-  | lifetime `'vm` defined here
-  | argument requires that `'vm` must outlive `'static`
-  |
-note: `'static` lifetime requirement from `__dreamvm_assert_reentrant_arg` introduced here
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ lifetime requirement introduced here
-  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0521]: borrowed data escapes outside of function
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | -^^^^^^^^^^^^^^^^^^^^^^^^^^
-  | |
-  | `__env` is only valid in the function body
-  | `__env` escapes the function body here
-  | let's call the lifetime of this reference `'1`
-  | argument requires that `'1` must outlive `'static`
-  |
-note: `'static` lifetime requirement from `__dreamvm_assert_reentrant_arg` introduced here
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ lifetime requirement introduced here
-  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: implementation of `BeamDecode` is not general enough
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ implementation of `BeamDecode` is not general enough
-  |
-  = note: `BeamDecode<'0>` would have to be implemented for the type `&str`, for any lifetime `'0`...
-  = note: ...but `BeamDecode<'1>` is actually implemented for the type `&'1 str`, for some specific lifetime `'1`
-  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0716]: temporary value dropped while borrowed
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^-
-  | |                         |
-  | |                         temporary value is freed at the end of this statement
-  | creates a temporary value which is freed while still in use
-  | argument requires that borrow lasts for `'static`
-  |
-note: requirements that the value outlives `'static` introduced here
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:3:1
-  |
-3 | #[bif(module = "m", typed)]
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
- ::: $WORKSPACE/crates/dreamvm-host-runtime/src/reentrant_bif.rs
-  |
-  | pub fn decode_reentrant_arg_caught<'a, 'turn, T: BeamDecode<'a>>(
-  |                                                  ^^^^^^^^^^^^^^
-  = note: this error originates in the attribute macro `bif` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error: one or more lifetime errors were found in this item
- --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:4:14
+error: reentrant #[bif(typed)] callbacks cannot borrow `&str` or `&[u8]` from the caller's heap; use `String` or `dreamvm::codec::Bytes` instead
+ --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:4:45
   |
 4 | pub async fn f(cx: &mut BifAsyncCtx<'_>, s: &str) -> u64 {
-  |              ^
+  |                                             ^^^^
+
+warning: unused import: `BifAsyncCtx`
+ --> tests/ui/reentrant_bif/fail_borrowed_str_arg.rs:1:20
   |
-  = help: replace `'ctx` with `'static`
-  = help: replace `'call` with `'static`
-  = help: replace `'vm` with `'static`
+1 | use dreamvm::bif::{BifAsyncCtx, bif};
+  |                    ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

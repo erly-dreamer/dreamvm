@@ -37,8 +37,8 @@ macro_rules! mfa {
         let __arity: u32 = $arity;
         ::core::assert!(__arity <= 255, "BEAM MFA arity must be in 0..=255");
         $crate::__Mfa::new(
-            $crate::Atom::known($module),
-            $crate::Atom::known($function),
+            $crate::Atom::from_static($module),
+            $crate::Atom::from_static($function),
             __arity,
         )
     }};

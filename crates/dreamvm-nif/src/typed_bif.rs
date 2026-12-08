@@ -92,6 +92,16 @@ pub fn decode_typed_bif_arg<'a, 'turn, T: BeamDecode<'a>>(
 /// Error types that raise a BEAM BIF exception (`BifErr`) when returned inside `Result<T, E>`
 /// from a `#[bif(typed)]` function (as opposed to domain `BeamEncode` errors, which encode
 /// as `{error, E}`).
+///
+/// `Result<T, BifErr>` and `Result<T, BifCallError>` raise a BEAM exception.
+/// `Result<T, E>` where `E: Encode` returns `{ok, T}` or `{error, E}` instead.
+/// Changing `.map_err(...)` between these changes the BEAM contract.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `TypedBifRaiseError`",
+    label = "this error type does not raise a BEAM exception",
+    note = "use `BifErr` or `BifCallError` to raise a BEAM exception from #[bif(typed)]",
+    note = "`Result<T, E>` where `E: Encode` returns `{{ok, T}} | {{error, E}}` instead of raising; `.map_err(...)` changes which BEAM contract applies"
+)]
 pub trait TypedBifRaiseError {
     /// Map `self` to a fast `BifErr` sentinel code.
     fn into_bif_err(self) -> BifErr;
@@ -173,6 +183,16 @@ where
 
 /// Priority-2 return lowering for any `R: BeamEncode` (including `Result<T, DomainErr>`
 /// where `DomainErr: BeamEncode`, which encodes as `{ok, T} | {error, DomainErr}`).
+///
+/// `Result<T, E>` where `E: Encode` encodes as `{ok, T}` or `{error, E}`.
+/// `Result<T, BifErr>` or `Result<T, BifCallError>` raises a BEAM exception instead.
+/// Changing `.map_err(...)` between these changes the BEAM contract.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be returned from a `#[bif(typed)]` function",
+    label = "this return type is not encodable as a BEAM term",
+    note = "the return type must implement `Encode` (add `#[derive(Encode)]`)",
+    note = "`Result<T, E: Encode>` returns `{{ok, T}} | {{error, E}}`; `Result<T, BifErr>` raises a BEAM exception"
+)]
 #[doc(hidden)]
 pub trait TypedBifEncodeReturn<'call> {
     /// Encode `self` onto `env.ctx` and return `BifRet<'call>`.

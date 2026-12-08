@@ -1186,6 +1186,13 @@ fn classify_reentrant_callback(
             };
             return Err(syn::Error::new_spanned(&pat_ty.ty, msg));
         }
+        if idx > 0 && type_contains_borrowed_str_or_bytes(&pat_ty.ty) {
+            return Err(syn::Error::new_spanned(
+                &pat_ty.ty,
+                "reentrant #[bif(typed)] callbacks cannot borrow `&str` or `&[u8]` from the \
+                 caller's heap; use `String` or `dreamvm::codec::Bytes` instead",
+            ));
+        }
     }
     // Parameter 0 is verified at type-check time (not syntactically) so type
     // aliases for `BifAsyncCtx` / `BifFiberCtx` / `BifThreadCtx` work cleanly.

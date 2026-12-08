@@ -72,5 +72,5 @@ fn schema_maps_leave_the_function_as_ordinary_maps() {
     }
     assert!(swap(point(&[("x", 1)])).is_err());
     assert!(swap(point(&[("x", 1), ("y", 2), ("z", 3)])).is_err());
-    vm.stop_blocking();
+    let _ = vm.stop_blocking();
 }

@@ -248,6 +248,6 @@ async fn rust_processes_link_monitor_and_exit_across_nodes() {
     assert_eq!(seen, expected);
 
     for (_name, outcome) in cluster.stop().await {
-        outcome.expect("member stops");
+        let _ = outcome.expect("member stops");
     }
 }

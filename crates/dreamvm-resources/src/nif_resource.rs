@@ -22,6 +22,11 @@ pub type DevInnerReborrowFn<T> =
 /// `static AtomicUsize` from [`live_count`](Self::live_count) and an
 /// `inventory::submit!` of a [`ResourceTypeInfo`] so the type appears in
 /// `dreamvm:resource_info/0` even with zero live instances.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` does not implement `NifResource`",
+    label = "not a DREAM resource type",
+    note = "add `#[resource(name = \"my_resource\")]` or `#[derive(Resource)]` to your type"
+)]
 pub trait NifResource: Send + Sync + 'static {
     /// The label `dreamvm:resource_info` reports this type under (an Erlang
     /// atom). More than one linked Rust type may use a label; their counts are

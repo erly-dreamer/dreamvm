@@ -3829,6 +3829,7 @@ pub(crate) fn dev_leaf_send_sync<M: BeamEncode>(
             module: "erlang".to_owned(),
             function: "send".to_owned(),
             arity: 2,
+            hint: None,
         })),
         Some(DevStatus::SystemLimit | DevStatus::OutOfMemory) => Err(BifCallError::from(
             SendError::Encode(CoreEncodeError::SystemLimit),
@@ -3865,6 +3866,7 @@ pub(crate) fn map_call_resume<Reply: for<'de> BeamDecode<'de>>(
                 module: "erlang".to_owned(),
                 function: "send".to_owned(),
                 arity: 2,
+                hint: None,
             })),
             CALL_DOWN_FOREIGN => match foreign_pid {
                 Some(pid) => Err(BifCallError::from(CallError::Destination(
@@ -5305,6 +5307,7 @@ impl DevLeafThreadBridge {
                                 module: "erlang".to_owned(),
                                 function: "send".to_owned(),
                                 arity: 2,
+                                hint: None,
                             }))
                         }
                         Some(DevStatus::Cancelled) => Err(BifCallError::Cancelled),
@@ -5361,6 +5364,7 @@ impl DevLeafThreadBridge {
                                 module: "erlang".to_owned(),
                                 function: "get".to_owned(),
                                 arity: 1,
+                                hint: None,
                             }))
                         }
                         Some(DevStatus::Cancelled) => Err(BifCallError::Cancelled),
@@ -5405,6 +5409,7 @@ impl DevLeafThreadBridge {
                                 module: "erlang".to_owned(),
                                 function: "put".to_owned(),
                                 arity: 2,
+                                hint: None,
                             }))
                         }
                         Some(DevStatus::Cancelled) => Err(BifCallError::Cancelled),

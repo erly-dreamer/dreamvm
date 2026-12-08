@@ -276,7 +276,7 @@ impl Project {
     /// `[rust] manifest`, or `Cargo.toml` beside `dreamvm.toml`.
     pub(crate) fn rust_manifest(&self) -> Option<PathBuf> {
         match &self.config().rust_manifest {
-            Some(manifest) => Some(self.path(manifest)),
+            Some(manifest) => Some(self.path(manifest)).filter(|path| path.is_file()),
             None => Some(self.dir.join("Cargo.toml")).filter(|path| path.is_file()),
         }
     }

@@ -195,7 +195,7 @@ impl Pair {
             }
         }
         for vm in self.vms {
-            vm.stop().await.expect("stop");
+            let _ = vm.stop().await.expect("stop");
         }
     }
 }
@@ -1382,7 +1382,7 @@ async fn a_volatile_grain_opens_only_once_its_source_has_left() {
     .await;
     assert!(!source.runs(), "its source still runs");
 
-    source_vm.stop().await.expect("stop the source");
+    let _ = source_vm.stop().await.expect("stop the source");
     until("opened", || source.runs()).await;
     drop(source);
     pair.stop().await;

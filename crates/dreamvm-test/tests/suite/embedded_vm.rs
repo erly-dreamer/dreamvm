@@ -100,7 +100,7 @@ fn calling_an_unloaded_module_is_a_typed_error() {
     assert!(
         matches!(
             &err,
-            TestVmError::Eval(EvalError::Undef { module, function, arity: 0 })
+            TestVmError::Eval(EvalError::Undef { module, function, arity: 0, .. })
                 if module == "no_such_module_xyz" && function == "go"
         ),
         "expected a typed undef, got {err:?}"

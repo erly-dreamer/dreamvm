@@ -1118,6 +1118,8 @@ pub struct RedactedTomlError {
     pub kind: TomlErrorClass,
     /// Schema key at the location, when it is one `dreamvm.toml` defines.
     pub classified_field: Option<&'static str>,
+    /// For unknown fields: the closest schema key within edit distance 3.
+    pub did_you_mean: Option<&'static str>,
 }
 
 /// Schema keys a TOML diagnostic may name, with their accepted values when a
@@ -1212,19 +1214,24 @@ const DIAGNOSTIC_FIELDS: &[(&str, Option<&str>)] = &[
 impl RedactedTomlError {
     fn new(src: &str, error: &toml::de::Error) -> Self {
         let start = error.span().map_or(0, |span| span.start).min(src.len());
-        // A span always starts on a character boundary; fall back to the line
-        // rather than trusting that for a diagnostic.
         let before = src.get(..start).unwrap_or("");
         let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        let kind = Self::classify(src, error.message());
+        let classified_field =
+            Self::schema_field(&before[line_start..], src.get(start..).unwrap_or(""));
+        let did_you_mean =
+            if matches!(kind, TomlErrorClass::UnknownField) && classified_field.is_none() {
+                Self::closest_schema_key(&before[line_start..], src.get(start..).unwrap_or(""))
+            } else {
+                None
+            };
         Self {
             path: None,
             line: before.matches('\n').count() + 1,
             col: before[line_start..].chars().count() + 1,
-            kind: Self::classify(src, error.message()),
-            classified_field: Self::schema_field(
-                &before[line_start..],
-                src.get(start..).unwrap_or(""),
-            ),
+            kind,
+            classified_field,
+            did_you_mean,
         }
     }
 
@@ -1275,6 +1282,44 @@ impl RedactedTomlError {
             .map(|(name, _)| *name)
             .find(|name| *name == word)
     }
+
+    fn closest_schema_key(before: &str, after: &str) -> Option<&'static str> {
+        let is_key = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let word = match before.trim_end().strip_suffix('=') {
+            Some(key) => {
+                let key = key.trim_end();
+                &key[key.trim_end_matches(is_key).len()..]
+            }
+            None => &after[..after.find(|c| !is_key(c)).unwrap_or(after.len())],
+        };
+        if word.is_empty() {
+            return None;
+        }
+        let mut best: Option<(&str, usize)> = None;
+        for &(name, _) in DIAGNOSTIC_FIELDS {
+            let d = edit_distance(word, name);
+            if d <= 3 && best.as_ref().is_none_or(|&(_, prev)| d < prev) {
+                best = Some((name, d));
+            }
+        }
+        best.map(|(name, _)| name)
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j] + cost).min(curr[j] + 1).min(prev[j + 1] + 1);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 impl fmt::Display for RedactedTomlError {
@@ -1294,6 +1339,9 @@ impl fmt::Display for RedactedTomlError {
         })?;
         if let Some(field) = self.classified_field {
             write!(f, " at `{field}`")?;
+        }
+        if let Some(suggestion) = self.did_you_mean {
+            write!(f, " (did you mean `{suggestion}`?)")?;
         }
         let accepted = self.classified_field.and_then(|field| {
             DIAGNOSTIC_FIELDS
