@@ -1,89 +1,75 @@
 # Profiling on DREAM
 
-DREAM runs the profiling modules included with its pinned OTP release. Most of
-the common profilers work through their ordinary Erlang or Elixir APIs.
-`fprof` supports both tracer processes and nonwrapping regular-file traces.
+To find which BEAM function a request spends time in, run an OTP profiler
+on a repeatable workload. Erlang and Elixir callers share those profilers.
+If the work crosses into Rust, Linux `perf` can sample native stacks in the
+same OS process.
 
-For logging, crash reports, runtime statistics, and tracing outside a profiler,
-see [Operator observability](observability.md) and the
-[observability guide](../../guides/observability.md).
+- [Choose a profiler](#choosing-a-profiler) and [check support](#current-support)
+- [Count calls and measure time or allocations with tprof](#tprof)
+- [Trace a call graph with fprof](#fprof) or [use a file trace](#file-traces)
+- [Trace selected live processes](#dbg-recon_trace-and-redbug)
+- [Sample native code with Linux perf](#native-os-profiling-on-linux-perf)
 
 ## Current support
 
-| Tool | Status | Notes |
-| --- | --- | --- |
-| `tprof` | Supported | Call counts and time match OTP. `:call_memory` counts every call but only totals words allocated by bytecode; see [Allocation totals](#allocation-totals-under-call_memory). |
-| `cprof` | Supported | Call-count reports are covered by an OTP differential test. |
-| `eprof` | Supported | Per-process call counts and time are covered by an OTP differential test. |
-| `fprof` with a tracer process | Supported for covered workflows | Profile expressions or scripts, expand callers, and sort by accumulated or own time; see [Report accuracy](#fprof-report-accuracy). |
-| `fprof:apply/3` and file traces | Supported for nonwrapping regular files | Use `--trace-to-file` in Mix; see [File traces](#file-traces). |
-| `dbg` with a process tracer | Supported | Session setup, patterns, and trace delivery are covered end to end. |
-| `recon_trace` and `redbug` | Runtime support available | Their process-tracer path works; the community packages are not bundled with DREAM. |
+| Tool | What you can measure |
+| --- | --- |
+| `tprof` | Call counts, execution time, and [process heap allocations](#allocation-totals-under-call_memory). |
+| `cprof` | Function call counts across processes. |
+| `eprof` | Call counts and time for selected processes. Its report covers modules visible to `code:all_loaded/0`. |
+| `fprof` | Caller and callee relationships, own time, and accumulated time using a tracer process or a nonwrapping regular file. |
+| `dbg` | Calls and messages matching a trace pattern, delivered to a tracer process. |
+| `recon_trace` and `redbug` | Live tracing through the process-tracer interface. Install these community packages with your application. |
 
-Whole-VM profilers (`eprof`, `cprof`, `tprof`) walk every loaded module,
-including DREAM's runtime support modules, which answer `module_info/0,1` like
-any compiled module.
-
-The corresponding Mix tasks use these OTP modules. Invoke them through the
-DREAM executable unless you installed the optional tool links:
+From an Elixir shell or Mix project you can call the OTP modules directly.
+Mix also wraps them in tasks. For example, run the same expression under
+each profiler to compare what its report shows.
 
 ```console
-$ dreamvm mix profile.tprof -e 'MyModule.work()'
-$ dreamvm mix profile.cprof -e 'MyModule.work()'
-$ dreamvm mix profile.eprof -e 'MyModule.work()'
+$ dreamvm mix profile.tprof -e 'MapSet.new(1..3)'
+$ dreamvm mix profile.cprof -e 'MapSet.new(1..3)'
+$ dreamvm mix profile.eprof -e 'MapSet.new(1..3)'
 ```
 
-Use `dreamvm mix help TASK` for the options provided by the Elixir version
-bundled into the active runtime profile.
+Look up options with `dreamvm mix help profile.tprof` (or the corresponding
+task name). For a worked example using scheduler wait measurements to choose
+what to profile, follow [Profiling and tuning](../../guides/observability-and-debugging/02-profiling-and-tuning.md).
 
 ## `tprof`
 
-`tprof` is the best general-purpose starting point. It can collect call counts,
-time, or memory from one interface:
+This Elixir expression profiles one function. In the pattern, `MapSet` is
+the module, `:new` is the function name, and `1` is the number of arguments.
 
 ```elixir
 :tprof.profile(
-  fn -> MyModule.work() end,
-  %{pattern: {MyModule, :_, :_}, type: :call_count}
+  fn -> Enum.each(1..5, fn _ -> MapSet.new(1..3) end) end,
+  %{pattern: {MapSet, :new, 1}, type: :call_count}
 )
 ```
 
-For `:call_count` this prints one combined table, with counts summed across
-processes, and returns
-`:ok`. Pass `report: :return` to get `{result, profile}` back instead, then
-render it with `:tprof.format(:tprof.inspect(profile))` or inspect it with
-`:tprof.inspect/3`.
+Look for five calls to `MapSet.new/1` in the combined table. Moving the
+construction outside the loop, but still inside the profiled function,
+reduces the count to one.
 
-The `:call_time` and `:call_memory` types use the same API. Counts and report
-shape are deterministic; elapsed time and allocated words naturally vary with
-the host and workload.
-
-Each row is one profiled function with its call count (`:call_count`),
-microseconds (`:call_time`), or words (`:call_memory`). A successful run
-produces one row per profiled function (with the default per-process report,
-each process gets its own table). Confirm
-that the row count and function names match the intended `pattern` before
-reading any timing or allocation total.
-
-DREAM verifies the real OTP `tprof.beam` module against the pinned reference VM
-by an OTP differential test.
+The default report prints the table and returns `:ok`. Set `report: :return`
+in the options map to receive `{result, profile}`, then render the profile
+with `:tprof.format(:tprof.inspect(profile))`. The `:call_time` and
+`:call_memory` types report microseconds and heap words, respectively, and
+group their results by process by default.
 
 ### Allocation totals under `:call_memory`
 
-The `Calls` column of a `:call_memory` profile is exact. The `Words` column
-counts only heap words allocated by Erlang or Elixir bytecode. Functions that
-build their result inside a built-in function (such as `integer_to_binary/1`,
-`binary:copy/2`, and most of `lists`, `maps`, and `sets`) report zero words on
-DREAM where OTP reports the real total.
+`Words` measures heap words allocated on the profiled process. For example,
+`lists:duplicate(4, a)` builds a list on that heap, so the call records
+allocation even when DREAM handles it in native code. Returning an existing
+atom from `persistent_term:get/1` can record a call with zero words.
 
-Zero-word entries are dropped from the report, so a profile whose
-allocation happens entirely inside built-ins comes back as an empty table
-rather than a table of zeroes. `Enum.each(1..5, &Integer.to_string/1)` is such
-a workload.
-
-Use `:call_count` or `:call_time` when you need a complete function list, and
-read `:call_memory` totals as a lower bound that covers your own code rather
-than the whole call graph.
+`tprof` omits zero-word entries from its memory report. If a function is
+missing, use `:call_count` with the same pattern to see whether it ran.
+Off-heap storage such as DREAM's process dictionary can grow without adding
+to the process heap total. For a memory incident, compare the profile with
+the node's [memory and mailbox measurements](diagnostics.md#memory-keeps-growing).
 
 ## `cprof`
 
@@ -91,14 +77,15 @@ than the whole call graph.
 
 ```elixir
 :cprof.start()
-result = MyModule.work()
+result = MapSet.new(1..3)
 :cprof.pause()
-IO.inspect(:cprof.analyse(MyModule))
+IO.inspect(:cprof.analyse(MapSet))
 :cprof.stop()
 result
 ```
 
-The differential coverage is an OTP differential test.
+Pausing the counters before printing the report keeps the reporting work
+out of the measurement. Look in the module breakdown for `new/1`.
 
 ## `eprof`
 
@@ -108,29 +95,26 @@ elapsed time:
 ```elixir
 :eprof.start()
 :eprof.start_profiling([self()])
-MyModule.work()
+MapSet.new(1..3)
 :eprof.stop_profiling()
 :eprof.analyze()
 :eprof.stop()
 ```
 
-DREAM implements the per-MFA `call_time` accounting and process-tracer behavior
-used by the OTP module. An OTP differential test runs the real module and
-compares its deterministic counts with OTP.
+The report associates each function with calls and elapsed time. Here the
+selected process is the shell process evaluating the expression. For work
+performed by a separate server, include that server's pid in the profile.
 
 ## `fprof`
 
-`fprof` can send trace events to a process or a file.
-
-The tracer-process path works. It keeps the trace stream inside the VM and can
-produce the usual call-graph analysis:
+A tracer process collects call and return events inside the VM. In an Elixir
+shell, pass the tracer to `:fprof.apply/3` so it brackets the work you want
+in the call graph.
 
 ```elixir
 {:ok, tracer} = :fprof.profile([:start])
-:ok = :fprof.trace([:start, {:tracer, tracer}, {:procs, [self()]}])
-MyModule.work()
-:ok = :fprof.trace([:stop])
-:ok = :fprof.analyse()
+:fprof.apply(fn -> MapSet.new(1..3) end, [], tracer: tracer)
+:fprof.analyse()
 ```
 
 The bundled Mix task uses a tracer process by default. This command runs
@@ -147,22 +131,18 @@ Consult the OTP `fprof` documentation for process and destination options.
 ### `fprof` report accuracy
 
 `fprof` reconstructs its call graph from call and return trace events.
-For the example above, `CNT` is 5 and the `ACC` and `OWN` values are
-nonnegative. `ACC` includes time in callees; `OWN` covers the function's own
-execution. These values are measurements of the current run, not expected
-matches for OTP's elapsed times. Complete trace-stream and callgraph parity
-remain unqualified for arbitrary workloads.
+Read `OWN` for time spent in the function itself and `ACC` for time including
+its callees. If `ACC` is large and `OWN` is small, follow the expensive child
+call. Times vary from run to run, even for the same input.
 
-Missing helper calls, incorrect counts, or mismatched returns are compatibility
-issues, including when native code implements the operation. A shorter report
-is not inherently valid. Use an independent call-count profile from `cprof`,
-`eprof`, or `tprof` with `:call_count` when investigating an unexpected report,
-and include the workload when reporting a difference.
+If a helper is missing or a call count looks wrong, profile the same workload
+with `cprof` or `tprof` in `:call_count` mode. Include the input and both
+reports when reporting a difference, especially if a call crosses into Rust.
 
 ### File traces
 
-Add `--trace-to-file` to save the trace through OTP's `trace_file_drv`
-interface before analysis:
+Pass `--trace-to-file` to have Mix collect the trace in a temporary regular
+file before analysis. Mix removes that file after generating the report.
 
 ```console
 $ dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers --trace-to-file
@@ -177,11 +157,8 @@ has completed. The report-accuracy limits above also apply to file traces.
 
 ## `dbg`, `recon_trace`, and `redbug`
 
-DREAM supports trace sessions, match specifications, and delivery to a tracer
-process. This is the VM behavior used by `dbg`, `recon_trace`, and `redbug`.
-The `dbg` path is checked by a dedicated tracer probe and the scheduler's trace
-differential tests.
-
+A trace session selects the processes, functions, and events you want to
+observe. A tracer process receives matching events as messages.
 With `running`, intermediate scheduling episodes appear as `out,in` pairs.
 Normal return and uncaught exceptions leave a final `in` event without a
 trailing `out`. The separate `exiting` flag selects exit-scheduling events.
@@ -190,7 +167,7 @@ Use session process selectors to configure processes across scheduler homes:
 
 ```erlang
 Session = trace:session_create(my_trace, self(), #{budget => {max_queue, 2000}}),
-Matched = trace:process(Session, existing, true, [call, running_ports]),
+Matched = trace:process(Session, existing, true, [call]),
 trace:function(Session, {my_module, work, 1}, true, [local]).
 ```
 
@@ -206,10 +183,11 @@ sequential trace events, and tracer ports and tracer modules, are not. Query
 `trace:info(Session, trace, dropped)` or `trace:session_info(Session)` to
 inspect the dropped count and configured queue limit.
 
-For combined BEAM scheduler, process mailbox, and tracked native heap
-sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
-the VM or `dreamvm top [--native] [--sort executing|memory|mailbox]` from the
-CLI.
+To sample scheduler queues, mailboxes, and tracked native heap usage, call
+`dreamvm:top()` in the node's Erlang shell. From the daemon host, use
+`dreamvm top --node NODE --cookie-file FILE --sort mailbox`. The
+[live inspection walkthrough](../../guides/observability-and-debugging/01-metrics-logging-and-top.md)
+shows how to compare two samples from the same worker.
 
 Bulk selectors configure processes and ports across all scheduler homes:
 
@@ -264,11 +242,9 @@ Match-specification and sequential-tracing details:
 - **`{caller}` tail-call collapse:** `{message, {caller}}` resolves to the
   nearest surviving return frame (collapsing tail calls as on OTP) and returns
   `undefined` when called directly from the process entry point.
-- **`{process_dump}` and `backtrace`:** DREAM accepts `{process_dump}` as a
-  standalone action in call and send trace patterns and discards it. Using it
-  as a value (such as `{message, {process_dump}}`) is unsupported: the event is
-  still traced as a plain match with no message. Use
-  `process_info(Pid, backtrace)` for a readable stack summary.
+- A trace match specification can include `{message, {process_dump}}` to
+  attach the traced process's stack dump to the event. In a live shell,
+  `process_info(Pid, backtrace)` retrieves a stack summary on demand.
 - **Nesting bound:** Match specifications deeper than `4,096` levels raise
   `error:system_limit`, counting nested lists, tuples, and maps throughout the
   specification (including inside `{const, Value}`; sibling elements share one
@@ -305,11 +281,6 @@ Match-specification and sequential-tracing details:
   lock-counting instrumentation are not supported (matching a non-lock-counting
   build).
 
-`recon` and `redbug` are community packages rather than OTP applications. Add
-them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
-does not fetch packages from Hex, so it verifies the underlying process-tracer
-protocol rather than those package front ends.
-
 One separate limitation remains in `recon_alloc`: DREAM does not expose OTP's
 `alloc_util` carrier accounting because Rust's allocator does not have the same
 internal model. This affects allocator reports, not `recon_trace` call tracing.
@@ -334,33 +305,29 @@ allocator capability.
 
 - Start with `tprof` when you want counts, time, or allocation data from one
   tool.
-- Use `cprof` for inexpensive call-count sampling.
+- Use `cprof` for inexpensive function call counts.
 - Use `eprof` when the set of processes being profiled is the useful boundary.
-- Use the tracer-process form of `fprof` when you need its call graph, keeping
-  the covered-workflow and complete-stream limits above in mind.
+- Use `fprof` to follow an expensive call from a caller into its callees.
 - Use `dbg`, `recon_trace`, or `redbug` for targeted live tracing rather than a
   whole-run profile.
 - Use `:timer.tc/1,2,3` for a small, explicit wall-clock measurement.
 
-Profiler timing is workload evidence, not a compatibility oracle. Compare
-stable report structure and counts in tests; treat wall time and memory totals
-as measurements from the machine that produced them.
+For a before-and-after comparison, keep the input, concurrency, and node
+settings fixed. Once you've found a costly call, repeat the workload without
+profiling to measure the effect on the request itself.
 
 ## Native OS profiling on Linux (`perf`)
 
-When profiling mixed Rust and BEAM workloads (native processes, `#[bif]`
-functions, or Rustler NIFs alongside BEAM execution) on Linux, use hardware
-sampling with `perf` and frame pointers:
+Build a binary with debug symbols and frame pointers so Linux `perf` can
+identify Rust functions on the stack. Start that build, then set `APP_PID`
+to its OS process ID and drive the workload during the ten-second sample.
 
 ```console
-$ CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS="-C force-frame-pointers=yes" \
-    dreamvm build
-$ perf record -F 4000 -e instructions:u --call-graph fp -- ./build/my_app ...
+$ CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS="-C force-frame-pointers=yes" dreamvm build
+$ perf record -F 99 -e cycles:u --call-graph fp -p "$APP_PID" -- sleep 10
 $ perf report --no-inline
 ```
 
-- Pass `--no-inline` to `perf report` on large Rust binaries with DWARF debug
-  info; inline unwinding can otherwise stall report generation or inflate
-  symbol attribution.
-- Prefer `perf` over Valgrind tools (`callgrind`, `dhat`) on Linux, because
-  Valgrind can fault on raw vDSO clock calls used by the runtime.
+Look for a function that appears repeatedly beneath the costly call.
+`--no-inline` keeps the report focused on physical stack frames and avoids
+expensive inline-symbol expansion on large Rust binaries.
