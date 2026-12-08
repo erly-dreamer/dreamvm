@@ -2517,9 +2517,11 @@ pub enum StagedBinaryLoad {
     },
 }
 
-/// What `code:load_binary/3` was told about where a module's code came from.
+/// Where a module's current generation came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadOrigin {
+    /// An OTP module installed by the emulator before boot.
+    Preloaded,
     /// A file name.
     File(String),
     /// An atom that names no file, such as `cover_compiled`.

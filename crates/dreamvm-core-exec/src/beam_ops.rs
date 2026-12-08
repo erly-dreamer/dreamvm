@@ -13536,10 +13536,13 @@ fn eval_get_module_info(
             Some("erl_erts_errors"),
         ));
     }
+    // ERTS strips attributes and compile info from its built-in images.
+    // A later load of the same name carries its own metadata.
     let is_preloaded = (is_preloaded_module_name(&target_m_str)
-        && !env
-            .code_server
-            .is_some_and(|cs| cs.was_loaded(target_m_atom)))
+        && env.code_server.is_none_or(|cs| {
+            !cs.was_loaded(target_m_atom)
+                || cs.load_origin(target_m_atom) == Some(LoadOrigin::Preloaded)
+        }))
         || is_pure_native_bif_module(env.code_server, target_m_atom, &target_m_str);
     let loaded_mod_opt = if target_m_atom == env.module.name_atom {
         Some((
@@ -16470,12 +16473,14 @@ pub(crate) fn report_emulator_log(
 
 fn alloc_loaded_entries(
     env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
     entries: impl Iterator<Item = (u32, LoadOrigin)>,
 ) -> RawWord {
     let mut list = RawWord::nil();
     for (module, origin) in entries {
         env.saved_words.push(list);
         let location = match origin {
+            LoadOrigin::Preloaded => RawWord::atom(atoms.intern("preloaded")),
             LoadOrigin::File(path) => alloc_charlist_gc(env, &path),
             LoadOrigin::Marker(marker) => RawWord::atom(marker),
             LoadOrigin::IntList(ints) => alloc_int_list_gc(env, &ints),
@@ -16561,11 +16566,9 @@ fn try_eval_host_boot_bif(
 
             // OTP inserts its preloaded markers itself and normalizes every filename
             // from init with filename:join/1 (code_server:init/3).
-            let preloaded = atoms.intern("preloaded");
             let entries = entries.into_iter().filter_map(|(module, origin)| {
                 let name = atoms.resolve(module)?;
-                if origin == Some(LoadOrigin::Marker(preloaded)) && is_preloaded_module_name(&name)
-                {
+                if origin == Some(LoadOrigin::Preloaded) {
                     return None;
                 }
                 let path = match origin {
@@ -16574,7 +16577,7 @@ fn try_eval_host_boot_bif(
                 };
                 Some((module, LoadOrigin::File(path)))
             });
-            let list = alloc_loaded_entries(env, entries);
+            let list = alloc_loaded_entries(env, atoms, entries);
             Some(Ok(list))
         }
         ("net_kernel", "dflag_unicode_io", 1) => {
@@ -16975,7 +16978,7 @@ fn try_eval_host_boot_bif(
                 });
                 Some((ma, origin))
             });
-            let list = alloc_loaded_entries(env, entries);
+            let list = alloc_loaded_entries(env, atoms, entries);
             Some(Ok(list))
         }
         // Without OTP's `application_controller` an application is only ever recorded as

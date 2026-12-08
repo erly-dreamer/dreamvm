@@ -237,9 +237,7 @@ pub use support_modules::{
     DREAMVM_NATIVE_MODULE_BEAM, DREAMVM_SIM_MODULE_BEAM, ELIXIR_DREAMVM_GRAIN_BEAM,
 };
 #[cfg(feature = "beam-core")]
-pub use support_modules::{
-    ELIXIR_SUPPORT_MODULES, RUNNER_SUPPORT_MODULES, add_elixir_support_path,
-};
+pub use support_modules::{ELIXIR_SUPPORT_MODULES, RUNNER_SUPPORT_MODULES, install_elixir_support};
 
 /// This crate's unit-test binary must link the crate once. A dev-dependency that depends
 /// on this crate (as `dreamvm-test` does with its `runtime` feature, which a workspace

@@ -474,6 +474,8 @@ pub struct CodePath {
     /// assembled applications use disjoint virtual roots and share this one
     /// resolver path.
     embedded_archives: Vec<crate::EmbeddedArchive>,
+    /// Additional files in an existing code-path directory.
+    supplemental_archive: Option<crate::EmbeddedArchive>,
     /// Lazy disk backing for callers that request a host path for a resource.
     /// Clones share the store.
     materializations: Arc<EmbeddedMaterializationStore>,
@@ -488,6 +490,7 @@ impl Default for CodePath {
             preloaded_dir: None,
             primary_archive: None,
             embedded_archives: Vec::new(),
+            supplemental_archive: None,
             materializations: Arc::new(EmbeddedMaterializationStore::default()),
             archives: Arc::new(ez_archive::ArchiveCache::default()),
         }
@@ -501,6 +504,7 @@ impl fmt::Debug for CodePath {
             .field("preloaded_dir", &self.preloaded_dir)
             .field("primary_archive", &self.primary_archive)
             .field("embedded_archives", &self.embedded_archives)
+            .field("supplemental_archive", &self.supplemental_archive)
             .finish()
     }
 }
@@ -513,6 +517,7 @@ impl PartialEq for CodePath {
             && self.preloaded_dir == other.preloaded_dir
             && self.primary_archive == other.primary_archive
             && self.embedded_archives == other.embedded_archives
+            && self.supplemental_archive == other.supplemental_archive
     }
 }
 
@@ -661,9 +666,17 @@ impl CodePath {
         }
     }
 
+    /// Supplies files alongside an existing code directory. The archive owns
+    /// only its files, and its root is not added to the search path.
+    pub fn set_supplemental_archive(&mut self, archive: crate::EmbeddedArchive) {
+        self.supplemental_archive = Some(archive);
+    }
+
     /// Every registered embedded archive in lookup order.
     pub fn embedded_archives(&self) -> impl Iterator<Item = &crate::EmbeddedArchive> {
-        self.embedded_archives.iter()
+        self.embedded_archives
+            .iter()
+            .chain(&self.supplemental_archive)
     }
 
     /// Return the embedded OTP archive if one is registered under [`crate::EMBEDDED_OTP_ROOT`].
@@ -717,7 +730,24 @@ impl CodePath {
     /// whichever embedded archive owns it (the `erl_prim_loader:list_dir/1`
     /// shape), or `None` when no embedded archive owns it.
     pub fn embedded_list_dir(&self, path: &std::path::Path) -> Option<Vec<String>> {
-        self.embedded_archives().find_map(|e| e.list_dir(path))
+        let mut names = self
+            .embedded_archives
+            .iter()
+            .find_map(|e| e.list_dir(path))?;
+        for name in self.supplemental_dir_entries(path) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        Some(names)
+    }
+
+    /// Extra entries to merge into the existing directory listing.
+    pub fn supplemental_dir_entries(&self, path: &Path) -> Vec<String> {
+        self.supplemental_archive
+            .as_ref()
+            .and_then(|archive| archive.list_dir(path))
+            .unwrap_or_default()
     }
 
     /// List a directory owned by an embedded, primary, or `.ez` archive.
@@ -743,13 +773,23 @@ impl CodePath {
     /// Read the exact metadata available for a virtual file or directory from
     /// whichever embedded archive owns `path`.
     pub fn embedded_metadata(&self, path: &std::path::Path) -> Option<crate::EmbeddedFileMetadata> {
-        self.embedded_archives().find_map(|e| e.metadata(path))
+        self.embedded_archives
+            .iter()
+            .find_map(|e| e.metadata(path))
+            .or_else(|| self.supplemental_file_metadata(path))
     }
 
-    /// True when `path` lives under any registered embedded archive's virtual
-    /// root.
+    fn supplemental_file_metadata(&self, path: &Path) -> Option<crate::EmbeddedFileMetadata> {
+        self.supplemental_archive
+            .as_ref()?
+            .metadata(path)
+            .filter(|entry| entry.file_type == crate::EmbeddedFileType::Regular)
+    }
+
+    /// True when `path` is in an embedded namespace or is a supplemental file.
     pub fn embedded_owns(&self, path: &std::path::Path) -> bool {
-        self.embedded_archives().any(|e| e.owns(path))
+        self.embedded_archives.iter().any(|e| e.owns(path))
+            || self.supplemental_file_metadata(path).is_some()
     }
 
     /// Register an escript primary archive.
@@ -1151,7 +1191,7 @@ impl CodePath {
         &self,
         module: &Atom,
     ) -> Option<(crate::EmbeddedArchive, PathBuf)> {
-        if self.embedded_archives.is_empty() {
+        if self.embedded_archives.is_empty() && self.supplemental_archive.is_none() {
             return None;
         }
         let filename = self.which(module)?;
@@ -1263,9 +1303,18 @@ impl CodePath {
             // Case 0: embedded virtual dir (zero PathBuf allocation on bare-module misses!).
             if is_bare_module {
                 let mut dir_is_embedded = false;
-                for archive in self.embedded_archives() {
+                let archives = self
+                    .embedded_archives
+                    .iter()
+                    .map(|archive| (archive, true))
+                    .chain(
+                        self.supplemental_archive
+                            .iter()
+                            .map(|archive| (archive, false)),
+                    );
+                for (archive, owns_directory) in archives {
                     if archive.owns(dir) {
-                        dir_is_embedded = true;
+                        dir_is_embedded |= owns_directory;
                         match archive.resolve_module_cow(dir, module_name) {
                             Ok(Some(bytes)) => {
                                 trace_success("embedded_archive", bytes.len());

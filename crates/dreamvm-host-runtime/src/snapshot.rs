@@ -56,9 +56,9 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
 ///
-/// Version 14 stores the origin and load history of each module slot. Rebuild
-/// boot images captured with an earlier version before using them here.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 14;
+/// Version 15 distinguishes emulator-preloaded code from caller-supplied
+/// origin markers. Rebuild boot images captured with an earlier version.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 15;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -1152,6 +1152,7 @@ impl PrevalidatedBootImage {
                         write_bytes(out, &int.to_signed_bytes_le());
                     }
                 }
+                Some(LoadOrigin::Preloaded) => out.push(4),
             }
         }
 
@@ -1382,6 +1383,7 @@ impl PrevalidatedBootImage {
                             .collect::<Result<_, _>>()?;
                         Some(LoadOrigin::IntList(ints))
                     }
+                    4 => Some(LoadOrigin::Preloaded),
                     tag => {
                         return Err(SnapshotDecodeError::CorruptPayload(format!(
                             "unknown module origin tag {tag}"
@@ -3884,13 +3886,14 @@ mod tests {
         assert!(cs.get_active(deleted).is_none());
         assert_eq!(cs.load_origin(deleted), None);
 
-        bytes[12..16].copy_from_slice(&13_u32.to_le_bytes());
+        let previous_version = SNAPSHOT_FORMAT_VERSION - 1;
+        bytes[12..16].copy_from_slice(&previous_version.to_le_bytes());
         assert!(matches!(
             PrevalidatedBootImage::from_bytes(&bytes),
             Err(SnapshotDecodeError::UnsupportedVersion {
-                found: 13,
-                expected: 14
-            })
+                found,
+                expected: SNAPSHOT_FORMAT_VERSION
+            }) if found == previous_version
         ));
     }
 

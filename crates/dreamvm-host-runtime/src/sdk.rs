@@ -14140,10 +14140,7 @@ impl Vm {
                     )))
                 })?;
             }
-            // An Elixir VM finds the public `DreamVM` modules whichever Elixir it runs.
-            if matches!(cp.resolve_module_name_cow("elixir"), Ok(Some(_))) {
-                crate::support_modules::add_elixir_support_path(&mut cp);
-            }
+            crate::support_modules::install_elixir_support(&mut cp);
             application_code_path = Some(cp.clone());
             config.core = config.core.with_code_path(cp);
         }

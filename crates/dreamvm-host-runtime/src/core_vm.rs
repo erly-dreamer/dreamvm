@@ -2845,7 +2845,7 @@ impl VmIsolate {
             let Some((bytes, _)) = cs.read_autoload(name) else {
                 continue;
             };
-            let origin = dreamvm_core_code::LoadOrigin::Marker(self.atoms.intern("preloaded"));
+            let origin = dreamvm_core_code::LoadOrigin::Preloaded;
             self.load_bytes_with_origin(&bytes, &format!("{name}.beam"), Some(origin))?;
         }
         Ok(())
@@ -4706,6 +4706,7 @@ pub(crate) fn install_file_virtual_fs_hooks(
     let cp3 = Arc::clone(code_path);
     let cp4 = Arc::clone(code_path);
     let cp5 = Arc::clone(code_path);
+    let cp6 = Arc::clone(code_path);
     file_registry.set_virtual_fs(dreamvm_bif_io::core_file::CoreVirtualFsHooks {
         owns: Some(Arc::new(move |path| {
             cp1.read()
@@ -4732,6 +4733,11 @@ pub(crate) fn install_file_virtual_fs_hooks(
             cp4.read()
                 .unwrap_or_else(|e| e.into_inner())
                 .loader_virtual_list_dir(path)
+        })),
+        supplemental_dir_entries: Some(Arc::new(move |path| {
+            cp6.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .supplemental_dir_entries(path)
         })),
         materialize_file: Some(Arc::new(move |path| {
             cp5.read()

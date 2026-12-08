@@ -77,6 +77,10 @@ where the PID identifies this particular cache process. When the local name
 matches the factory, you can shorten the start arguments to
 `[:inventory_cache, init]` and the supervisor calls `spawn_link/2`.
 
+When DREAM runs Elixir, it makes the `DreamVM` modules available in Elixir's
+existing code directory. They load on first use, including with an on-disk
+Elixir installation.
+
 Once the cache is running, reserve two of the five mugs with either call below.
 
 ```elixir

@@ -322,6 +322,7 @@ pub(crate) fn runtime_library_code_path(
     }
     let files: Vec<_> = dreamvm_host_runtime::RUNNER_SUPPORT_MODULES
         .iter()
+        .chain(dreamvm_host_runtime::ELIXIR_SUPPORT_MODULES)
         .map(|&(module, beam)| (format!("lib/dreamvm/ebin/{module}.beam"), beam))
         .collect();
     let files: Vec<_> = files
@@ -331,7 +332,6 @@ pub(crate) fn runtime_library_code_path(
     let support = dreamvm_core_code::EmbeddedArchive::from_files("/__dreamvm_support__", &files);
     code_path.add_paths(support.lib_ebin_dirs());
     code_path.add_embedded_archive(support);
-    dreamvm_host_runtime::add_elixir_support_path(&mut code_path);
     Ok(code_path)
 }
 

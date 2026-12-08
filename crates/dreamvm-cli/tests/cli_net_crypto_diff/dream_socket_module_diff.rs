@@ -1572,6 +1572,28 @@ main(_) ->
                 unsupported
         end,
 
+    V6OnlyBind = v6_only_bind(8),
+
+    ok = socket:close(V4Udp),
+    ok = socket:close(V6Udp),
+    ok = socket:close(V4Tcp),
+    ok = socket:close(V6Tcp),
+    Closed =
+        {socket:getopt(V6Tcp, {ipv6, v6only}),
+         socket:setopt(V6Tcp, {socket, reuseport}, false)},
+    Capabilities =
+        {ReuseSupported,
+         socket:is_supported(options, {ipv6, v6only}),
+         socket:is_supported(options, {ipv6, dream_bogus})},
+    io:format(
+      "listener_topology_options=~0p~n",
+      [{Reuse, V6Only, Invalid, WrongFamily, NonOwner, Inherited,
+        ReuseBind, V6OnlyBind, Closed, Capabilities}]),
+    halt(0).
+
+%% Port zero reserves an IPv6-only port. The same number may already be
+%% occupied on IPv4, so retry that collision with both test sockets closed.
+v6_only_bind(Attempts) ->
     {ok, Only6} = socket:open(
                     inet6, stream, tcp, #{use_registry => false}),
     ok = socket:setopt(Only6, {ipv6, v6only}, true),
@@ -1592,24 +1614,12 @@ main(_) ->
         end,
     ok = socket:close(Alongside4),
     ok = socket:close(Only6),
-    V6OnlyBind = {V4AlongsideBind, V4AlongsideListen},
-
-    ok = socket:close(V4Udp),
-    ok = socket:close(V6Udp),
-    ok = socket:close(V4Tcp),
-    ok = socket:close(V6Tcp),
-    Closed =
-        {socket:getopt(V6Tcp, {ipv6, v6only}),
-         socket:setopt(V6Tcp, {socket, reuseport}, false)},
-    Capabilities =
-        {ReuseSupported,
-         socket:is_supported(options, {ipv6, v6only}),
-         socket:is_supported(options, {ipv6, dream_bogus})},
-    io:format(
-      "listener_topology_options=~0p~n",
-      [{Reuse, V6Only, Invalid, WrongFamily, NonOwner, Inherited,
-        ReuseBind, V6OnlyBind, Closed, Capabilities}]),
-    halt(0).
+    case V4AlongsideBind of
+        {error, eaddrinuse} when Attempts > 1 ->
+            v6_only_bind(Attempts - 1);
+        _ ->
+            {V4AlongsideBind, V4AlongsideListen}
+    end.
 "#;
 
 /// Observable `socket:info/1` state and counters for the modern socket path.

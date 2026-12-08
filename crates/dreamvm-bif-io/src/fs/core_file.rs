@@ -930,6 +930,8 @@ pub type CoreVirtualFsReadFn = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Syn
 pub type CoreVirtualFsStatFn = Arc<dyn Fn(&Path) -> Option<(u64, bool, u32)> + Send + Sync>;
 /// Callback listing virtual directory entries.
 pub type CoreVirtualFsListDirFn = Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>;
+/// Callback providing virtual entries in a host directory.
+pub type CoreVirtualFsSupplementalDirFn = Arc<dyn Fn(&Path) -> Vec<String> + Send + Sync>;
 /// Callback materializing a virtual file to a read-only on-disk path for `open/2`.
 pub type CoreVirtualFsMaterializeFn =
     Arc<dyn Fn(&Path) -> std::io::Result<Option<PathBuf>> + Send + Sync>;
@@ -946,6 +948,8 @@ pub struct CoreVirtualFsHooks {
     pub stat_file: Option<CoreVirtualFsStatFn>,
     /// Lists directory entries (`Some(Some(entries))` for virtual dir, `Some(None)` for missing virtual path, `None` for host path).
     pub list_dir: Option<CoreVirtualFsListDirFn>,
+    /// Supplies embedded entries to include in a host directory listing.
+    pub supplemental_dir_entries: Option<CoreVirtualFsSupplementalDirFn>,
     /// Materializes a virtual file to a read-only on-disk path for `open/2`.
     pub materialize_file: Option<CoreVirtualFsMaterializeFn>,
 }
@@ -2734,6 +2738,25 @@ fn list_dir_without_host(
             state.run_preopen("list_dir", path, false, |root| root.list_dir(path))
         }
     })
+}
+
+fn list_host_dir(
+    reg: &CoreFileRegistry,
+    path: &Path,
+) -> impl FnOnce() -> Result<Vec<Vec<u8>>, PosixError> + use<> {
+    let supplemental = reg.virtual_hooks().supplemental_dir_entries;
+    let path = path.to_path_buf();
+    move || {
+        let mut names = fs_ops::list_dir(&path, MAX_FILE_LIST_ELEMS)?;
+        if let Some(supplemental) = supplemental {
+            for name in supplemental(&path).into_iter().map(String::into_bytes) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    }
 }
 
 /// Opens a file that is not a host path: from the bundle hooks or a policy
@@ -4967,7 +4990,7 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
             env,
             args,
             TypedDirtySchedule::Io,
-            move || fs_ops::list_dir(&path, MAX_FILE_LIST_ELEMS),
+            list_host_dir(&reg, &path),
             reply_list_dir_nif,
         ),
     }
@@ -5011,13 +5034,16 @@ fn cbif_list_dir_common<'ctx, 'call, 'vm>(
     let reg = file_registry_from_env(env);
     match list_dir_without_host(&reg, &path) {
         Some(entries) => reply_list_dir(env, args, (skip_invalid, entries)),
-        None => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || (skip_invalid, fs_ops::list_dir(&path, MAX_FILE_LIST_ELEMS)),
-            reply_list_dir,
-        ),
+        None => {
+            let list = list_host_dir(&reg, &path);
+            run_dirty_job(
+                env,
+                args,
+                TypedDirtySchedule::Io,
+                move || (skip_invalid, list()),
+                reply_list_dir,
+            )
+        }
     }
 }
 

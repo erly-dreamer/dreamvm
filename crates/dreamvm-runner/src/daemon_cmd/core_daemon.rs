@@ -246,7 +246,7 @@ fn run_core_node_inner(
         &default_progname,
     )?;
     let code_path = daemon_code_path(&args, &config, &bundle, &guest, &otp_root, otp_source)?;
-    let elixir_present = elixir_source(config.toolchain_elixir_root.as_deref(), &bundle)?.is_some();
+    elixir_source(config.toolchain_elixir_root.as_deref(), &bundle)?;
     let cookie_home = CookieHome::of_guest(&guest, &environment);
     #[cfg(feature = "distribution")]
     let config = with_policy_cookie(config, &cookie_home)?;
@@ -383,7 +383,15 @@ fn run_core_node_inner(
     if let Some(line_breakpoints) = vm_flags.debugger_line_breakpoints {
         debugger.set_line_breakpoints(line_breakpoints);
     }
-    vm.configure_code_path(code_path.clone());
+    if cached_boot.is_some() {
+        // The cache already verified the boot path. Reattach its archives
+        // while keeping the path and cache held by OTP's restored code server.
+        *vm.code_path_handle()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = code_path.clone();
+    } else {
+        vm.configure_code_path(code_path.clone());
+    }
     #[cfg(feature = "fs")]
     vm.file_registry()
         .bind_configfd_replay(std::mem::take(&mut launch_state.config_descriptors));
@@ -586,20 +594,6 @@ fn run_core_node_inner(
         None
     };
 
-    // An Elixir VM finds the public `DreamVM` modules whichever Elixir it
-    // runs (embedded archive, `DREAMVM_ELIXIR_ROOT`, `[toolchain] elixir_root`,
-    // or `-elixir_root`); they load on first use, as `-pz` code does.
-    if elixir_present || guest.has("elixir_root") {
-        let ebin = dreamvm_host_runtime::add_elixir_support_path(
-            &mut vm
-                .code_path_handle()
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if let Some(ebin) = ebin {
-            guest.insert_before_start_flags(guest_flag("-pz", [init_path(&ebin)]));
-        }
-    }
     if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
         abort_and_join_task(runtime, health_listener);
         #[cfg(feature = "distribution")]
@@ -994,7 +988,8 @@ fn daemon_code_path(
         sources.boot_paths = boot_script_paths(guest, &loader_path, otp_root, otp)
             .unwrap_or_else(|| standard_boot_paths(&sources.otp_lib_paths));
     }
-    let path = runtime_code_path(&sources, otp, bundle);
+    let mut path = runtime_code_path(&sources, otp, bundle);
+    dreamvm_host_runtime::install_elixir_support(&mut path);
     daemon_note!(
         "dreamvm daemon: code path = {} search-path entries (on-demand loading enabled)",
         path.get_path().len()
@@ -2224,6 +2219,7 @@ fn capture_standard_boot_snapshot(
     code_path.set_path(entries);
     code_path.add_embedded_archive(otp);
     bundle.register_archives(&mut code_path);
+    dreamvm_host_runtime::install_elixir_support(&mut code_path);
 
     let cfg = dreamvm_host_runtime::core_vm::VmIsolateConfig {
         schedulers: 1,

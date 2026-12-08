@@ -1,43 +1,4 @@
-//! Differential pin for `erlang:get_module_info/2` on ERTS preloaded modules,
-//! DREAM vs the pinned OTP.
-//!
-//! ## The gap this guards
-//!
-//! ERTS preloaded modules (`erlang`, `init`, `prim_file`, `erts_internal`, ...)
-//! are dispatched natively by DREAM and never built into a `DreamModule`. Once
-//! they are registered in the code-server `preloaded_set` (so
-//! `code:is_loaded(erlang)` / `erlang:module_loaded(erlang)` report `true` to
-//! match OTP), any consumer that branches on `module_loaded/1` and then calls
-//! `erlang:get_module_info(Mod, Key)` reaches a code path DREAM had no answer
-//! for -- it raised `badarg` where OTP returns real data.
-//!
-//! The canonical victim is `xref` with `{builtins, true}`:
-//! `xref:get_module_attrs/1` does
-//! `case erlang:module_loaded(Mod) of true -> erlang:get_module_info(Mod,
-//! attributes); ...`, so a `true` from `module_loaded` routes `erlang` into
-//! `get_module_info(erlang, attributes)`. A `badarg` there crashes the xref
-//! gen_server mid-query (`xref:q(S, "XU")` throws), which is exactly the
-//! regression `dream_xref_live_analysis_diff` caught.
-//!
-//! ## The OTP contract (differential-verified, the pinned OTP)
-//!
-//! A preloaded module is loaded from a STRIPPED image baked into the ERTS
-//! executable at build time. So for every preloaded module:
-//!
-//! - `get_module_info(Mod, attributes)` => `[]`   (chunk stripped)
-//! - `get_module_info(Mod, compile)`    => `[]`   (chunk stripped)
-//! - `get_module_info(Mod, module)`     => `Mod`
-//! - `get_module_info(Mod, exports)`    => the real export list
-//!
-//! DREAM reads the on-disk `.beam` (which retains the attribute/compile chunks)
-//! and must blank `attributes` + `compile` to reproduce the stripped image,
-//! while keeping the real exports.
-//!
-//! ## Why `#[ignore]`
-//!
-//! Each run boots the full DREAM runtime to execute an escript plus the OTP
-//! reference. Heavier than the default unit loop; run with
-//! `cargo test -p dreamvm-cli --test dream_preloaded_module_info_diff -- --ignored`.
+//! Compare module information from preloaded and disk-loaded code against OTP.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -54,18 +15,9 @@ fn contract_lines(s: &str) -> String {
     out.join("\n")
 }
 
-/// The probe queries `get_module_info/2` on a spread of ERTS preloaded modules
-/// for the keys a real consumer (xref) reads, printing one `label => value`
-/// line per probe. The OTP reference and DREAM must agree byte-for-byte.
-///
-/// `module_loaded` must be `true` (so consumers branch into the
-/// `get_module_info` path); `attributes` and `compile` must be `[]` (stripped
-/// image); `module` must echo the atom; `exports` length must be the real
-/// count.
-///
-/// Failing-first (pre-fix) DREAM output, for the record: every
-/// `get_module_info(<preloaded>, _)` raised `badarg`, so the escript aborted
-/// before printing the contract lines.
+/// ERTS preloads stripped images. Both arities must expose empty attributes
+/// and compile info while preserving the original exports. The disk-loaded
+/// module also exercises direct, apply, and fun call routes.
 const BATTERY: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
@@ -79,6 +31,9 @@ probe(M) ->
     pp(io_lib:format("~w.module", [M]), erlang:get_module_info(M, module)),
     pp(io_lib:format("~w.attributes", [M]), erlang:get_module_info(M, attributes)),
     pp(io_lib:format("~w.compile", [M]), erlang:get_module_info(M, compile)),
+    Info = erlang:get_module_info(M),
+    pp(io_lib:format("~w.info_metadata", [M]),
+       {proplists:get_value(attributes, Info), proplists:get_value(compile, Info)}),
     pp(io_lib:format("~w.exports_len", [M]),
        length(erlang:get_module_info(M, exports))).
 

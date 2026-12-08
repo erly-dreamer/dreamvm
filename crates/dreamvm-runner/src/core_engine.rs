@@ -61,7 +61,10 @@ pub(crate) fn runner_support_modules_fingerprint() -> [u8; 32] {
 
     let mut hasher = Sha256::new();
     hasher.update(dreamvm_host_runtime::core_vm::boot_support_modules_fingerprint());
-    for &(_, blob) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES {
+    for &(_, blob) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES
+        .iter()
+        .chain(dreamvm_host_runtime::ELIXIR_SUPPORT_MODULES)
+    {
         hasher.update((blob.len() as u64).to_le_bytes());
         hasher.update(blob);
     }
@@ -953,7 +956,6 @@ fn run_cmd_on_core_vm_inner(
         }
     }
 
-    let mut boot_args = boot_args;
     let elixir_ebins =
         match daemon_cmd::elixir_source(vm_config.toolchain_elixir_root.as_deref(), bundle) {
             Ok(ebins) => ebins,
@@ -962,23 +964,18 @@ fn run_cmd_on_core_vm_inner(
                 return ExitCode::from(err.exit_code());
             }
         };
-    let elixir_selected = elixir_ebins.is_some();
-    code_path.add_paths(elixir_ebins.into_iter().flatten());
-    let elixir_present = elixir_selected
-        || boot_args
-            .as_ref()
-            .is_some_and(|args| args.iter().any(|a| a.as_os_str() == "-elixir_root"))
-        || matches!(
-            code_path.resolve_module_name_cow("Elixir.Enum"),
-            Ok(Some(_))
-        );
-    if elixir_present
-        && let Some(ebin) = dreamvm_host_runtime::add_elixir_support_path(&mut code_path)
-        && let Some(args) = boot_args.as_mut()
-    {
-        args.push("-pz".into());
-        args.push(ebin.into());
+    let mut boot_args = boot_args;
+    for dir in elixir_ebins.into_iter().flatten() {
+        if code_path.get_path().contains(&dir) {
+            continue;
+        }
+        if let Some(args) = &mut boot_args {
+            args.push("-pz".into());
+            args.push(dir.clone().into());
+        }
+        code_path.add_pathz(dir);
     }
+    dreamvm_host_runtime::install_elixir_support(&mut code_path);
 
     let mut vm = match build_core_vm_configured(
         mode,

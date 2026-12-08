@@ -1078,12 +1078,8 @@ mod tests {
     }
 
     #[test]
-    fn type_with_arity_over_255_is_error() {
-        // OTP derives a type's arity from its parameter list without a
-        // bound (`erl_lint`'s type_def takes `Arity = length(Args)`), so
-        // the 256-arity declaration here is well-formed OTP input; it is
-        // this adapter's TypeRef arity bound that rejects it, and the
-        // diagnostic names that limit rather than an OTP bound.
+    fn type_arity_can_exceed_function_arity_limit() {
+        // OTP's erl_lint keys type declarations by the parameter list length.
         let vars: Vec<String> = (0..256).map(|i| format!("v{i}")).collect();
         let var_refs: Vec<&str> = vars.iter().map(String::as_str).collect();
         let td = dbgi_typedef(
@@ -1094,17 +1090,11 @@ mod tests {
         );
         assert_eq!(td.arity, 256);
         let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
-        let result = parse_type_def(&td, &module);
-        assert!(
-            matches!(
-                result,
-                Err(ElixirSpecError::UnexpectedShape {
-                    reason: "type arity exceeds the adapter's TypeRef bound",
-                    payload: TermDescription::Integer(256),
-                })
-            ),
-            "expected the TypeRef-bound arity error, got {result:?}"
-        );
+        let (type_ref, decl, exported) = parse_type_def(&td, &module).expect("wide type");
+        assert_eq!(type_ref, TypeRef::new(module, td.name, 256));
+        assert_eq!(decl.type_ref, type_ref);
+        assert_eq!(decl.params, td.vars);
+        assert!(exported);
     }
 
     #[test]

@@ -9812,7 +9812,7 @@ impl CoreVm {
                 if let Some((bytes, _)) = cs.read_autoload(name) {
                     let code_mod = load_beam_module_with(&bytes, &atoms, load_opts)
                         .map_err(CoreBootError::BeamLoad)?;
-                    let origin = dreamvm_core_code::LoadOrigin::Marker(atoms.intern("preloaded"));
+                    let origin = dreamvm_core_code::LoadOrigin::Preloaded;
                     let _ = cs
                         .try_register_module_with_origin(code_mod, Some(origin))
                         .expect("preloaded module is new to this code server");

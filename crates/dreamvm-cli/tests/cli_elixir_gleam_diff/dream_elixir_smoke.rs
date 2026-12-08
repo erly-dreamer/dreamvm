@@ -161,8 +161,14 @@ fn an_on_disk_elixir_root_still_has_the_dreamvm_elixir_modules() {
         .args(["elixir", "-e"])
         .arg(
             "mods = [DreamVM, DreamVM.Native, DreamVM.Sim, DreamVM.Debug, DreamVM.Grain]; \
+             all_mods = mods ++ [:dreamvm_grain]; \
              IO.inspect({Enum.map(mods, &:code.is_loaded/1), \
-             Enum.map(mods ++ [:dreamvm_grain], &Code.ensure_loaded?/1)})",
+             Enum.map(all_mods, &Code.ensure_loaded?/1), \
+             Enum.all?(all_mods, fn mod -> \
+               path = :code.where_is_file(Atom.to_charlist(mod) ++ ~c\".beam\"); \
+               is_list(path) and :filename.dirname(path) in :code.get_path() and \
+                 match?({:ok, <<\"FOR1\", _::binary>>, _}, :erl_prim_loader.get_file(path)) \
+             end)}, width: :infinity)",
         )
         .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
@@ -171,7 +177,7 @@ fn an_on_disk_elixir_root_still_has_the_dreamvm_elixir_modules() {
     let out = support::output_bounded(&mut dream, Duration::from_secs(40));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "{[false, false, false, false, false], [true, true, true, true, true, true]}\n",
+        "{[false, false, false, false, false], [true, true, true, true, true, true], true}\n",
         "stderr:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );

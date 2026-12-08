@@ -46,7 +46,7 @@ pub const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] =
 /// The public Elixir names `DreamVM`, `DreamVM.Native`, `DreamVM.Sim`, and
 /// `DreamVM.Debug` (`sources/dreamvm_elixir.ex`), and `DreamVM.Grain` with
 /// the `dreamvm_grain` module it calls, as `(module, beam)` pairs. They load
-/// on first use, as Elixir's own modules do; see [`add_elixir_support_path`].
+/// on first use, as Elixir's own modules do; see [`install_elixir_support`].
 #[cfg(feature = "beam-core")]
 pub const ELIXIR_SUPPORT_MODULES: &[(&str, &[u8])] = &[
     ("dreamvm_grain", DREAMVM_GRAIN_MODULE_BEAM),
@@ -92,42 +92,31 @@ pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
     dreamvm_core_exec::DREAMVM_USER_IO_BEAM,
 ];
 
-/// The virtual root of the archive that holds [`ELIXIR_SUPPORT_MODULES`].
+/// Makes DREAM's Elixir modules available alongside the selected Elixir
+/// installation. They load on first use through the existing code path.
 #[cfg(feature = "beam-core")]
-const ELIXIR_SUPPORT_ROOT: &str = "/__dreamvm_elixir_support__";
+pub fn install_elixir_support(code_path: &mut dreamvm_core_code::CodePath) {
+    use dreamvm_core_code::EmbeddedArchive;
+    use erly_symbols::Atom;
 
-/// Put [`ELIXIR_SUPPORT_MODULES`] at the end of `code_path`, as an `ebin` in
-/// an in-memory archive, unless `code_path` already resolves every module
-/// in the list. They are not loaded: like
-/// Elixir's own modules, each loads on its first call. Returns the added
-/// `ebin`.
-#[cfg(feature = "beam-core")]
-pub fn add_elixir_support_path(
-    code_path: &mut dreamvm_core_code::CodePath,
-) -> Option<std::path::PathBuf> {
-    static ARCHIVE: std::sync::OnceLock<dreamvm_core_code::EmbeddedArchive> =
-        std::sync::OnceLock::new();
-    if ELIXIR_SUPPORT_MODULES
+    let Some(elixir) = code_path.which(&Atom::known("elixir")) else {
+        return;
+    };
+    let Some(ebin) = elixir.parent().and_then(std::path::Path::to_str) else {
+        return;
+    };
+    let files: Vec<_> = ELIXIR_SUPPORT_MODULES
         .iter()
-        .all(|(module, _)| matches!(code_path.resolve_module_name_cow(module), Ok(Some(_))))
-    {
-        return None;
+        .filter(|(module, _)| code_path.which(&Atom::known(module)).is_none())
+        .map(|(module, bytes)| (format!("{module}.beam"), *bytes))
+        .collect();
+    if !files.is_empty() {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), *bytes))
+            .collect();
+        code_path.set_supplemental_archive(EmbeddedArchive::from_files(ebin, &entries));
     }
-    let archive = ARCHIVE.get_or_init(|| {
-        let files: Vec<(String, &[u8])> = ELIXIR_SUPPORT_MODULES
-            .iter()
-            .map(|&(module, bytes)| (format!("lib/dreamvm_elixir/ebin/{module}.beam"), bytes))
-            .collect();
-        let files: Vec<(&str, &[u8])> = files
-            .iter()
-            .map(|(path, bytes)| (path.as_str(), *bytes))
-            .collect();
-        dreamvm_core_code::EmbeddedArchive::from_files(ELIXIR_SUPPORT_ROOT, &files)
-    });
-    let ebin = std::path::Path::new(ELIXIR_SUPPORT_ROOT).join("lib/dreamvm_elixir/ebin");
-    code_path.add_embedded_archive(archive.clone());
-    code_path.add_pathz(ebin.clone());
-    Some(ebin)
 }
 
 /// `__dreamvm_dirty_typed_park:await_slot/3`, the NIF stub a caller of an

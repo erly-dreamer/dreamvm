@@ -1556,6 +1556,10 @@ fn discover_live_config_metadata_handles_ez_archives_non_existing_and_unreadable
     )
     .expect("write malformed .app");
 
+    // The code server finds this path, but the loader cannot read a directory.
+    std::fs::create_dir(broken_ebin.join("unreadable_meta_app.app"))
+        .expect("create unreadable .app path");
+
     let vm = Vm::start_blocking(
         VmConfig::new()
             .enable_dev_reload()
@@ -1615,7 +1619,9 @@ fn discover_live_config_metadata_handles_ez_archives_non_existing_and_unreadable
         "expected ez_cfg_app.app to resolve inside .ez archive"
     );
 
-    // 2. Load an in-memory-only app with NO `.app` file on disk (`code:where_is_file` -> `non_existing`).
+    let archived_meta =
+        discover_live_config_metadata(node).expect("ez archive metadata must succeed");
+    // An in-memory-only app with no .app file must add no compile_env keys.
     let mem_app_spec = OwnedTerm::encode(&(
         Atom::known("application"),
         Atom::known("in_mem_only_app"),
@@ -1640,6 +1646,7 @@ fn discover_live_config_metadata_handles_ez_archives_non_existing_and_unreadable
 
     let meta =
         discover_live_config_metadata(node).expect("ez archive + non_existing .app must succeed");
+    assert_eq!(meta.compile_env_keys, archived_meta.compile_env_keys);
     assert!(
         meta.compile_env_keys
             .contains(&("archived_target_app".to_owned(), "archived_flag".to_owned())),
@@ -1677,137 +1684,41 @@ fn discover_live_config_metadata_handles_ez_archives_non_existing_and_unreadable
         "expected broken_meta_app.app context in error, got: {broken_err}"
     );
 
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-
-    // 4. OTP-compiled `.beam` probe reproducing OTP 29.1.2's `file:consult/1 -> {error, enotdir}`
-    // on `.ez` archive member paths, verifying `discover_live_config_metadata` reads via
-    // `erl_prim_loader:get_file/1` and distinguishes `non_existing` from unreadable `error`.
-    let erlc = otp.executable("erlc").expect("erlc");
-    let probe_ebin = tmp.path().join("ez_probe_mod/ebin");
-    std::fs::create_dir_all(&probe_ebin).expect("create ez_probe_mod/ebin");
-    let compile_probe = |name: &str, src: &str| {
-        let erl_path = tmp.path().join(format!("{name}.erl"));
-        std::fs::write(&erl_path, src).unwrap();
-        let mut cmd = std::process::Command::new(&erlc);
-        cmd.arg("-o").arg(&probe_ebin).arg(&erl_path);
-        assert!(
-            output_bounded(&mut cmd, Duration::from_secs(10))
-                .status
-                .success(),
-            "failed to compile {name}.erl"
-        );
-    };
-    compile_probe(
-        "application",
-        r#"-module(application).
--export([loaded_applications/0, get_key/2]).
-loaded_applications() -> [{ez_probe_app, "probe", "0.1.0"}].
-get_key(_App, _Key) -> undefined.
-"#,
-    );
-    compile_probe(
-        "code",
-        r#"-module(code).
--export([where_is_file/1]).
-where_is_file("ez_probe_app.app") ->
-    case persistent_term:get(ez_probe_mode, ez_ok) of
-        non_existing -> non_existing;
-        _ -> "/virtual/ez_probe_app-0.1.0.ez/ez_probe_app-0.1.0/ebin/ez_probe_app.app"
-    end;
-where_is_file(_) -> non_existing.
-"#,
-    );
-    compile_probe(
-        "file",
-        r#"-module(file).
--export([consult/1]).
-consult(_Path) -> {error, enotdir}.
-"#,
-    );
-    compile_probe(
-        "erl_prim_loader",
-        r#"-module(erl_prim_loader).
--export([get_file/1]).
-get_file(Path) ->
-    case persistent_term:get(ez_probe_mode, ez_ok) of
-        ez_ok ->
-            Bin = <<"{application, ez_probe_app, [{vsn, \"0.1.0\"}, {compile_env, [{ez_target, [ez_key], true}]}]}.">>,
-            {ok, Bin, Path};
-        unreadable ->
-            error
-    end.
-"#,
-    );
-
-    let probe_vm = Vm::start_blocking(
-        VmConfig::new()
-            .enable_dev_reload()
-            .library_dir(otp.root().join("lib"))
-            .library_dir(elixir_lib_dir())
-            .library_dir(tmp.path())
-            .start_application("stdlib"),
-    )
-    .expect("start probe VM");
-    let probe_node = probe_vm.node();
-    for mod_file in [
-        "application.beam",
-        "code.beam",
-        "file.beam",
-        "erl_prim_loader.beam",
-    ] {
-        let bytes = std::fs::read(probe_ebin.join(mod_file)).unwrap();
-        probe_node
-            .load_beam_bytes_blocking(&bytes)
-            .expect("load probe beam");
-    }
-
-    // 4a. `file:consult/1` returns `{error, enotdir}` while `erl_prim_loader:get_file/1` succeeds.
-    let ez_meta =
-        discover_live_config_metadata(probe_node).expect("archive-aware get_file must succeed");
-    assert!(
-        ez_meta
-            .compile_env_keys
-            .contains(&("ez_target".to_owned(), "ez_key".to_owned())),
-        "expected ez_target.ez_key from erl_prim_loader:get_file/1, got {:?}",
-        ez_meta.compile_env_keys
-    );
-
-    // 4b. `erl_prim_loader:get_file/1` returns `error` -> must surface Err, not empty compile_env.
-    let _: OwnedTerm = probe_node
+    let unload_broken: OwnedTerm = node
         .eval_blocking(
-            "persistent_term",
-            "put",
-            &[
-                OwnedTerm::from_atom(Atom::known("ez_probe_mode")),
-                OwnedTerm::from_atom(Atom::known("unreadable")),
-            ],
+            "application",
+            "unload",
+            &[OwnedTerm::from_atom(Atom::known("broken_meta_app"))],
             Duration::from_secs(2),
         )
-        .expect("set unreadable mode");
-    let unread_err = discover_live_config_metadata(probe_node)
+        .expect("unload broken_meta_app");
+    assert_eq!(unload_broken.as_atom().as_deref(), Some("ok"));
+
+    let unreadable_app = Atom::known("unreadable_meta_app");
+    let unreadable_spec = OwnedTerm::encode(&(
+        Atom::known("application"),
+        unreadable_app,
+        vec![(Atom::known("vsn"), encode_charlist("0.1.0"))],
+    ))
+    .expect("encode unreadable app spec");
+    let load_unreadable: OwnedTerm = node
+        .eval_blocking(
+            "application",
+            "load",
+            &[unreadable_spec],
+            Duration::from_secs(2),
+        )
+        .expect("load unreadable_meta_app");
+    assert_eq!(load_unreadable.as_atom().as_deref(), Some("ok"));
+
+    let unread_err = discover_live_config_metadata(node)
         .expect_err("unreadable .app from erl_prim_loader:get_file/1 must return Err");
     assert!(
-        unread_err.contains("ez_probe_app.app"),
-        "expected ez_probe_app.app context in unreadable error, got: {unread_err}"
+        unread_err.contains("erl_prim_loader:get_file(unreadable_meta_app.app) returned"),
+        "expected the archive-aware loader error, got: {unread_err}"
     );
 
-    // 4c. `code:where_is_file/1` returns `non_existing` -> ok with empty compile_env.
-    let _: OwnedTerm = probe_node
-        .eval_blocking(
-            "persistent_term",
-            "put",
-            &[
-                OwnedTerm::from_atom(Atom::known("ez_probe_mode")),
-                OwnedTerm::from_atom(Atom::known("non_existing")),
-            ],
-            Duration::from_secs(2),
-        )
-        .expect("set non_existing mode");
-    let absent_meta = discover_live_config_metadata(probe_node)
-        .expect("non_existing .app must succeed with empty compile_env");
-    assert!(absent_meta.compile_env_keys.is_empty());
-
-    assert_eq!(probe_vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
