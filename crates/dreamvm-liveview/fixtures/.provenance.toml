@@ -12,10 +12,10 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR];elixir=1.20.5-otp-29;elixirc-scrub-env=[ELIXIR_ERL_OPTIONS,ERL_COMPILER_OPTIONS]"
-generated_at     = "2026-12-07T12:25:33Z"
-git_commit       = "dbd4cba0013cee59baef6f629657789370319a58"
+generated_at     = "2026-12-08T04:40:18Z"
+git_commit       = "7e45023e81aa1539b60b4aa70703094b3d21369d"
 
 [sources]
-"Elixir.DreamVM.LiveView" = "ffcb119891b45e687596f99a5c23085a57acdedb0693a236073ce94d9cc5b0ec"
-"Elixir.DreamVM.LiveView.Adapter" = "ffcb119891b45e687596f99a5c23085a57acdedb0693a236073ce94d9cc5b0ec"
+"Elixir.DreamVM.LiveView" = "be9f81c2d97f4f3c21a8e9d7444e5c5dc261ebe3f2aba390c6a941b9474d08c6"
+"Elixir.DreamVM.LiveView.Adapter" = "be9f81c2d97f4f3c21a8e9d7444e5c5dc261ebe3f2aba390c6a941b9474d08c6"
 liveview_unaligned_name = "a16912c02e9ec77089ae4f6f6c3f5aba5617435e609239c38137dc5a3171804e"

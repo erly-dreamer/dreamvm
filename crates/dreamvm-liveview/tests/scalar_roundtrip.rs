@@ -113,8 +113,10 @@ type Ready = (
     Vec<u64>,
     Atom,
     u64,
+    Vec<u64>,
 );
 #[beam_module("dreamvm_liveview")]
+#[allow(clippy::too_many_arguments)]
 mod view {
     #[import]
     pub(super) fn mount(
@@ -122,6 +124,7 @@ mod view {
         params: HashMap<String, String>,
         session: HashMap<String, String>,
         connect_params: HashMap<String, String>,
+        assigns: HashMap<String, String>,
         connected: bool,
     ) -> Ready;
     #[import]
@@ -166,7 +169,15 @@ mod unknown {
         key: String,
         message: Wrapped<Atom>,
         assigns: Counter,
-    ) -> (Atom, Atom, HashMap<Atom, i64>, Vec<u64>, Atom, Atom);
+    ) -> (
+        Atom,
+        Atom,
+        HashMap<Atom, i64>,
+        Vec<u64>,
+        Atom,
+        Atom,
+        Vec<u64>,
+    );
 }
 const TIMEOUT: Duration = Duration::from_secs(5);
 #[test]
@@ -180,10 +191,11 @@ fn exact_i64_native_assigns_and_actual_string_browser_values() {
         1i64 << 60,
         i64::MAX,
     ] {
-        let (tag, reply, assigns, pushes, navigation, _) = view::mount_blocking(
+        let (tag, reply, assigns, pushes, navigation, _, _) = view::mount_blocking(
             vm.node(),
             "scalar_range".into(),
             HashMap::from([("count".into(), count.to_string())]),
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             false,
@@ -205,7 +217,7 @@ fn exact_i64_native_assigns_and_actual_string_browser_values() {
             .unwrap(),
             vec![count.to_string()]
         );
-        let (tag, reply, assigns, pushes, navigation, _) = view::handle_event_blocking(
+        let (tag, reply, assigns, pushes, navigation, _, _) = view::handle_event_blocking(
             vm.node(),
             "scalar_range".into(),
             "set".into(),
@@ -299,7 +311,7 @@ fn tracked_nil_is_reuse_and_empty_event_reply_remains_present() {
         .is_err()
     );
     for (name, expected) in [("noop", None), ("empty_reply", Some(Vec::new()))] {
-        let (tag, reply, assigns, pushes, nav, _) = view::handle_event_blocking(
+        let (tag, reply, assigns, pushes, nav, _, _) = view::handle_event_blocking(
             vm.node(),
             "scalar_range".into(),
             name.into(),
@@ -348,10 +360,11 @@ fn unknown_info_is_ignored_and_recognized_malformed_message_fails() {
 fn binary_and_map_limits_remain_typed_rust_errors_inside_real_callbacks() {
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
     for (kind, text) in [("binary", "x".repeat(65_537)), ("map", "value".into())] {
-        let (_, _, assigns, _, _, _) = view::mount_blocking(
+        let (_, _, assigns, _, _, _, _) = view::mount_blocking(
             vm.node(),
             "typed_limits".into(),
             HashMap::from([("kind".into(), kind.into()), ("count".into(), text)]),
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             false,

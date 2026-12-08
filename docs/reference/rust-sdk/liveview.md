@@ -106,10 +106,20 @@ time, reject unsupported constructs during macro expansion, and produce a
 | Text content (HTML text, SVG `<text>`, `<tspan>`, `<title>`, `<desc>`) | Escaped `String`, `i8`..`i64`, `isize`, `u8`..`u64`, `usize`, finite `f64`, or `bool` (plus matching `Component<A>`, `Option<Component<A>>`, or `KeyedRows<A>` in HTML/SVG slots, excluding `TextOnly` `<title>`/`<desc>`). |
 | Escaped double-quoted text attributes: `id`, `class`, `title`, `name`, `value`, `aria-*`, `data-*`, `phx-value-*` | Any `AttributeText` (`String`, signed/unsigned integers, finite `f64`, `bool`, or custom closed enum). Emits escaped double-quoted values (`aria-*` booleans emit textual `"true"`/`"false"`, not presence attributes). |
 | HTML presence boolean attributes (HTML context only; 25 attributes) | `bool`. `true` emits the presence attribute (` disabled`); `false` emits an empty binary. |
-| Checked local routes: `href`, `action` | `InternalRoute`, HTML-escaped in double quotes. |
+| Checked routes: `action` | `InternalRoute`, HTML-escaped in double quotes. |
+| Checked routes: `href` | Any `AttributeHref`: `InternalRoute`, `ExternalUrl`, or `Href` (internal path, `#`/`?` fragment, or external `http(s)://` URL), HTML-escaped in double quotes. |
+| `<time datetime>` | `String` (text attribute, HTML context only). Rejected on all other elements. |
 | SVG numeric geometry attributes (SVG context only): `x`, `y`, `x1`, `y1`, `x2`, `y2`, `width`, `height`, `cx`, `cy`, `r`, `rx`, `ry` | Any `AttributeNumber` (`SvgNumber`, signed/unsigned integers, or finite `f64`; rejects `NaN` and infinities). |
 | SVG `viewBox` (SVG context only) | `ViewBox { x, y, width, height }` (four finite `SvgNumber` values). |
 | SVG `transform` (SVG context only) | `Translate { x, y }` (emits `translate(x y)` only; no arbitrary transform strings). |
+
+Every attribute type above also accepts `Option<T>`: `Some(value)` renders
+normally, `None` omits the entire attribute (emitting an empty binary in the
+dynamic slot). For `Option<bool>` on a presence attribute like `disabled`,
+`Some(false)` also omits the attribute (identical to `None`), while
+`Some(true)` emits the presence form. For `Option<bool>` on a text attribute
+like `aria-expanded`, `Some(false)` emits `aria-expanded="false"` and `None`
+omits.
 
 Complete list of the 25 allowlisted HTML presence boolean attributes (rejected
 in SVG context):
@@ -118,6 +128,21 @@ in SVG context):
 `autofocus`, `hidden`, `open`, `reversed`, `novalidate`, `formnovalidate`,
 `allowfullscreen`, `async`, `autoplay`, `controls`, `default`, `defer`,
 `inert`, `ismap`, `itemscope`, `loop`, `muted`, `nomodule`, `playsinline`.
+
+### Static URL validation
+
+Static `href` and `action` attribute values are validated at compile time after
+HTML entity decoding. `action` requires a rooted internal path (`/...`).
+`href` additionally accepts `http://` and `https://` URLs with a valid
+authority, `#fragment`, and `?query` forms. Both reject `javascript:`, `data:`,
+protocol-relative `//`, and other unsafe schemes. This catches entity-encoded
+XSS vectors like `&#106;avascript:alert(1)` at expansion time.
+
+### Reserved assign field names
+
+`#[derive(Assigns)]` rejects the field names `flash` and `live_action` with
+a diagnostic pointing to `ctx.put_flash(...)` and `ctx.live_action()`
+respectively, since Phoenix owns those socket assigns.
 
 ### Allowed and disallowed elements
 
@@ -196,12 +221,13 @@ Additional rules:
 ## Native term decode diagnostics
 
 The native codecs behind `Decode` (`RowKey`, `KeyedRows<A>`, and the text
-wrappers `InternalRoute`, `SvgNumber`, `ViewBox`, `Translate`) report malformed
-BEAM terms as `dreamvm::codec::DecodeError` and never return partial values.
-Text wrappers name themselves on failure: `WrongType` with `expected` set to
-`"validated internal route"`, `"validated SVG number"`, `"validated SVG
+wrappers `InternalRoute`, `ExternalUrl`, `Href`, `SvgNumber`, `ViewBox`,
+`Translate`) report malformed BEAM terms as `dreamvm::codec::DecodeError` and
+never return partial values. Text wrappers name themselves on failure:
+`WrongType` with `expected` set to `"validated internal route"`, `"validated
+external URL"`, `"validated href"`, `"validated SVG number"`, `"validated SVG
 viewBox"`, or `"validated SVG translate"`, and `actual` of `"invalid text"` (or
-`"oversized binary"` for a route past its 65,536-byte cap). `RowKey` keeps the
+`"oversized binary"` for a route/URL past its 65,536-byte cap). `RowKey` keeps the
 integer decoder's diagnostics: an integer past `i64` reports
 `OutOfRange { target: "i64" }`, non-UTF-8 key bytes report `InvalidUtf8`, and
 any other shape reports a generic `WrongType`.
@@ -219,6 +245,21 @@ any other shape reports a generic `WrongType`.
   `ctx.async_step(|ctx| Box::pin(async move { .. }))` finishes it in a step
   that can await. The closure must own everything it captures, so capturing a
   `Payload` or the `MountCtx` is a compile error.
+- **Host assigns:** `ctx.host_assign::<T>("key")` reads a host-side socket
+  assign by atom key. Absent keys invoke `T::missing` (`Option<T>` yields
+  `Ok(None)`; required types fail). `ctx.try_host_assign::<T>("key")` returns
+  `HostAssign::Absent`, `HostAssign::Nil`, or `HostAssign::Present(val)`,
+  classifying the map entry before decoding. Keys longer than 255 characters
+  return `ViewError::InvalidField`. Available in `mount` and `handle_params`.
+- **Flash ops:** `ctx.put_flash("kind", "message")`, `ctx.clear_flash()`, and
+  `ctx.clear_flash_key("kind")` queue ordered `FlashOp` values applied by the
+  adapter before navigation. Both `ctx.ready(assigns)` and `async_step` carry
+  flash ops automatically, including ops queued after `async_step` returns.
+  `ViewReady::clear_flash()` replaces earlier queued ops.
+- **Live action:** `ctx.live_action()` returns the atom name from
+  `socket.assigns.live_action`, or `None` when the route declares no action.
+  Available in `MountCtx` (mount, handle_params) and `ViewCtx` (handle_event,
+  handle_info). Explicit `:nil` maps to `None`.
 - **`ViewCtx`:** `call`, `send`, `apply`, `apply_caught`, `apply_typed_caught`,
   `call_fun`, `call_fun_caught`, `sleep`, `pdict_get`, and `pdict_put` run on
   the Phoenix process, as do `#[import(process)]` functions from

@@ -321,6 +321,28 @@ liveview-parity-browser *ARGS: _guard-cargo-target
     beam_root="${DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT:-$target_dir/liveview-parity-beam/test}"
     DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT="$beam_root" RUST_MIN_STACK=16777216 CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test --manifest-path acceptance/liveview_parity/Cargo.toml --test liveview_browser {{ ARGS }} -- --test-threads=1
 
+# Run the BEAM-side flash parity script against the compiled adapter and
+# locked Phoenix dependency.
+liveview-flash-parity: _liveview-parity-beam
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target_dir="$(bash scripts/cargo-target-dir.sh)"
+    beam_root="${DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT:-$target_dir/liveview-parity-beam/test}"
+    run_parity() {
+        local root="$1" label="$2"
+        local ebin_paths=""
+        for dir in "$root"/lib/*/ebin; do
+            [ -d "$dir" ] && ebin_paths="$ebin_paths -pa $dir"
+        done
+        echo "--- flash parity: $label ---"
+        ERL_CRASH_DUMP=/dev/null mise exec -- elixir $ebin_paths acceptance/liveview_parity/beam/test_support/flash_parity.exs
+    }
+    run_parity "$beam_root" "phoenix_live_view $(basename "$(readlink -f "$beam_root/lib/phoenix_live_view")" 2>/dev/null || echo 1.1)"
+    beam_root_12="$target_dir/liveview-parity-beam-1.2/test"
+    if [ -d "$beam_root_12/lib/phoenix_live_view/ebin" ]; then
+        run_parity "$beam_root_12" "phoenix_live_view 1.2"
+    fi
+
 # Strict launcher differentials. Unlike the embedded-runtime tests, these need
 # the pinned OTP, Elixir, and Gleam development tools installed through mise.
 # The controlling-PTY IEx test runs here instead of parallel nextest because it
@@ -505,6 +527,7 @@ _acceptance-suite:
     sweep_step "liveview wire" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_wire --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "liveview deep wire" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_deep_wire --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "liveview parity" 'just liveview-parity'
+    sweep_step "liveview flash parity" 'just liveview-flash-parity'
     sweep_step "phoenix features" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "http2" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "live dashboard OS data" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data --no-fail-fast -- --show-output --test-threads=1'

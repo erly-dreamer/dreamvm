@@ -305,8 +305,20 @@ impl ComponentAssigns for DiagramNode {
 
 `heex!` and `heex_svg!` validate elements, attributes, and `{@field}` slots at
 compile time (for example, `disabled={@busy}` for HTML booleans, `href={@destination}`
-with `InternalRoute::parse`, and finite `SvgNumber` / `ViewBox` / `Translate`
-for SVG geometry). Keep JavaScript and stylesheets in your Phoenix layout and
+with `InternalRoute::parse` or `Href::parse` for external links, and finite
+`SvgNumber` / `ViewBox` / `Translate` for SVG geometry). Static `href` and
+`action` values are validated after HTML entity decoding, rejecting `javascript:`,
+`data:`, and protocol-relative `//` schemes at expansion time. `<time datetime>`
+accepts dynamic text only on `<time>` elements. The reserved field names
+`flash` and `live_action` are rejected by `#[derive(Assigns)]`.
+
+Use `ctx.host_assign::<T>("key")` to read host-side socket assigns in `mount`
+and `handle_params`, and `ctx.try_host_assign::<T>("key")` for three-state
+`HostAssign::Absent | Nil | Present(val)` classification. Queue flash messages
+with `ctx.put_flash("kind", "message")` and read the router action with
+`ctx.live_action()`.
+
+Keep JavaScript and stylesheets in your Phoenix layout and
 static assets. See the
 [LiveView SDK reference](../reference/rust-sdk/liveview.md) for the full
 element allowlist, `InternalRoute` rules, nested record key policy, and phase

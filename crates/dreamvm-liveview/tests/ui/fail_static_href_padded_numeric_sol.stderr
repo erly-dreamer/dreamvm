@@ -1,0 +1,5 @@
+error: static href="/&#00000000047;evil.com" is invalid: protocol-relative URLs are not permitted at line 1, column 10
+  --> tests/ui/fail_static_href_padded_numeric_sol.rs:13:22
+   |
+13 |     heex!(PadSolXss, r#"<a href="/&#00000000047;evil.com">{@label}</a>"#)
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

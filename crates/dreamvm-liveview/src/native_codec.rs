@@ -1,9 +1,11 @@
 //! Native SDK codecs preserve the same structural wire values as `Field`.
 
-use crate::{Component, InternalRoute, KeyedRows, RowKey, SvgNumber, Translate, ViewBox};
-use dreamvm::__private::core_heap::binary::read_binary;
+use crate::{
+    Component, ExternalUrl, Href, InternalRoute, KeyedRows, RowKey, SvgNumber, Translate, ViewBox,
+};
+use dreamvm::__private::core_heap::binary::read_binary_any_offset;
 use dreamvm::__private::core_word::{
-    HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, TAG_BOXED, TAG_MASK,
+    HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, TAG_BOXED,
 };
 use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
 use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
@@ -115,20 +117,13 @@ fn decode_str<'a, 'turn, R>(
     expected: &'static str,
     parse: impl FnOnce(&str) -> Result<R, crate::ViewError>,
 ) -> Result<R, DecodeError> {
-    let raw = word.raw().0;
-    if (raw & TAG_MASK) != TAG_BOXED {
-        return Err(DecodeError::WrongType {
-            expected: "UTF-8 binary",
-            actual: "non-binary",
-        });
-    }
+    let raw = word.raw();
     let tail = dec
         .read()
-        .space_slice(raw)
-        .get((raw >> 5) as usize..)
+        .object_slice(raw, TAG_BOXED)
         .ok_or(DecodeError::WrongType {
             expected: "UTF-8 binary",
-            actual: "invalid binary",
+            actual: "non-binary or invalid pointer",
         })?;
     let hdr = tail
         .first()
@@ -144,8 +139,8 @@ fn decode_str<'a, 'turn, R>(
                 expected: "UTF-8 binary",
                 actual: "invalid binary",
             })?;
-            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-            if bit_len_rem != 0 || bit_off_rem != 0 {
+            let (bit_len_rem, _bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            if bit_len_rem != 0 {
                 return Err(DecodeError::WrongType {
                     expected: "UTF-8 binary",
                     actual: "bitstring",
@@ -168,7 +163,7 @@ fn decode_str<'a, 'turn, R>(
             actual: "oversized binary",
         });
     }
-    let view = read_binary(dec.read(), word).ok_or(DecodeError::WrongType {
+    let view = read_binary_any_offset(dec.read(), word).ok_or(DecodeError::WrongType {
         expected: "UTF-8 binary",
         actual: "non-binary",
     })?;
@@ -198,6 +193,18 @@ impl Encode for InternalRoute {
     }
 }
 
+impl Encode for ExternalUrl {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.as_str().encode_beam(sink)
+    }
+}
+
+impl Encode for Href {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.as_str().encode_beam(sink)
+    }
+}
+
 impl Encode for SvgNumber {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
         self.to_string().encode_beam(sink)
@@ -221,6 +228,18 @@ text_codec!(
     Some(crate::html::MAX_ROUTE_BYTES),
     |s: &str| InternalRoute::parse(s),
     "validated internal route"
+);
+text_codec!(
+    ExternalUrl,
+    Some(crate::html::MAX_ROUTE_BYTES),
+    |s: &str| ExternalUrl::parse(s),
+    "validated external URL"
+);
+text_codec!(
+    Href,
+    Some(crate::html::MAX_ROUTE_BYTES),
+    |s: &str| Href::parse(s),
+    "validated href"
 );
 text_codec!(
     SvgNumber,

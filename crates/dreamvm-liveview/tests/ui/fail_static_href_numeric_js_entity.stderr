@@ -1,0 +1,5 @@
+error: static href="&#106;avascript:alert(1)" is invalid: scheme "javascript" is not permitted; only http:// and https:// are accepted at line 1, column 10
+  --> tests/ui/fail_static_href_numeric_js_entity.rs:13:21
+   |
+13 |     heex!(NumJsXss, r#"<a href="&#106;avascript:alert(1)">{@label}</a>"#)
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

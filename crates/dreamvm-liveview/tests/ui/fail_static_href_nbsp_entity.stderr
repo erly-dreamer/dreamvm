@@ -1,0 +1,5 @@
+error: static href="/path?a&nbsp;b" is invalid: contains prohibited character U+00A0 at line 1, column 10
+  --> tests/ui/fail_static_href_nbsp_entity.rs:13:20
+   |
+13 |     heex!(NbspXss, r#"<a href="/path?a&nbsp;b">{@label}</a>"#)
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

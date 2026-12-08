@@ -1,0 +1,5 @@
+error: `:flash` is reserved by Phoenix; use `ctx.put_flash(...)` / `ctx.clear_flash()` instead
+ --> tests/ui/fail_assigns_reserved_flash.rs:9:9
+  |
+9 |     pub flash: String,
+  |         ^^^^^

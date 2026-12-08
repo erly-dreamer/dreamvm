@@ -1,0 +1,5 @@
+error: static href="/a&amp;b&#10;c" is invalid: contains control characters or backslashes at line 1, column 10
+  --> tests/ui/fail_static_href_mixed_entity_newline.rs:13:21
+   |
+13 |     heex!(MixedXss, r#"<a href="/a&amp;b&#10;c">{@label}</a>"#)
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

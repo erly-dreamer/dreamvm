@@ -83,18 +83,35 @@ fn escape_context(
 pub(crate) const MAX_ROUTE_BYTES: usize = 65_536;
 
 pub(crate) fn validate_route_str(source: &str) -> Result<(), ViewError> {
-    let bytes = source.as_bytes();
-    if !source.starts_with('/')
-        || source.starts_with("//")
-        || source.len() > MAX_ROUTE_BYTES
-        || bytes
-            .iter()
-            .any(|b| b.is_ascii_control() || *b == b'\\' || *b == b' ')
+    if !source.starts_with('/') || source.starts_with("//") || source.len() > MAX_ROUTE_BYTES {
+        return Err(ViewError::InvalidRoute);
+    }
+    validate_encoded(source.as_bytes(), true)
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn validate_encoded(bytes: &[u8], local_path: bool) -> Result<(), ViewError> {
+    if bytes
+        .iter()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || *b == b'\\')
     {
         return Err(ViewError::InvalidRoute);
     }
+    for ch in std::str::from_utf8(bytes).unwrap_or("").chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            return Err(ViewError::InvalidRoute);
+        }
+    }
     let mut i = 0;
-    let mut in_path = true;
+    let mut in_path = local_path;
     while i < bytes.len() {
         if matches!(bytes[i], b'?' | b'#') {
             in_path = false;
@@ -103,16 +120,16 @@ pub(crate) fn validate_route_str(source: &str) -> Result<(), ViewError> {
             let Some(hex) = bytes.get(i + 1..i + 3) else {
                 return Err(ViewError::InvalidRoute);
             };
-            let digit = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            let Some(value) = digit(hex[0]).zip(digit(hex[1])).map(|(a, b)| a * 16 + b) else {
+            let Some(value) = hex_digit(hex[0])
+                .zip(hex_digit(hex[1]))
+                .map(|(a, b)| a * 16 + b)
+            else {
                 return Err(ViewError::InvalidRoute);
             };
-            if value.is_ascii_control() || (in_path && matches!(value, b'\\' | b'/')) {
+            if value.is_ascii_control() || value == 0x7F {
+                return Err(ViewError::InvalidRoute);
+            }
+            if in_path && matches!(value, b'\\' | b'/') {
                 return Err(ViewError::InvalidRoute);
             }
             i += 2;
@@ -120,6 +137,83 @@ pub(crate) fn validate_route_str(source: &str) -> Result<(), ViewError> {
         i += 1;
     }
     Ok(())
+}
+
+pub(crate) fn validate_external_str(source: &str) -> Result<(), ViewError> {
+    if source.len() > MAX_ROUTE_BYTES {
+        return Err(ViewError::InvalidRoute);
+    }
+    let scheme = |prefix: &str| {
+        source
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            .then(|| &source[prefix.len()..])
+    };
+    let rest = scheme("https://")
+        .or_else(|| scheme("http://"))
+        .ok_or(ViewError::InvalidRoute)?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if !valid_authority(authority) {
+        return Err(ViewError::InvalidRoute);
+    }
+    validate_encoded(source.as_bytes(), false)
+}
+
+fn valid_authority(authority: &str) -> bool {
+    let (host_ok, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((ip, port)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => return false,
+        },
+        None => {
+            let end = authority.find(':').unwrap_or(authority.len());
+            let host = &authority[..end];
+            let host_ok =
+                !host.is_empty() && !host.contains(['@', '%', '[', ']']) && valid_hostname(host);
+            (host_ok, &authority[end..])
+        }
+    };
+    host_ok
+        && (port.is_empty()
+            || port.strip_prefix(':').is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits.parse::<u16>().is_ok()
+            }))
+}
+
+fn valid_hostname(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn validate_href_str(source: &str) -> Result<(), ViewError> {
+    if source.starts_with('/') {
+        validate_route_str(source)
+    } else if source.starts_with('#') || source.starts_with('?') {
+        if source.len() > MAX_ROUTE_BYTES {
+            return Err(ViewError::InvalidRoute);
+        }
+        validate_encoded(source.as_bytes(), false)
+    } else {
+        validate_external_str(source)
+    }
 }
 
 /// Checked same-origin path. It is a navigation value, never authorization.
@@ -193,6 +287,381 @@ impl Field for InternalRoute {
 impl Display for InternalRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// Checked absolute `https://` or `http://` destination for a link `href`.
+///
+/// It is a navigation syntax check, never an authorization or allowlist of
+/// trusted sites. Any other scheme (`javascript:`, `data:`, ...) and
+/// scheme-relative `//host` URLs are rejected.
+///
+/// ```
+/// use dreamvm_liveview::ExternalUrl;
+/// let docs = ExternalUrl::parse("https://hexdocs.pm/phoenix_live_view/?q=flash#top").unwrap();
+/// assert_eq!(docs.as_str(), "https://hexdocs.pm/phoenix_live_view/?q=flash#top");
+/// assert!(ExternalUrl::parse("javascript:alert(1)").is_err());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalUrl(String);
+
+impl ExternalUrl {
+    /// Validate an already encoded absolute HTTP(S) URL without decoding it.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidRoute`] for another scheme, a missing or
+    /// ambiguous authority, malformed or oversized URL syntax.
+    pub fn parse<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, ViewError> {
+        let cow = text.into();
+        validate_external_str(&cow)?;
+        Ok(Self(cow.into_owned()))
+    }
+
+    /// Borrow the validated encoded destination.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Field for ExternalUrl {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        Self::parse(String::read(v, b)?)
+    }
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        self.0.write(b)
+    }
+}
+
+impl Display for ExternalUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Either an [`InternalRoute`] or an [`ExternalUrl`]. Dynamic `href` attributes
+/// use this type; navigation helpers (`push_navigate`, `push_patch`) and
+/// `<form action>` stay on `InternalRoute`.
+///
+/// Valid forms: rooted internal paths (`/path`), fragment-only (`#anchor`),
+/// query-only (`?query`), and validated external `http://`/`https://` URLs.
+/// All constructors validate their input; there is no unchecked path.
+///
+/// ```
+/// use dreamvm_liveview::Href;
+/// assert!(Href::parse("/internal/path").is_ok());
+/// assert!(Href::parse("#anchor").is_ok());
+/// assert!(Href::parse("?query=1").is_ok());
+/// assert!(Href::parse("https://example.com/path").is_ok());
+/// assert!(Href::parse("javascript:alert(1)").is_err());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Href(HrefInner);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HrefInner {
+    Internal(InternalRoute),
+    FragmentOrQuery(String),
+    External(ExternalUrl),
+}
+
+impl Href {
+    /// Parse any valid `href` form.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidRoute`] for invalid URL syntax.
+    pub fn parse<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, ViewError> {
+        let cow = text.into();
+        if cow.starts_with('/') {
+            Ok(Self(HrefInner::Internal(InternalRoute::parse(cow)?)))
+        } else if cow.starts_with('#') || cow.starts_with('?') {
+            validate_href_str(&cow)?;
+            Ok(Self(HrefInner::FragmentOrQuery(cow.into_owned())))
+        } else {
+            Ok(Self(HrefInner::External(ExternalUrl::parse(cow)?)))
+        }
+    }
+
+    /// Validated fragment-only reference (`#anchor`).
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidRoute`] if the text does not start with `#`
+    /// or contains prohibited characters.
+    pub fn fragment<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, ViewError> {
+        let cow = text.into();
+        if !cow.starts_with('#') {
+            return Err(ViewError::InvalidRoute);
+        }
+        validate_href_str(&cow)?;
+        Ok(Self(HrefInner::FragmentOrQuery(cow.into_owned())))
+    }
+
+    /// Validated query-only reference (`?key=value`).
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidRoute`] if the text does not start with `?`
+    /// or contains prohibited characters.
+    pub fn query<'a>(text: impl Into<std::borrow::Cow<'a, str>>) -> Result<Self, ViewError> {
+        let cow = text.into();
+        if !cow.starts_with('?') {
+            return Err(ViewError::InvalidRoute);
+        }
+        validate_href_str(&cow)?;
+        Ok(Self(HrefInner::FragmentOrQuery(cow.into_owned())))
+    }
+
+    /// Borrow the validated encoded destination.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            HrefInner::Internal(r) => r.as_str(),
+            HrefInner::FragmentOrQuery(s) => s,
+            HrefInner::External(u) => u.as_str(),
+        }
+    }
+}
+
+impl From<InternalRoute> for Href {
+    fn from(r: InternalRoute) -> Self {
+        Self(HrefInner::Internal(r))
+    }
+}
+
+impl From<ExternalUrl> for Href {
+    fn from(u: ExternalUrl) -> Self {
+        Self(HrefInner::External(u))
+    }
+}
+
+impl Field for Href {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        Self::parse(String::read(v, b)?)
+    }
+    fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
+        self.as_str().to_owned().write(b)
+    }
+}
+
+impl Display for Href {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Href {}
+    impl Sealed for super::InternalRoute {}
+    impl Sealed for super::ExternalUrl {}
+}
+
+/// Sealed attribute encoder for `href` attributes. Dynamic `href` accepts
+/// [`Href`], [`InternalRoute`], or [`ExternalUrl`].
+pub trait AttributeHref: Field + sealed::Sealed {
+    /// Borrow the validated URL text.
+    fn href_text(&self) -> &str;
+}
+
+impl AttributeHref for Href {
+    fn href_text(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AttributeHref for InternalRoute {
+    fn href_text(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AttributeHref for ExternalUrl {
+    fn href_text(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Validated `href` attribute with HTML escaping.
+///
+/// # Errors
+/// Returns [`ViewError::InvalidField`] outside href, or size/allocation errors.
+#[doc(hidden)]
+pub fn attribute_href<T: AttributeHref>(
+    v: &T,
+    name: &'static str,
+    b: &ProjectionBudget,
+) -> Result<Dynamic, ViewError> {
+    if !name.eq_ignore_ascii_case("href") {
+        return Err(ViewError::InvalidField);
+    }
+    attribute(v.href_text(), name, b)
+}
+
+/// Typed attribute encoders supporting both direct values and `Option<T>`.
+/// `None` omits the entire attribute (the leading space included in the
+/// dynamic slot), producing an empty binary that `dispatch.rs:645` encodes
+/// as `<<>>` — never `nil` = `Unchanged`.
+pub mod presence {
+    use super::*;
+
+    mod sealed_present {
+        use super::*;
+
+        pub trait SealedPresent<Kind> {}
+
+        impl<T: AttributeText> SealedPresent<Text> for T {}
+        impl SealedPresent<Boolean> for bool {}
+        impl SealedPresent<Route> for InternalRoute {}
+        impl<T: AttributeHref> SealedPresent<HrefKind> for T {}
+        impl<T: AttributeNumber> SealedPresent<Number> for T {}
+        impl SealedPresent<ViewBoxKind> for ViewBox {}
+        impl SealedPresent<TranslateKind> for Translate {}
+
+        impl<T: AttributeText> SealedPresent<Text> for Option<T> {}
+        impl SealedPresent<Boolean> for Option<bool> {}
+        impl SealedPresent<Route> for Option<InternalRoute> {}
+        impl<T: AttributeHref> SealedPresent<HrefKind> for Option<T> {}
+        impl<T: AttributeNumber> SealedPresent<Number> for Option<T> {}
+        impl SealedPresent<ViewBoxKind> for Option<ViewBox> {}
+        impl SealedPresent<TranslateKind> for Option<Translate> {}
+    }
+
+    /// Encode an attribute value: direct types render normally, `Option`
+    /// types render `Some` normally and omit on `None`.
+    pub trait Present<Kind>: sealed_present::SealedPresent<Kind> + Field {
+        /// Encode the attribute, or produce an empty dynamic when absent.
+        ///
+        /// # Errors
+        /// Returns [`ViewError`] when the budget is exhausted or the value is invalid.
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError>;
+    }
+
+    /// Text attribute kind marker.
+    pub struct Text;
+    /// Boolean attribute kind marker.
+    pub struct Boolean;
+    /// Internal route attribute kind marker.
+    pub struct Route;
+    /// Href attribute kind marker.
+    pub struct HrefKind;
+    /// Numeric attribute kind marker.
+    pub struct Number;
+    /// SVG viewBox attribute kind marker.
+    pub struct ViewBoxKind;
+    /// Translate attribute kind marker.
+    pub struct TranslateKind;
+
+    fn omitted(b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+        b.nodes(1)?;
+        Ok(Dynamic::empty())
+    }
+
+    // -- Direct-type Present impls --
+
+    impl<T: AttributeText> Present<Text> for T {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_text(self, name, b)
+        }
+    }
+
+    impl Present<Boolean> for bool {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_boolean(self, name, b)
+        }
+    }
+
+    impl Present<Route> for InternalRoute {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_route(self, name, b)
+        }
+    }
+
+    impl<T: AttributeHref> Present<HrefKind> for T {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_href(self, name, b)
+        }
+    }
+
+    impl<T: AttributeNumber> Present<Number> for T {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_number(self, name, b)
+        }
+    }
+
+    impl Present<ViewBoxKind> for ViewBox {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_view_box(self, name, b)
+        }
+    }
+
+    impl Present<TranslateKind> for Translate {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            attribute_translate(self, name, b)
+        }
+    }
+
+    // -- Option<T> Present impls --
+
+    impl<T: AttributeText> Present<Text> for Option<T> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_text(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl Present<Boolean> for Option<bool> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_boolean(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl Present<Route> for Option<InternalRoute> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_route(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl<T: AttributeHref> Present<HrefKind> for Option<T> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_href(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl<T: AttributeNumber> Present<Number> for Option<T> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_number(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl Present<ViewBoxKind> for Option<ViewBox> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_view_box(v, name, b),
+                None => omitted(b),
+            }
+        }
+    }
+
+    impl Present<TranslateKind> for Option<Translate> {
+        fn present(&self, name: &'static str, b: &ProjectionBudget) -> Result<Dynamic, ViewError> {
+            match self {
+                Some(v) => attribute_translate(v, name, b),
+                None => omitted(b),
+            }
+        }
     }
 }
 
@@ -368,6 +837,7 @@ fn text_attribute_name(name: &str) -> bool {
             || name.eq_ignore_ascii_case("title")
             || name.eq_ignore_ascii_case("name")
             || name.eq_ignore_ascii_case("value")
+            || name.eq_ignore_ascii_case("datetime")
             || name.get(..5).is_some_and(|p| {
                 p.eq_ignore_ascii_case("aria-") || p.eq_ignore_ascii_case("data-")
             })

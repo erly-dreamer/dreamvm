@@ -5,11 +5,11 @@
 //! - `> 32`-key `HDR_HAMT_NODE` fallback for both atom-keyed assigns and binary-keyed client payloads,
 //! - Full signed `i64` range (`i64::MIN..=i64::MAX`) asserting both the decoded value and its
 //!   `TAG_SMALL` or boxed `HDR_BIG_INT` representation,
-//! - The `:ready` 6-tuple (including reply, push and navigation shapes),
+//! - The `:ready` 7-tuple (including reply, push, navigation, and flash shapes),
 //!   `EventOutcome::NoReply` (`nil`), and `EventOutcome::Reply` pairs,
 //! - HTML-escaped `render_dynamics` with `__changed__` map tracking and `[]` rejection
 //!   (the tracked `nil`-atom input is covered separately by `scalar_roundtrip.rs`),
-//! - Direct `TAG_OVERFLOW` spilled inputs across `mount/5`, `handle_event/4`, and `render_dynamics/3`.
+//! - Direct `TAG_OVERFLOW` spilled inputs across `mount/6`, `handle_event/4`, and `render_dynamics/3`.
 
 #![forbid(unsafe_code)]
 
@@ -387,7 +387,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
     let self_pid = RawWord::local_pid(0, 1, 7);
 
     let tpl_bif = lookup_core_liveview_bif("template", 1).expect("template/1 registered");
-    let mount_bif = lookup_core_liveview_bif("mount", 5).expect("mount/5 registered");
+    let mount_bif = lookup_core_liveview_bif("mount", 6).expect("mount/6 registered");
     let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
     let info_bif = lookup_core_liveview_bif("handle_info", 3).expect("handle_info/3 registered");
     let render_bif =
@@ -459,6 +459,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
                 let session_w =
                     alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_title, v_title)]).expect("session");
                 let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("connect");
+                let assigns_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("assigns");
                 invoke_core_bif(
                     ctx,
                     &atoms,
@@ -470,6 +471,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
                         params_w,
                         session_w,
                         connect_w,
+                        assigns_w,
                         RawWord::atom(ATOM_TRUE),
                     ],
                 )
@@ -479,7 +481,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
             .0;
 
         let ready_tup = read_tuple_elems(&turn, mounted_action);
-        assert_eq!(ready_tup.len(), 6);
+        assert_eq!(ready_tup.len(), 7);
         assert_eq!(ready_tup[0], RawWord::atom(atoms.intern("ready")));
         assert_eq!(ready_tup[1], RawWord::atom(atoms.intern("nil")));
         let assigns_map = ready_tup[2];
@@ -504,6 +506,8 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         );
         assert_eq!(ready_tup[4], RawWord::atom(atoms.intern("nil")));
         assert_eq!(ready_tup[5], RawWord::small(0), "linked into the host");
+        let flashes = read_list_elems(&turn, ready_tup[6]);
+        assert!(flashes.is_empty(), "no flash ops from mount");
 
         // Atom keys sit in atom-index order, as in OTP; compare them as a set.
         let kv = read_flatmap_atom_keys_and_vals(&turn, &atoms, assigns_map);
@@ -604,7 +608,7 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let bump_tup = read_tuple_elems(&owner, bump_out);
-    assert_eq!(bump_tup.len(), 6);
+    assert_eq!(bump_tup.len(), 7);
     assert_eq!(bump_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(bump_tup[1], RawWord::atom(atoms.intern("nil")));
     let fields_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, bump_tup[2]);
@@ -614,6 +618,8 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
     let (bump_name, bump_pairs) = read_push_entry(&owner, bump_pushes[0]);
     assert_eq!(bump_name, "bumped");
     assert_eq!(bump_pairs, vec![("zebra".to_owned(), RawWord::small(125))]);
+    let bump_flashes = read_list_elems(&owner, bump_tup[6]);
+    assert!(bump_flashes.is_empty(), "no flash ops from bump event");
 
     let reply_out = owner
         .with_bif_ctx(|ctx| {
@@ -716,13 +722,15 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let info_unk_tup = read_tuple_elems(&owner, info_unknown);
-    assert_eq!(info_unk_tup.len(), 6);
+    assert_eq!(info_unk_tup.len(), 7);
     assert_eq!(info_unk_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(info_unk_tup[1], RawWord::atom(atoms.intern("nil")));
     assert!(read_flatmap_atom_keys_and_vals(&owner, &atoms, info_unk_tup[2]).is_empty());
     assert!(info_unk_tup[3].is_nil());
     assert_eq!(info_unk_tup[4], RawWord::atom(atoms.intern("nil")));
     assert_eq!(info_unk_tup[5], RawWord::atom(atoms.intern("nil")));
+    let info_flashes = read_list_elems(&owner, info_unk_tup[6]);
+    assert!(info_flashes.is_empty(), "no flash ops from unknown info");
 }
 
 #[test]
@@ -882,7 +890,7 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
         .expect("bif ctx")
         .0;
     let hamt_tup = read_tuple_elems(&owner, hamt_event_res);
-    assert_eq!(hamt_tup.len(), 6);
+    assert_eq!(hamt_tup.len(), 7);
     assert_eq!(hamt_tup[0], RawWord::atom(atoms.intern("ready")));
     assert_eq!(hamt_tup[1], RawWord::atom(atoms.intern("nil")));
     let hamt_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[2]);
@@ -895,6 +903,8 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
         hamt_push_pairs,
         vec![("zebra".to_owned(), RawWord::small(555))]
     );
+    let hamt_flashes = read_list_elems(&owner, hamt_tup[6]);
+    assert!(hamt_flashes.is_empty(), "no flash ops from hamt event");
 }
 
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
@@ -969,7 +979,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
 
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 11);
-    let mount_bif = lookup_core_liveview_bif("mount", 5).expect("mount/5 registered");
+    let mount_bif = lookup_core_liveview_bif("mount", 6).expect("mount/6 registered");
     let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
 
     let mut owner = RegionOwner::with_capacity(2048, 64);
@@ -986,6 +996,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
             .expect("params");
             let session_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("session");
             let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("connect");
+            let assigns_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("assigns");
             let res = invoke_core_bif(
                 ctx,
                 &atoms,
@@ -997,6 +1008,7 @@ fn core_liveview_guardrail15_runtime_atom_index_order_differs_from_utf8_order() 
                     params_w,
                     session_w,
                     connect_w,
+                    assigns_w,
                     RawWord::atom(ATOM_FALSE),
                 ],
             )
@@ -1134,7 +1146,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 12);
-    let mount_bif = lookup_core_liveview_bif("mount", 5).expect("mount/5 registered");
+    let mount_bif = lookup_core_liveview_bif("mount", 6).expect("mount/6 registered");
     let event_bif = lookup_core_liveview_bif("handle_event", 4).expect("handle_event/4 registered");
     let render_bif =
         lookup_core_liveview_bif("render_dynamics", 3).expect("render_dynamics/3 registered");
@@ -1173,6 +1185,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
                 alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_title, v_title)]).expect("session");
             assert!(session_w.as_overflow_ref().is_some(), "session in overflow");
             let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("connect");
+            let assigns_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).expect("assigns");
 
             let mount_res = invoke_core_bif(
                 ctx,
@@ -1185,6 +1198,7 @@ fn core_liveview_guardrail2_tag_overflow_spilled_inputs_roundtrip() {
                     params_w,
                     session_w,
                     connect_w,
+                    assigns_w,
                     RawWord::atom(ATOM_FALSE),
                 ],
             )
@@ -1325,7 +1339,7 @@ fn linked_dispatch_validates_connected_flag_static_assigns_unit_payload_and_limi
     let self_pid = RawWord::local_pid(0, 1, 21);
 
     let event_bif = lookup_core_liveview_bif("handle_event", 4).unwrap();
-    let mount_bif = lookup_core_liveview_bif("mount", 5).unwrap();
+    let mount_bif = lookup_core_liveview_bif("mount", 6).unwrap();
     let render_bif = lookup_core_liveview_bif("render_dynamics", 3).unwrap();
     let tpl_bif = lookup_core_liveview_bif("template", 1).unwrap();
 
@@ -1343,7 +1357,7 @@ fn linked_dispatch_validates_connected_flag_static_assigns_unit_payload_and_limi
                     &ets,
                     self_pid,
                     mount_bif,
-                    &[key_w, empty_map, empty_map, empty_map, connected],
+                    &[key_w, empty_map, empty_map, empty_map, empty_map, connected],
                 )
             })
             .unwrap()
@@ -1525,7 +1539,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
     let self_pid = RawWord::local_pid(0, 1, 22);
-    let mount_bif = lookup_core_liveview_bif("mount", 5).unwrap();
+    let mount_bif = lookup_core_liveview_bif("mount", 6).unwrap();
 
     // 1. Shifted HDR_SUB_BIN in both HeapBin (<=64B) and RefcBin (>64B),
     //    for both map key lookup and value extraction, plus TAG_OVERFLOW sub-bin.
@@ -1570,6 +1584,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
                 let session_w =
                     alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_mode, v_mode)]).unwrap();
                 let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                let assigns_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
                 invoke_core_bif(
                     ctx,
                     &atoms,
@@ -1581,6 +1596,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
                         params_w,
                         session_w,
                         connect_w,
+                        assigns_w,
                         RawWord::atom(ATOM_FALSE),
                     ],
                 )
@@ -1614,6 +1630,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
                 let session_w =
                     alloc_flatmap_pairs_raw(&mut ctx.heap, &[(k_mode, v_mode)]).unwrap();
                 let connect_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
+                let assigns_w = alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap();
                 invoke_core_bif(
                     ctx,
                     &atoms,
@@ -1625,6 +1642,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
                         params_w,
                         session_w,
                         connect_w,
+                        assigns_w,
                         RawWord::atom(ATOM_FALSE),
                     ],
                 )
@@ -1666,6 +1684,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
             let v_mode = sink.write_binary(b"rows_cap").unwrap();
             let session_w = sink.write_map_pairs(&[(k_mode, v_mode)]).unwrap();
             let connect_w = sink.write_map_pairs(&[]).unwrap();
+            let assigns_w = sink.write_map_pairs(&[]).unwrap();
             let key_w = sink.write_binary(b"core_sub_bin_view").unwrap();
             invoke_core_bif(
                 ctx,
@@ -1678,6 +1697,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
                     params_w,
                     session_w,
                     connect_w,
+                    assigns_w,
                     RawWord::atom(ATOM_FALSE),
                 ],
             )
@@ -1887,4 +1907,91 @@ fn native_codecs_enforce_row_and_route_limits_before_materialization() {
     let decoded_vb = dreamvm_liveview::ViewBox::decode_beam(&dec_vb, read_vb.brand(vbox_raw))
         .expect("padded ViewBox over 64 KiB must still decode");
     assert_eq!(decoded_vb.to_string(), "0 0 1 1");
+}
+
+#[test]
+fn url_types_decode_shifted_sub_bin_and_overflow() {
+    use dreamvm::__private::core_heap::binary::alloc_sub_bin_raw;
+
+    let atoms = AtomTable::with_bootstrap();
+
+    for spill_overflow in [false, true] {
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        let route_text = b"/page?q=1";
+        let url_text = b"https://example.com/p";
+        let shifted_route_backing = shift_bytes_right(route_text, 3);
+        let shifted_url_backing = shift_bytes_right(url_text, 3);
+
+        let ((route_raw, url_raw), overflow) = owner
+            .with_bif_ctx(|ctx| {
+                let r_orig = alloc_binary_raw(&mut ctx.heap, &shifted_route_backing);
+                let u_orig = alloc_binary_raw(&mut ctx.heap, &shifted_url_backing);
+                let saved_top = ctx.heap.young_top;
+                if spill_overflow {
+                    ctx.heap.young_top = ctx.heap.young.len();
+                }
+                let r_sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 3, r_orig, 0, route_text.len())
+                    .expect("route sub_bin");
+                let u_sub = alloc_sub_bin_raw(&mut ctx.heap, 0, 3, u_orig, 0, url_text.len())
+                    .expect("url sub_bin");
+                if spill_overflow {
+                    ctx.heap.young_top = saved_top;
+                }
+                (r_sub, u_sub)
+            })
+            .unwrap();
+
+        let read = TurnRead::new(
+            [
+                &owner.young[..owner.young_top],
+                &owner.old[..owner.old_top],
+                &owner.lit,
+                &[],
+            ],
+            &owner.bins,
+        )
+        .with_overflow(overflow.as_ref().map(|o| o.words.as_slice()));
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(&read, &atoms, &scratch);
+
+        let route = dreamvm_liveview::InternalRoute::decode_beam(&dec, read.brand(route_raw))
+            .expect("InternalRoute from shifted sub_bin");
+        assert_eq!(route.as_str(), "/page?q=1");
+
+        let url = dreamvm_liveview::ExternalUrl::decode_beam(&dec, read.brand(url_raw))
+            .expect("ExternalUrl from shifted sub_bin");
+        assert_eq!(url.as_str(), "https://example.com/p");
+
+        let href = dreamvm_liveview::Href::decode_beam(&dec, read.brand(route_raw))
+            .expect("Href from shifted sub_bin (route)");
+        assert_eq!(href.as_str(), "/page?q=1");
+    }
+
+    // Non-whole-byte bitstring must be rejected.
+    let mut owner = RegionOwner::with_capacity(4096, 64);
+    let bitstring_raw = owner
+        .with_bif_ctx(|ctx| {
+            let orig = alloc_binary_raw(&mut ctx.heap, b"/page");
+            alloc_sub_bin_raw(&mut ctx.heap, 3, 0, orig, 0, 4).expect("bitstring sub_bin")
+        })
+        .unwrap()
+        .0;
+    let read = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let scratch = TurnByteScratch::new();
+    let dec = TurnDecoder::new(&read, &atoms, &scratch);
+
+    let err = dreamvm_liveview::InternalRoute::decode_beam(&dec, read.brand(bitstring_raw));
+    assert!(err.is_err(), "bitstring must be rejected");
+    let err = dreamvm_liveview::ExternalUrl::decode_beam(&dec, read.brand(bitstring_raw));
+    assert!(err.is_err(), "bitstring must be rejected");
+    let err = dreamvm_liveview::Href::decode_beam(&dec, read.brand(bitstring_raw));
+    assert!(err.is_err(), "bitstring must be rejected");
 }

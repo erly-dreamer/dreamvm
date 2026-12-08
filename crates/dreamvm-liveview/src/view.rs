@@ -19,8 +19,20 @@ use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
 use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
 use dreamvm::imports::ImportError;
 use dreamvm::messaging::Request;
+use dreamvm::prelude::Atom;
 use dreamvm::process::{Mfa, Pid, ProcessDest};
 use dreamvm::resources::ResourceOwner;
+
+/// Ordered flash operations applied before navigation in `dreamvm_liveview_adapter.ex`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlashOp {
+    /// Set a flash key to a message.
+    Put(String, String),
+    /// Clear all flash entries.
+    ClearAll,
+    /// Clear a single flash key.
+    ClearKey(String),
+}
 
 /// Optional acknowledgement of a client event.
 #[derive(Debug)]
@@ -36,7 +48,9 @@ pub enum EventOutcome {
 #[derive(Default, Debug)]
 pub struct ViewEffects {
     pub(crate) pushes: Vec<(String, Vec<(String, Value)>)>,
+    pub(crate) flash_ops: Vec<FlashOp>,
     pub(crate) navigation: Option<Navigation>,
+    pub(crate) discarded_flash_cost: (usize, usize),
     budget: ProjectionBudget,
 }
 
@@ -92,6 +106,63 @@ impl ViewEffects {
             .try_reserve(1)
             .map_err(|_| ViewError::AllocationRefused)?;
         self.pushes.push((name.to_owned(), pairs));
+        Ok(())
+    }
+
+    /// Queue a Phoenix flash message, applied with `Phoenix.LiveView.put_flash/3`
+    /// before any navigation so it survives `push_navigate`.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn put_flash(
+        &mut self,
+        kind: impl AsRef<str>,
+        message: impl AsRef<str>,
+    ) -> Result<(), ViewError> {
+        let (kind, message) = (kind.as_ref(), message.as_ref());
+        self.budget.nodes(crate::dispatch::FLASH_PUT_NODES)?;
+        crate::dispatch::admit_text(kind, &self.budget)?;
+        crate::dispatch::admit_text(message, &self.budget)?;
+        self.flash_ops
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.flash_ops
+            .push(FlashOp::Put(kind.to_owned(), message.to_owned()));
+        Ok(())
+    }
+
+    /// Clear all flash entries. Replaces prior queued flash operations in this
+    /// turn with a single `ClearAll`, retaining the already-spent budget.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit if the budget is exhausted.
+    pub fn clear_flash(&mut self) -> Result<(), ViewError> {
+        self.budget.nodes(crate::dispatch::FLASH_CLEAR_NODES)?;
+        for op in &self.flash_ops {
+            let (n, b) = crate::dispatch::flash_op_cost(op);
+            self.discarded_flash_cost.0 += n;
+            self.discarded_flash_cost.1 += b;
+        }
+        self.flash_ops.clear();
+        self.flash_ops
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.flash_ops.push(FlashOp::ClearAll);
+        Ok(())
+    }
+
+    /// Clear a single flash key.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn clear_flash_key(&mut self, kind: impl AsRef<str>) -> Result<(), ViewError> {
+        let kind = kind.as_ref();
+        self.budget.nodes(crate::dispatch::FLASH_CLEAR_KEY_NODES)?;
+        crate::dispatch::admit_text(kind, &self.budget)?;
+        self.flash_ops
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.flash_ops.push(FlashOp::ClearKey(kind.to_owned()));
         Ok(())
     }
 
@@ -172,6 +243,37 @@ impl<A> ViewReady<A> {
         Ok(self)
     }
 
+    /// Queue a Phoenix flash message; see [`ViewEffects::put_flash`].
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn put_flash(
+        mut self,
+        kind: impl AsRef<str>,
+        message: impl AsRef<str>,
+    ) -> Result<Self, ViewError> {
+        self.effects.put_flash(kind, message)?;
+        Ok(self)
+    }
+
+    /// Clear all flash entries; see [`ViewEffects::clear_flash`].
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit if the budget is exhausted.
+    pub fn clear_flash(mut self) -> Result<Self, ViewError> {
+        self.effects.clear_flash()?;
+        Ok(self)
+    }
+
+    /// Clear a single flash key; see [`ViewEffects::clear_flash_key`].
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn clear_flash_key(mut self, kind: impl AsRef<str>) -> Result<Self, ViewError> {
+        self.effects.clear_flash_key(kind)?;
+        Ok(self)
+    }
+
     /// Select a live patch.
     ///
     /// # Errors
@@ -249,7 +351,7 @@ pub(crate) type StepFn<T> =
 pub struct ViewStep<A>(pub(crate) Step<A>);
 
 pub(crate) enum Step<A> {
-    Ready(ViewReady<A>),
+    Ready(Box<ViewReady<A>>),
     Async(StepFn<ViewReady<A>>),
 }
 
@@ -262,7 +364,7 @@ impl<A> ViewStep<A> {
 
 impl<A> From<ViewReady<A>> for ViewStep<A> {
     fn from(ready: ViewReady<A>) -> Self {
-        Self(Step::Ready(ready))
+        Self(Step::Ready(Box::new(ready)))
     }
 }
 
@@ -298,6 +400,31 @@ impl Request for Never {
     type Reply = Never;
 }
 
+/// Three-state host assign representation distinguishing absence from an
+/// explicit `:nil` value.
+///
+/// `MountCtx::try_host_assign<T>` classifies the incoming map entry FIRST at
+/// the map-lookup layer BEFORE calling `T::read`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostAssign<T> {
+    /// The key was absent from the incoming map.
+    Absent,
+    /// The key was present but mapped to `:nil`.
+    Nil,
+    /// The key was present and decoded as `T`.
+    Present(T),
+}
+
+impl<T> HostAssign<T> {
+    /// Collapse `Absent` and `Nil` to `None`.
+    pub fn into_option(self) -> Option<T> {
+        match self {
+            Self::Absent | Self::Nil => None,
+            Self::Present(v) => Some(v),
+        }
+    }
+}
+
 /// Read-only context for [`LiveView::mount`] and [`LiveView::handle_params`].
 ///
 /// Those callbacks borrow the Phoenix process's heap, so they cannot call BEAM
@@ -306,7 +433,11 @@ impl Request for Never {
 pub struct MountCtx<'a> {
     pub(crate) pid: &'a Pid,
     pub(crate) connected: bool,
+    pub(crate) live_action: Option<String>,
     pub(crate) budget: &'a ProjectionBudget,
+    pub(crate) flash_ops: std::cell::RefCell<Vec<FlashOp>>,
+    pub(crate) discarded_flash_cost: std::cell::Cell<(usize, usize)>,
+    pub(crate) host_assigns: Option<crate::MapValueRef<'a>>,
 }
 
 impl MountCtx<'_> {
@@ -323,15 +454,148 @@ impl MountCtx<'_> {
         self.connected
     }
 
+    /// Phoenix router action (`live "/items/new", ItemsLive, :new`) from
+    /// `socket.assigns.live_action`, as its atom name. `None` when the route
+    /// declares no action. Rust assigns never overwrite it.
+    #[must_use]
+    pub fn live_action(&self) -> Option<&str> {
+        self.live_action.as_deref()
+    }
+
     /// Shared ledger for every field this callback decodes.
     #[must_use]
     pub const fn budget(&self) -> &ProjectionBudget {
         self.budget
     }
 
+    /// Read a host-side assign from the socket assigns map.
+    ///
+    /// Uses [`Field::missing`] for an absent key and [`Field::read`] for a
+    /// present term. `host_assign::<Option<T>>("k")` yields `Ok(None)` for
+    /// BOTH an absent key and a present `:nil` value.
+    ///
+    /// Available in `mount` and `handle_params`. Values needed in
+    /// `handle_event`, `handle_info`, or `render` belong in the declared
+    /// [`Assigns`] struct.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] if the key exceeds 255 characters,
+    /// the assigns map is unavailable, or the field cannot be decoded.
+    pub fn host_assign<T: Field>(&self, key: &str) -> Result<T, ViewError> {
+        if key.chars().count() > 255 {
+            return Err(ViewError::InvalidField);
+        }
+        let assigns = self.host_assigns.ok_or(ViewError::InvalidField)?;
+        self.budget.nodes(1)?;
+        let key_atom = Atom::try_from(key).map_err(|_| ViewError::InvalidField)?;
+        assigns
+            .with_atom_map_value_budgeted(&key_atom, &self.budget.lookups, |v| {
+                T::read(v, self.budget)
+            })?
+            .unwrap_or_else(T::missing)
+    }
+
+    /// Read a host-side assign with three-state classification.
+    ///
+    /// Classifies the map entry BEFORE calling `T::read`:
+    /// - Absent key -> `Ok(HostAssign::Absent)`
+    /// - Present `:nil` -> `Ok(HostAssign::Nil)`
+    /// - Present non-`:nil` -> decodes via `T::read` -> `Ok(HostAssign::Present(val))`
+    ///
+    /// `try_host_assign::<Option<T>>("k")` returns `Absent`, `Nil`, or
+    /// `Present(Some(val))`.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] if the key exceeds 255 characters,
+    /// the assigns map is unavailable, or the field cannot be decoded.
+    pub fn try_host_assign<T: Field>(&self, key: &str) -> Result<HostAssign<T>, ViewError> {
+        if key.chars().count() > 255 {
+            return Err(ViewError::InvalidField);
+        }
+        let assigns = self.host_assigns.ok_or(ViewError::InvalidField)?;
+        self.budget.nodes(1)?;
+        let key_atom = Atom::try_from(key).map_err(|_| ViewError::InvalidField)?;
+        assigns
+            .with_atom_map_value_budgeted(&key_atom, &self.budget.lookups, |v| {
+                if v.as_atom()?.is_some_and(|a| a.as_str() == "nil") {
+                    Ok(HostAssign::<T>::Nil)
+                } else {
+                    T::read(v, self.budget).map(HostAssign::Present)
+                }
+            })?
+            .unwrap_or(Ok(HostAssign::Absent))
+    }
+
+    /// Queue a Phoenix flash message, applied before navigation.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn put_flash(
+        &self,
+        kind: impl AsRef<str>,
+        message: impl AsRef<str>,
+    ) -> Result<(), ViewError> {
+        let (kind, message) = (kind.as_ref(), message.as_ref());
+        self.budget.nodes(crate::dispatch::FLASH_PUT_NODES)?;
+        crate::dispatch::admit_text(kind, self.budget)?;
+        crate::dispatch::admit_text(message, self.budget)?;
+        let mut ops = self.flash_ops.borrow_mut();
+        ops.try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        ops.push(FlashOp::Put(kind.to_owned(), message.to_owned()));
+        Ok(())
+    }
+
+    /// Clear all flash entries, replacing prior queued ops in this turn.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit if the budget is exhausted.
+    pub fn clear_flash(&self) -> Result<(), ViewError> {
+        self.budget.nodes(crate::dispatch::FLASH_CLEAR_NODES)?;
+        let mut ops = self.flash_ops.borrow_mut();
+        let mut cost = self.discarded_flash_cost.get();
+        for op in ops.iter() {
+            let (n, b) = crate::dispatch::flash_op_cost(op);
+            cost.0 += n;
+            cost.1 += b;
+        }
+        self.discarded_flash_cost.set(cost);
+        ops.clear();
+        ops.try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        ops.push(FlashOp::ClearAll);
+        Ok(())
+    }
+
+    /// Clear a single flash key.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn clear_flash_key(&self, kind: impl AsRef<str>) -> Result<(), ViewError> {
+        let kind = kind.as_ref();
+        self.budget.nodes(crate::dispatch::FLASH_CLEAR_KEY_NODES)?;
+        crate::dispatch::admit_text(kind, self.budget)?;
+        let mut ops = self.flash_ops.borrow_mut();
+        ops.try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        ops.push(FlashOp::ClearKey(kind.to_owned()));
+        Ok(())
+    }
+
+    pub(crate) fn take_flash_ops(&self) -> Vec<FlashOp> {
+        self.flash_ops.take()
+    }
+
+    pub(crate) fn discarded_flash_cost(&self) -> (usize, usize) {
+        self.discarded_flash_cost.get()
+    }
+
     /// Finish the callback with no outgoing effects.
     pub fn ready<A>(&self, assigns: A) -> ViewStep<A> {
-        ViewStep::ready(assigns)
+        let mut result = ViewReady::new(assigns);
+        result.effects.flash_ops = self.take_flash_ops();
+        result.effects.discarded_flash_cost = self.discarded_flash_cost.take();
+        result.into()
     }
 
     /// Finish the callback in an async step that can call BEAM code and
@@ -359,7 +623,12 @@ impl MountCtx<'_> {
             > + Send
             + 'static,
     {
-        ViewStep(Step::Async(Box::new(step)))
+        let mut pending_flash = self.take_flash_ops();
+        ViewStep(Step::Async(Box::new(move |ctx| {
+            pending_flash.append(&mut ctx.flash_ops);
+            ctx.flash_ops = pending_flash;
+            step(ctx)
+        })))
     }
 }
 
@@ -374,14 +643,24 @@ impl MountCtx<'_> {
 pub struct ViewCtx<'inv> {
     bif: BifAsyncCtx<'inv>,
     connected: bool,
+    live_action: Option<String>,
+    pub(crate) flash_ops: Vec<FlashOp>,
+    pub(crate) discarded_flash_cost: (usize, usize),
     budget: ProjectionBudget,
 }
 
 impl<'inv> ViewCtx<'inv> {
-    pub(crate) fn new(bif: BifAsyncCtx<'inv>, connected: bool) -> Self {
+    pub(crate) fn new(
+        bif: BifAsyncCtx<'inv>,
+        connected: bool,
+        live_action: Option<String>,
+    ) -> Self {
         Self {
             bif,
             connected,
+            live_action,
+            flash_ops: Vec::new(),
+            discarded_flash_cost: (0, 0),
             budget: ProjectionBudget::default(),
         }
     }
@@ -398,10 +677,73 @@ impl<'inv> ViewCtx<'inv> {
         self.connected
     }
 
+    /// Phoenix router action (`live "/items/new", ItemsLive, :new`) from
+    /// `socket.assigns.live_action`, as its atom name. `None` when the route
+    /// declares no action. Rust assigns never overwrite it.
+    #[must_use]
+    pub fn live_action(&self) -> Option<&str> {
+        self.live_action.as_deref()
+    }
+
     /// Fresh ledger for values this callback builds.
     #[must_use]
     pub const fn budget(&self) -> &ProjectionBudget {
         &self.budget
+    }
+
+    /// Queue a Phoenix flash message, applied before navigation.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn put_flash(
+        &mut self,
+        kind: impl AsRef<str>,
+        message: impl AsRef<str>,
+    ) -> Result<(), ViewError> {
+        let (kind, message) = (kind.as_ref(), message.as_ref());
+        self.budget.nodes(crate::dispatch::FLASH_PUT_NODES)?;
+        crate::dispatch::admit_text(kind, &self.budget)?;
+        crate::dispatch::admit_text(message, &self.budget)?;
+        self.flash_ops
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.flash_ops
+            .push(FlashOp::Put(kind.to_owned(), message.to_owned()));
+        Ok(())
+    }
+
+    /// Clear all flash entries, replacing prior queued ops in this turn.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit if the budget is exhausted.
+    pub fn clear_flash(&mut self) -> Result<(), ViewError> {
+        self.budget.nodes(crate::dispatch::FLASH_CLEAR_NODES)?;
+        for op in &self.flash_ops {
+            let (n, b) = crate::dispatch::flash_op_cost(op);
+            self.discarded_flash_cost.0 += n;
+            self.discarded_flash_cost.1 += b;
+        }
+        self.flash_ops.clear();
+        self.flash_ops
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.flash_ops.push(FlashOp::ClearAll);
+        Ok(())
+    }
+
+    /// Clear a single flash key.
+    ///
+    /// # Errors
+    /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before queueing.
+    pub fn clear_flash_key(&mut self, kind: impl AsRef<str>) -> Result<(), ViewError> {
+        let kind = kind.as_ref();
+        self.budget.nodes(crate::dispatch::FLASH_CLEAR_KEY_NODES)?;
+        crate::dispatch::admit_text(kind, &self.budget)?;
+        self.flash_ops
+            .try_reserve(1)
+            .map_err(|_| ViewError::AllocationRefused)?;
+        self.flash_ops.push(FlashOp::ClearKey(kind.to_owned()));
+        Ok(())
     }
 
     /// Resource owner tied to the Phoenix process's lifetime.

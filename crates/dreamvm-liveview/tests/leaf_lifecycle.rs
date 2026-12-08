@@ -29,6 +29,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 type Header = (Vec<String>, i64, bool);
 
 #[beam_module("dreamvm_liveview")]
+#[allow(clippy::too_many_arguments)]
 mod view {
     #[import]
     pub(super) fn mount(
@@ -36,6 +37,7 @@ mod view {
         params: HashMap<String, String>,
         session: HashMap<String, String>,
         connect: HashMap<String, String>,
+        assigns: HashMap<String, String>,
         connected: bool,
     ) -> OwnedTerm;
     #[import]
@@ -80,6 +82,7 @@ fn assert_only_the_opted_in_vm_serves_leaves(dev: &Vm, plain: &Vm, render_gen: u
     unserved(view::mount_blocking(
         node,
         VIEW.into(),
+        empty(),
         empty(),
         empty(),
         empty(),

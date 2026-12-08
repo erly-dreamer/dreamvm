@@ -27,7 +27,15 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 type Header = (Vec<String>, i64, bool);
 /// `{ready, Reply, Assigns, Pushes, Navigation, RenderGen}`.
-type Ready = (Atom, Atom, HashMap<Atom, i64>, Vec<u64>, Atom, u64);
+type Ready = (
+    Atom,
+    Atom,
+    HashMap<Atom, i64>,
+    Vec<u64>,
+    Atom,
+    u64,
+    Vec<u64>,
+);
 
 #[derive(Encode, Clone, Copy)]
 struct Counts {
@@ -36,6 +44,7 @@ struct Counts {
 }
 
 #[beam_module("dreamvm_liveview")]
+#[allow(clippy::too_many_arguments)]
 mod view {
     #[import]
     pub(super) fn mount(
@@ -43,6 +52,7 @@ mod view {
         params: HashMap<String, String>,
         session: HashMap<String, String>,
         connect: HashMap<String, String>,
+        assigns: HashMap<String, String>,
         connected: bool,
     ) -> Ready;
     #[import]
@@ -167,6 +177,7 @@ fn mount(vm: &Vm, name: &str) -> Option<Ready> {
         empty(),
         empty(),
         empty(),
+        empty(),
         true,
         TIMEOUT,
     )
@@ -218,7 +229,7 @@ fn leaf_views_reload_independently_and_keep_old_render_closures() {
     // Loading other crates leaves each crate's views in service.
     let source = views(&[("alpha", "count"), ("alpha_extra", "count")]);
     let report = leaves.load("lv_alpha", &[("lib.rs", &source)]).unwrap();
-    let mount = ("dreamvm_liveview".to_owned(), "mount".to_owned(), 5);
+    let mount = ("dreamvm_liveview".to_owned(), "mount".to_owned(), 6);
     assert!(report.updated_bifs.contains(&mount), "host routes views");
     let source = views(&[("beta", "total")]);
     leaves.load("lv_beta", &[("lib.rs", &source)]).unwrap();
@@ -278,7 +289,7 @@ fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
         leaves.load("lv_gated", &[("lib.rs", &source)]).unwrap();
     };
     load("count");
-    let (.., old) = mount(vm, "gated").unwrap();
+    let (_, _, _, _, _, old, _) = mount(vm, "gated").unwrap();
     std::thread::scope(|scope| {
         let callback = scope.spawn(|| {
             view::handle_event_blocking(
@@ -292,13 +303,13 @@ fn suspended_callback_keeps_its_generation(vm: &Vm, leaves: &leaf::Leaves) {
         });
         let reply_to = waiting.recv_timeout(TIMEOUT).unwrap();
         load("total");
-        let (_, _, assigns, _, _, new) = mount(vm, "gated").unwrap();
+        let (_, _, assigns, _, _, new, _) = mount(vm, "gated").unwrap();
         assert_eq!(assigns, HashMap::from([(atom("total"), 1)]));
         assert_ne!(old, new);
         assert_eq!(header(vm, "gated", new).0[0], "<p id=\"total\">");
 
         vm.node().reply(reply_to, 6_i64).unwrap();
-        let (_, _, assigns, _, _, finished) = callback.join().unwrap().unwrap();
+        let (_, _, assigns, _, _, finished, _) = callback.join().unwrap().unwrap();
         assert_eq!(assigns, HashMap::from([(atom("count"), 7)]));
         assert_eq!(finished, old);
         assert_eq!(header(vm, "gated", finished).0[0], "<p id=\"count\">");

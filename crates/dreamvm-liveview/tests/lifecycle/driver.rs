@@ -24,6 +24,7 @@ type Ready = (
     Vec<u64>,
     Atom,
     u64,
+    Vec<u64>,
 );
 
 #[derive(Encode)]
@@ -33,6 +34,7 @@ struct Wrapped {
 }
 
 #[beam_module("dreamvm_liveview")]
+#[allow(clippy::too_many_arguments)]
 mod view {
     #[import]
     pub(super) fn mount(
@@ -40,6 +42,7 @@ mod view {
         params: HashMap<String, String>,
         session: HashMap<String, String>,
         connect: HashMap<String, String>,
+        assigns: HashMap<String, String>,
         connected: bool,
     ) -> Ready;
     #[import]
@@ -54,7 +57,15 @@ mod view {
 }
 
 /// An ignored message changes no assign and keeps the socket's `RenderGen`.
-type Ignored = (Atom, Atom, HashMap<String, String>, Vec<u64>, Atom, Atom);
+type Ignored = (
+    Atom,
+    Atom,
+    HashMap<String, String>,
+    Vec<u64>,
+    Atom,
+    Atom,
+    Vec<u64>,
+);
 
 #[beam_module("dreamvm_liveview")]
 mod undeclared {
@@ -125,6 +136,7 @@ fn mount(vm: &Vm, params: &[(&str, &str)], connected: bool) -> Result<Ready, Imp
         strings(params),
         HashMap::new(),
         HashMap::new(),
+        HashMap::new(),
         connected,
         TIMEOUT,
     )
@@ -157,7 +169,7 @@ fn info(vm: &Vm, message: &'static str, page: &Page) -> Result<Ready, ImportErro
 
 #[track_caller]
 fn acknowledged(result: Result<Ready, ImportError>) -> Page {
-    let (tag, reply, page, pushes, navigation, _) = result.expect("callback finishes");
+    let (tag, reply, page, pushes, navigation, _, _) = result.expect("callback finishes");
     assert_eq!(tag, atom("ready"));
     assert_eq!(reply, Some(vec![("status".into(), "handled".into())]));
     assert!(pushes.is_empty());
@@ -196,7 +208,7 @@ pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) -> u64 {
 
     // Mount defers to an async step on the same process, for both renders.
     let [_, render_gen] = [false, true].map(|connected| {
-        let (tag, reply, mounted, _, _, render_gen) = mount(vm, &[], connected).unwrap();
+        let (tag, reply, mounted, _, _, render_gen, _) = mount(vm, &[], connected).unwrap();
         assert_eq!(tag, atom("ready"));
         assert_eq!(reply, None);
         let status = format!("same=true connected={connected}");
@@ -210,12 +222,12 @@ pub fn assert_lifecycle(vm: &Vm, app: &'static str, scratch: &Path) -> u64 {
     raised(refused, ExceptionClass::Error, "badarg");
     let refused = info(vm, "reply_from_info", &start);
     raised(refused, ExceptionClass::Error, "badarg");
-    let (_, reply, refreshed, _, _, _) = info(vm, "refresh", &start).unwrap();
+    let (_, reply, refreshed, _, _, _, _) = info(vm, "refresh", &start).unwrap();
     assert_eq!((reply, refreshed), (None, page(app, 0, "Read")));
     let message = Wrapped {
         value: atom("undeclared"),
     };
-    let (_, _, updates, _, _, unchanged) =
+    let (_, _, updates, _, _, unchanged, _) =
         undeclared::handle_info_blocking(vm.node(), VIEW.into(), message, start.clone(), TIMEOUT)
             .unwrap();
     assert!(updates.is_empty());

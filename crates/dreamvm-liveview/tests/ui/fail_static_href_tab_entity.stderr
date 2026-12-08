@@ -1,0 +1,5 @@
+error: static href="/path?a&Tab;b" is invalid: contains control characters or backslashes at line 1, column 10
+  --> tests/ui/fail_static_href_tab_entity.rs:13:19
+   |
+13 |     heex!(TabXss, r#"<a href="/path?a&Tab;b">{@label}</a>"#)
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

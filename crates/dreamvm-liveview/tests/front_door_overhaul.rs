@@ -206,6 +206,7 @@ impl LiveView for ReadOnlyView {
 register_live_view!(ReadOnlyView);
 
 #[beam_module("dreamvm_liveview")]
+#[allow(clippy::too_many_arguments)]
 mod liveview_bif {
     #[import]
     pub(super) fn mount(
@@ -213,8 +214,17 @@ mod liveview_bif {
         params: HashMap<String, String>,
         session: HashMap<String, String>,
         connect: HashMap<String, String>,
+        assigns: HashMap<String, String>,
         connected: bool,
-    ) -> (Atom, Atom, PrimitiveAssigns, Vec<OwnedTerm>, Atom, u64);
+    ) -> (
+        Atom,
+        Atom,
+        PrimitiveAssigns,
+        Vec<OwnedTerm>,
+        Atom,
+        u64,
+        Vec<OwnedTerm>,
+    );
 
     #[import]
     pub(super) fn handle_event(
@@ -222,14 +232,30 @@ mod liveview_bif {
         event: String,
         payload: HashMap<String, String>,
         assigns: PrimitiveAssigns,
-    ) -> (Atom, OwnedTerm, PrimitiveAssigns, Vec<OwnedTerm>, Atom, u64);
+    ) -> (
+        Atom,
+        OwnedTerm,
+        PrimitiveAssigns,
+        Vec<OwnedTerm>,
+        Atom,
+        u64,
+        Vec<OwnedTerm>,
+    );
 
     #[import]
     pub(super) fn handle_info(
         key: String,
         envelope: HashMap<Atom, OwnedTerm>,
         assigns: PrimitiveAssigns,
-    ) -> (Atom, Atom, PrimitiveAssigns, Vec<OwnedTerm>, Atom, u64);
+    ) -> (
+        Atom,
+        Atom,
+        PrimitiveAssigns,
+        Vec<OwnedTerm>,
+        Atom,
+        u64,
+        Vec<OwnedTerm>,
+    );
 
     #[import]
     pub(super) fn render_dynamics(
@@ -340,10 +366,11 @@ fn primitives_vec_and_reply_eager_budget_work_in_render_and_vm_roundtrip() {
 
     // Verify full VM roundtrip of all new primitives, Vec<T>, #[derive(Field)], and SSR fast path.
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
-    let (tag, _reply, mounted, _pushes, _nav, _) = liveview_bif::mount_blocking(
+    let (tag, _reply, mounted, _pushes, _nav, _, _) = liveview_bif::mount_blocking(
         vm.node(),
         "primitive_front_door_view".into(),
         HashMap::from([("tag".to_owned(), "hello".to_owned())]),
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         true,
@@ -373,7 +400,7 @@ fn primitives_vec_and_reply_eager_budget_work_in_render_and_vm_roundtrip() {
     );
 
     // Verify handle_event with ViewReady::reply + push_event using Into<Value>.
-    let (tag, reply, after_ack, pushes, _nav, _) = liveview_bif::handle_event_blocking(
+    let (tag, reply, after_ack, pushes, _nav, _, _) = liveview_bif::handle_event_blocking(
         vm.node(),
         "primitive_front_door_view".into(),
         "ack".into(),
@@ -399,7 +426,7 @@ fn primitives_vec_and_reply_eager_budget_work_in_render_and_vm_roundtrip() {
         ]),
     ))
     .unwrap();
-    let (tag, _, after_info, _, _, _) = liveview_bif::handle_info_blocking(
+    let (tag, _, after_info, _, _, _, _) = liveview_bif::handle_info_blocking(
         vm.node(),
         "primitive_front_door_view".into(),
         HashMap::from([(atom("__dreamvm_value__"), batch_msg)]),

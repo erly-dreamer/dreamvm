@@ -265,3 +265,127 @@ fn boolean_attribute_respects_binary_bytes_and_push_event_matches_ready_depth_an
     assert_eq!(name.calls.get(), 1, "event name must be borrowed once");
     assert_eq!(key.calls.get(), 1, "payload key must be borrowed once");
 }
+
+#[test]
+fn optional_attributes_compile_and_render_some_or_none() {
+    use dreamvm_liveview::{ExternalUrl, Href, InternalRoute};
+
+    #[derive(Assigns)]
+    struct Opts {
+        disabled: Option<bool>,
+        title: Option<String>,
+        link: Option<Href>,
+        route: Option<InternalRoute>,
+        url: Option<ExternalUrl>,
+    }
+
+    let template = heex!(
+        Opts,
+        r#"<button disabled={@disabled} title={@title}><a href={@link}><a href={@route}><a href={@url}></a></a></a></button>"#
+    );
+    let budget = ProjectionBudget::default();
+
+    let some_assigns = Opts {
+        disabled: Some(true),
+        title: Some("hi".into()),
+        link: Some(Href::parse("/p").unwrap()),
+        route: Some(InternalRoute::parse("/r").unwrap()),
+        url: Some(ExternalUrl::parse("https://x.com").unwrap()),
+    };
+    let disabled = (template.slots()[0].render)(&some_assigns, &budget).unwrap();
+    assert_eq!(text(disabled), " disabled");
+    let title = (template.slots()[1].render)(&some_assigns, &budget).unwrap();
+    assert_eq!(text(title), " title=\"hi\"");
+
+    let none_assigns = Opts {
+        disabled: None,
+        title: None,
+        link: None,
+        route: None,
+        url: None,
+    };
+    for slot in template.slots() {
+        let d = (slot.render)(&none_assigns, &budget).unwrap();
+        assert!(
+            d.is_empty_content(),
+            "{}: should be empty on None",
+            slot.field
+        );
+    }
+}
+
+#[test]
+fn time_datetime_attribute_compiles_and_renders() {
+    #[derive(Assigns)]
+    struct TimeAssigns {
+        ts: String,
+    }
+    let template = heex!(TimeAssigns, r#"<time datetime={@ts}>{@ts}</time>"#);
+    let budget = ProjectionBudget::default();
+    let assigns = TimeAssigns {
+        ts: "2026-12-08T00:00:00Z".into(),
+    };
+    let rendered = (template.slots()[0].render)(&assigns, &budget).unwrap();
+    assert_eq!(text(rendered), " datetime=\"2026-12-08T00:00:00Z\"");
+
+    let html = template.render_html(&assigns, &budget).unwrap();
+    assert_eq!(
+        html,
+        "<time datetime=\"2026-12-08T00:00:00Z\">2026-12-08T00:00:00Z</time>"
+    );
+}
+
+#[test]
+fn option_bool_disabled_omits_on_some_false_and_none() {
+    use dreamvm_liveview::__private::presence::Present;
+
+    let budget = ProjectionBudget::default();
+
+    let some_false: Option<bool> = Some(false);
+    let d = Present::<dreamvm_liveview::__private::presence::Boolean>::present(
+        &some_false,
+        "disabled",
+        &budget,
+    )
+    .unwrap();
+    assert!(d.is_empty_content(), "Some(false) should omit disabled");
+
+    let some_true: Option<bool> = Some(true);
+    let d = Present::<dreamvm_liveview::__private::presence::Boolean>::present(
+        &some_true, "disabled", &budget,
+    )
+    .unwrap();
+    assert_eq!(text(d), " disabled");
+
+    let none: Option<bool> = None;
+    let d = Present::<dreamvm_liveview::__private::presence::Boolean>::present(
+        &none, "disabled", &budget,
+    )
+    .unwrap();
+    assert!(d.is_empty_content(), "None should produce empty dynamic");
+}
+
+#[test]
+fn option_bool_aria_expanded_renders_false_text() {
+    use dreamvm_liveview::__private::presence::Present;
+
+    let budget = ProjectionBudget::default();
+
+    let some_false: Option<bool> = Some(false);
+    let d = Present::<dreamvm_liveview::__private::presence::Text>::present(
+        &some_false,
+        "aria-expanded",
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(text(d), " aria-expanded=\"false\"");
+
+    let none: Option<bool> = None;
+    let d = Present::<dreamvm_liveview::__private::presence::Text>::present(
+        &none,
+        "aria-expanded",
+        &budget,
+    )
+    .unwrap();
+    assert!(d.is_empty_content(), "None should produce empty dynamic");
+}

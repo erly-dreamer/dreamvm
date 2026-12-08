@@ -75,7 +75,7 @@ defmodule DreamVM.LiveView.Adapter do
   def __mount__(key, params, session, socket) do
     connected = Phoenix.LiveView.connected?(socket)
     connect_params = Phoenix.LiveView.get_connect_params(socket) || %{}
-    ready = :dreamvm_liveview.mount(key, params, session, connect_params, connected)
+    ready = :dreamvm_liveview.mount(key, params, session, connect_params, socket.assigns, connected)
     {nil, socket} = finish(socket, ready)
     {:ok, Phoenix.Component.assign(socket, %{__dreamvm_view__: key, __dreamvm_connected__: connected})}
   end
@@ -125,11 +125,11 @@ defmodule DreamVM.LiveView.Adapter do
     {:noreply, socket}
   end
 
-  defp finish(socket, {:ready, reply, updates, pushes, navigation, render_gen})
-       when is_map(updates) and is_list(pushes) do
-    updates = Map.drop(updates, [:__dreamvm_view__, :__dreamvm_connected__, :__dreamvm_render_gen__])
+  defp finish(socket, {:ready, reply, updates, pushes, navigation, render_gen, flashes})
+       when is_map(updates) and is_list(pushes) and is_list(flashes) do
+    updates = Map.drop(updates, [:flash, :live_action,
+                                  :__dreamvm_view__, :__dreamvm_connected__, :__dreamvm_render_gen__])
     socket = Phoenix.Component.assign(socket, updates)
-    # An ignored message returns `nil` and leaves the old assigns in place.
     socket =
       if render_gen,
         do: Phoenix.Component.assign(socket, :__dreamvm_render_gen__, render_gen),
@@ -137,12 +137,68 @@ defmodule DreamVM.LiveView.Adapter do
     socket = Enum.reduce(pushes, socket, fn {event, payload}, socket ->
       Phoenix.LiveView.push_event(socket, event, Map.new(payload))
     end)
+    socket = apply_flashes(socket, flashes)
     socket = case navigation do
       nil -> socket
       {:patch, to, replace} -> Phoenix.LiveView.push_patch(socket, to: to, replace: replace)
       {:navigate, to, replace} -> Phoenix.LiveView.push_navigate(socket, to: to, replace: replace)
     end
     {reply, socket}
+  end
+
+  defp apply_flashes(socket, []), do: socket
+  defp apply_flashes(socket, flashes) do
+    socket = normalize_flash_containers(socket)
+    Enum.reduce(flashes, socket, fn
+      {kind, msg}, socket when is_binary(kind) and is_binary(msg) ->
+        Phoenix.LiveView.put_flash(socket, kind, msg)
+      :clear, socket ->
+        clear_all_flash(socket)
+      {:clear, kind}, socket when is_binary(kind) ->
+        Phoenix.LiveView.clear_flash(socket, kind)
+      _, socket ->
+        socket
+    end)
+  end
+
+  defp normalize_flash_containers(socket) do
+    assigns =
+      case socket.assigns do
+        %{flash: %{} = _} -> socket.assigns
+        %{} -> Map.put(socket.assigns, :flash, %{})
+      end
+
+    live_temp =
+      case socket.private do
+        %{live_temp: %{} = lt} -> lt
+        _ -> %{}
+      end
+
+    live_temp =
+      case live_temp do
+        %{flash: %{} = _} -> live_temp
+        _ -> Map.put(live_temp, :flash, %{})
+      end
+
+    private = Map.put(socket.private, :live_temp, live_temp)
+    %{socket | assigns: assigns, private: private}
+  end
+
+  defp clear_all_flash(socket) do
+    assign_flash =
+      case socket.assigns do
+        %{flash: %{} = f} -> f
+        _ -> %{}
+      end
+
+    temp_flash =
+      case socket.private do
+        %{live_temp: %{flash: %{} = f}} -> f
+        _ -> %{}
+      end
+
+    keys = Map.keys(assign_flash) ++ Map.keys(temp_flash)
+    keys |> Enum.uniq() |> Enum.reduce(socket, &Phoenix.LiveView.clear_flash(&2, &1))
   end
 
   defp rendered(statics, fingerprint, root, dynamic) do

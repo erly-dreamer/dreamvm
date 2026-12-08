@@ -1,0 +1,5 @@
+error: static href="/&sol;evil.com" is invalid: protocol-relative URLs are not permitted at line 1, column 10
+  --> tests/ui/fail_static_href_sol_entity.rs:13:19
+   |
+13 |     heex!(SolXss, r#"<a href="/&sol;evil.com">{@label}</a>"#)
+   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

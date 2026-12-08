@@ -1,0 +1,5 @@
+error: `:live_action` is reserved by Phoenix; use `ctx.live_action()` instead
+ --> tests/ui/fail_assigns_reserved_live_action.rs:9:9
+  |
+9 |     pub live_action: String,
+  |         ^^^^^^^^^^^

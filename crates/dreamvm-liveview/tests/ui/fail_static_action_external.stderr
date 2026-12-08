@@ -1,0 +1,5 @@
+error: static action="https://evil.com/steal" is invalid: action must be a rooted internal path starting with '/' at line 1, column 15
+  --> tests/ui/fail_static_action_external.rs:13:17
+   |
+13 |     heex!(Form, r#"<form action="https://evil.com/steal">{@label}</form>"#)
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

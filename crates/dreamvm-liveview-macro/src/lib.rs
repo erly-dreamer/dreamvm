@@ -64,24 +64,34 @@ enum Context {
     AttributeText,
     Boolean,
     Route,
+    Href,
     Number,
     ViewBox,
     Translate,
 }
 impl Context {
-    fn helper(self) -> proc_macro2::Ident {
-        syn::Ident::new(
-            match self {
-                Self::Text | Self::Svg | Self::TextOnly => "render_content",
-                Self::AttributeText => "attribute_text",
-                Self::Boolean => "attribute_boolean",
-                Self::Route => "attribute_route",
-                Self::Number => "attribute_number",
-                Self::ViewBox => "attribute_view_box",
-                Self::Translate => "attribute_translate",
-            },
-            proc_macro2::Span::call_site(),
-        )
+    fn content_helper(self) -> Option<proc_macro2::Ident> {
+        match self {
+            Self::Text | Self::Svg | Self::TextOnly => Some(syn::Ident::new(
+                "render_content",
+                proc_macro2::Span::call_site(),
+            )),
+            _ => None,
+        }
+    }
+
+    fn presence_kind(self) -> Option<proc_macro2::Ident> {
+        let name = match self {
+            Self::AttributeText => "Text",
+            Self::Boolean => "Boolean",
+            Self::Route => "Route",
+            Self::Href => "HrefKind",
+            Self::Number => "Number",
+            Self::ViewBox => "ViewBoxKind",
+            Self::Translate => "TranslateKind",
+            _ => return None,
+        };
+        Some(syn::Ident::new(name, proc_macro2::Span::call_site()))
     }
 }
 struct TemplateSlot {
@@ -127,20 +137,25 @@ fn compile_template_in(input: TemplateInput, svg: bool) -> syn::Result<proc_macr
         .map(|slot| {
             let field = &slot.field;
             let key = field.unraw().to_string().to_snake_case();
-            let helper = slot.context.helper();
             let attribute = &slot.attribute;
             hash(format!("{:?}:{}", slot.context, attribute).as_bytes());
-            let content = match slot.context {
-                Context::Text => Some(quote!(Html)),
-                Context::Svg => Some(quote!(Svg)),
-                Context::TextOnly => Some(quote!(TextOnly)),
-                _ => None,
-            };
-            let render = match content {
-                Some(context) => quote!(::dreamvm_liveview::__private::#helper(
+            let render = if let Some(helper) = slot.context.content_helper() {
+                let context = match slot.context {
+                    Context::Text => quote!(Html),
+                    Context::Svg => quote!(Svg),
+                    Context::TextOnly => quote!(TextOnly),
+                    _ => unreachable!(),
+                };
+                quote!(::dreamvm_liveview::__private::#helper(
                     value, ::dreamvm_liveview::__private::ContentContext::#context, budget,
-                )),
-                None => quote!(::dreamvm_liveview::__private::#helper(value, #attribute, budget)),
+                ))
+            } else {
+                let kind = slot.context.presence_kind().expect("attribute context");
+                quote!(
+                    <_ as ::dreamvm_liveview::__private::presence::Present<
+                        ::dreamvm_liveview::__private::presence::#kind
+                    >>::present(value, #attribute, budget)
+                )
             };
             quote! {
                 ::dreamvm_liveview::__private::Slot {
@@ -245,7 +260,360 @@ fn parse_slot(
         attribute,
     })
 }
-fn attribute_context(name: &str, svg: bool) -> Result<Context, String> {
+fn whatwg_numeric_replacement(cp: u32) -> char {
+    match cp {
+        0x00 | 0xD800..=0xDFFF => '\u{FFFD}',
+        c if c > 0x10FFFF => '\u{FFFD}',
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => char::from_u32(cp).unwrap_or('\u{FFFD}'),
+    }
+}
+
+fn decode_named_entity(name: &str) -> Option<&'static str> {
+    match name {
+        "amp" => Some("&"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        "sol" => Some("/"),
+        "bsol" => Some("\\"),
+        "Tab" => Some("\t"),
+        "NewLine" => Some("\n"),
+        "colon" => Some(":"),
+        "nbsp" => Some("\u{00A0}"),
+        "num" => Some("#"),
+        "quest" => Some("?"),
+        "percnt" => Some("%"),
+        "lpar" => Some("("),
+        "rpar" => Some(")"),
+        "period" => Some("."),
+        "comma" => Some(","),
+        "semi" => Some(";"),
+        "copy" | "COPY" => Some("\u{00A9}"),
+        "reg" | "REG" => Some("\u{00AE}"),
+        "mdash" => Some("\u{2014}"),
+        "ndash" => Some("\u{2013}"),
+        "laquo" => Some("\u{00AB}"),
+        "raquo" => Some("\u{00BB}"),
+        "hellip" => Some("\u{2026}"),
+        "trade" => Some("\u{2122}"),
+        _ => None,
+    }
+}
+
+fn is_legacy_entity(name: &str) -> bool {
+    matches!(
+        name,
+        "amp" | "lt" | "gt" | "quot" | "nbsp" | "copy" | "reg" | "COPY" | "REG"
+    )
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            let ch_start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] & 0xC0 == 0x80 {
+                i += 1;
+            }
+            out.push_str(&raw[ch_start..i]);
+            continue;
+        }
+        let amp_pos = i;
+        i += 1;
+        if i >= bytes.len() {
+            out.push('&');
+            continue;
+        }
+        if bytes[i] == b'#' {
+            i += 1;
+            let hex = i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'X');
+            if hex {
+                i += 1;
+            }
+            let digit_start = i;
+            let mut value: u32 = 0;
+            let mut saturated = false;
+            if hex {
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    if !saturated {
+                        value = value
+                            .checked_mul(16)
+                            .and_then(|v| {
+                                let d = match bytes[i] {
+                                    b'0'..=b'9' => bytes[i] - b'0',
+                                    b'a'..=b'f' => bytes[i] - b'a' + 10,
+                                    b'A'..=b'F' => bytes[i] - b'A' + 10,
+                                    _ => unreachable!(),
+                                };
+                                v.checked_add(d as u32)
+                            })
+                            .unwrap_or_else(|| {
+                                saturated = true;
+                                u32::MAX
+                            });
+                    }
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    if !saturated {
+                        value = value
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add((bytes[i] - b'0') as u32))
+                            .unwrap_or_else(|| {
+                                saturated = true;
+                                u32::MAX
+                            });
+                    }
+                    i += 1;
+                }
+            }
+            if i > digit_start {
+                if i < bytes.len() && bytes[i] == b';' {
+                    i += 1;
+                }
+                if saturated {
+                    out.push('\u{FFFD}');
+                } else {
+                    out.push(whatwg_numeric_replacement(value));
+                }
+                continue;
+            }
+            out.push_str(&raw[amp_pos..i]);
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            if i - name_start > 32 {
+                break;
+            }
+        }
+        let name = &raw[name_start..i];
+        let terminated = i < bytes.len() && bytes[i] == b';';
+        if terminated {
+            i += 1;
+        }
+        if let Some(replacement) = decode_named_entity(name) {
+            let should_decode = if terminated {
+                true
+            } else if !is_legacy_entity(name) {
+                false
+            } else {
+                let next = bytes.get(i).copied();
+                !matches!(
+                    next,
+                    Some(b'=') | Some(b'0'..=b'9') | Some(b'A'..=b'Z') | Some(b'a'..=b'z')
+                )
+            };
+            if should_decode {
+                out.push_str(replacement);
+            } else {
+                out.push('&');
+                out.push_str(name);
+            }
+        } else {
+            out.push('&');
+            out.push_str(name);
+            if terminated {
+                out.push(';');
+            }
+        }
+    }
+    out
+}
+
+const MAX_URL_BYTES: usize = 65_536;
+
+fn validate_static_url(
+    raw_value: &str,
+    attr: &str,
+    text: &str,
+    offset: usize,
+) -> Result<(), String> {
+    let decoded = decode_html_entities(raw_value);
+    if decoded.len() > MAX_URL_BYTES {
+        return Err(format!(
+            "static {attr}=... exceeds {MAX_URL_BYTES}-byte limit ({} bytes) at {}",
+            decoded.len(),
+            position(text, offset)
+        ));
+    }
+    let result = if attr == "action" {
+        validate_static_route(&decoded)
+    } else {
+        validate_static_href(&decoded)
+    };
+    result.map_err(|reason| {
+        format!(
+            "static {attr}={raw_value:?} is invalid: {reason} at {}",
+            position(text, offset)
+        )
+    })
+}
+
+fn validate_static_route(decoded: &str) -> Result<(), String> {
+    if !decoded.starts_with('/') {
+        return Err("action must be a rooted internal path starting with '/'".into());
+    }
+    if decoded.starts_with("//") {
+        return Err("protocol-relative URLs are not permitted".into());
+    }
+    validate_static_encoded(decoded.as_bytes(), true)
+}
+
+fn validate_static_href(decoded: &str) -> Result<(), String> {
+    if decoded.starts_with('/') {
+        return validate_static_route(decoded);
+    }
+    if decoded.starts_with('#') || decoded.starts_with('?') {
+        return validate_static_encoded(decoded.as_bytes(), false);
+    }
+    if decoded.starts_with("//") {
+        return Err("protocol-relative URLs are not permitted; use https://".into());
+    }
+    let rest = if decoded.len() >= 8 && decoded.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        Some(&decoded[8..])
+    } else if decoded.len() >= 7 && decoded.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        Some(&decoded[7..])
+    } else {
+        None
+    };
+    let Some(rest) = rest else {
+        let scheme_end = decoded.find(':').unwrap_or(decoded.len());
+        let scheme = &decoded[..scheme_end];
+        return Err(format!(
+            "scheme {scheme:?} is not permitted; only http:// and https:// are accepted"
+        ));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if !validate_static_authority(authority) {
+        return Err(format!("invalid authority {authority:?}"));
+    }
+    validate_static_encoded(decoded.as_bytes(), false)
+}
+
+fn validate_static_authority(authority: &str) -> bool {
+    let (host_ok, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((ip, port)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => return false,
+        }
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        let host = &authority[..end];
+        let host_ok = !host.is_empty()
+            && !host.contains(['@', '%', '[', ']'])
+            && validate_static_hostname(host);
+        (host_ok, &authority[end..])
+    };
+    host_ok
+        && (port.is_empty()
+            || port.strip_prefix(':').is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits.parse::<u16>().is_ok()
+            }))
+}
+
+fn validate_static_hostname(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_static_encoded(bytes: &[u8], local_path: bool) -> Result<(), String> {
+    if bytes.iter().any(|b| b.is_ascii_control() || *b == b'\\') {
+        return Err("contains control characters or backslashes".into());
+    }
+    for ch in std::str::from_utf8(bytes).unwrap_or("").chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            return Err(format!("contains prohibited character U+{:04X}", ch as u32));
+        }
+    }
+    let mut i = 0;
+    let mut in_path = local_path;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'?' | b'#') {
+            in_path = false;
+        }
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .ok_or_else(|| "malformed percent escape".to_owned())?;
+            let hi = hex_val(hex[0]).ok_or_else(|| "malformed percent escape".to_owned())?;
+            let lo = hex_val(hex[1]).ok_or_else(|| "malformed percent escape".to_owned())?;
+            let value = hi * 16 + lo;
+            if value <= 0x1F || value == 0x7F {
+                return Err(format!("percent-encoded control character %{:02X}", value));
+            }
+            if in_path && matches!(value, b'\\' | b'/') {
+                return Err("encoded path separator in path segment".into());
+            }
+            i += 2;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn attribute_context(element: &str, name: &str, svg: bool) -> Result<Context, String> {
     let lower = name.to_ascii_lowercase();
     if matches!(lower.as_str(), "id" | "class" | "title" | "name" | "value")
         || lower.starts_with("aria-")
@@ -253,6 +621,14 @@ fn attribute_context(name: &str, svg: bool) -> Result<Context, String> {
         || lower.starts_with("phx-value-")
     {
         return Ok(Context::AttributeText);
+    }
+    if !svg && lower == "datetime" {
+        if element == "time" {
+            return Ok(Context::AttributeText);
+        }
+        return Err(format!(
+            "dynamic datetime is only supported on <time> elements, not <{element}>"
+        ));
     }
     if !svg
         && matches!(
@@ -286,7 +662,10 @@ fn attribute_context(name: &str, svg: bool) -> Result<Context, String> {
     {
         return Ok(Context::Boolean);
     }
-    if matches!(lower.as_str(), "href" | "action") {
+    if lower == "href" {
+        return Ok(Context::Href);
+    }
+    if lower == "action" {
         return Ok(Context::Route);
     }
     if svg {
@@ -632,7 +1011,7 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                 }
                 match bytes.get(index) {
                     Some(b'{') => {
-                        let context = attribute_context(attribute, svg)
+                        let context = attribute_context(&name, attribute, svg)
                             .map_err(|message| format!("{message} at {}", position(text, index)))?;
                         let slot = parse_slot(
                             text,
@@ -666,6 +1045,11 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                                 position(text, brace_pos)
                             ));
                         }
+                        let attr_lower = attribute.to_ascii_lowercase();
+                        if attr_lower == "href" || attr_lower == "action" {
+                            let raw_value = &text[value_start..index];
+                            validate_static_url(raw_value, &attr_lower, text, value_start)?;
+                        }
                         index += 1;
                     }
                     Some(_) => {
@@ -690,6 +1074,11 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
                                 "dynamic attribute {attribute:?} must occupy its complete value at {}",
                                 position(text, brace_pos)
                             ));
+                        }
+                        let attr_lower = attribute.to_ascii_lowercase();
+                        if attr_lower == "href" || attr_lower == "action" {
+                            let raw_value = &text[value_start..index];
+                            validate_static_url(raw_value, &attr_lower, text, value_start)?;
                         }
                     }
                     None => {
@@ -822,6 +1211,21 @@ fn derive_assigns(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         ));
     }
     let keys = record_keys(&fields)?;
+    for (field, key) in fields.named.iter().zip(keys.iter()) {
+        let ident = field.ident.as_ref().expect("named field has an identifier");
+        if key == "flash" {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`:flash` is reserved by Phoenix; use `ctx.put_flash(...)` / `ctx.clear_flash()` instead",
+            ));
+        }
+        if key == "live_action" {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`:live_action` is reserved by Phoenix; use `ctx.live_action()` instead",
+            ));
+        }
+    }
     let fields = fields
         .named
         .iter()
@@ -1149,7 +1553,7 @@ mod tests {
                 .map(|slot| slot.context)
                 .collect::<Vec<_>>(),
             [
-                Context::Route,
+                Context::Href,
                 Context::AttributeText,
                 Context::Text,
                 Context::Boolean,
@@ -1537,7 +1941,7 @@ mod tests {
         .to_string();
         assert!(code.contains("project_slot"));
         assert!(code.contains("__private"));
-        assert!(code.contains("attribute_text"));
+        assert!(code.contains("Present"));
         assert!(code.contains("render_content"));
         assert!(code.contains("__new"));
         let assigns = derive_assigns(syn::parse_quote!(
@@ -1679,6 +2083,163 @@ mod tests {
                 .slots
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn time_datetime_attribute_is_allowed_only_on_time_element() {
+        let template = parsed("<time datetime={@ts}>{@label}</time>");
+        assert_eq!(template.slots[0].context, Context::AttributeText);
+        assert_eq!(template.slots[0].attribute, "datetime");
+
+        let Err(err) = tokenize("<div datetime={@ts}></div>") else {
+            panic!("accepted datetime on <div>");
+        };
+        assert!(
+            err.contains("dynamic datetime is only supported on <time>"),
+            "got {err}"
+        );
+        let Err(err2) = tokenize("<span datetime={@ts}></span>") else {
+            panic!("accepted datetime on <span>");
+        };
+        assert!(err2.contains("<span>"), "got {err2}");
+    }
+
+    #[test]
+    fn href_uses_href_context_while_action_uses_route() {
+        let template = parsed("<a href={@link}>go</a><form action={@dest}></form>");
+        assert_eq!(template.slots[0].context, Context::Href);
+        assert_eq!(template.slots[1].context, Context::Route);
+    }
+
+    #[test]
+    fn static_href_and_action_reject_dangerous_values() {
+        for (source, expected) in [
+            (
+                "<a href=\"javascript:alert(1)\">x</a>",
+                "scheme \"javascript\" is not permitted",
+            ),
+            (
+                "<a href=\"&#106;avascript:alert(1)\">x</a>",
+                "scheme \"javascript\" is not permitted",
+            ),
+            (
+                "<a href=\"//evil.com\">x</a>",
+                "protocol-relative URLs are not permitted",
+            ),
+            (
+                "<form action=\"https://evil.com\"></form>",
+                "action must be a rooted internal path",
+            ),
+            (
+                "<a href=\"data:text/html,<script>alert(1)</script>\">x</a>",
+                "scheme \"data\" is not permitted",
+            ),
+        ] {
+            let Err(err) = tokenize(source) else {
+                panic!("accepted {source:?}");
+            };
+            assert!(
+                err.contains(expected),
+                "rejecting {source:?}: got {err:?}, expected {expected:?}"
+            );
+        }
+        assert!(tokenize("<a href=\"/safe/path\">ok</a>").is_ok());
+        assert!(tokenize("<a href=\"https://example.com\">ok</a>").is_ok());
+        assert!(tokenize("<a href=\"#anchor\">ok</a>").is_ok());
+        assert!(tokenize("<a href=\"?query=1\">ok</a>").is_ok());
+        assert!(tokenize("<form action=\"/submit\"></form>").is_ok());
+        // Mixed-case schemes.
+        assert!(tokenize("<a href=\"Https://example.com\">ok</a>").is_ok());
+        assert!(tokenize("<a href=\"HTTP://example.com\">ok</a>").is_ok());
+    }
+
+    #[test]
+    fn html_entity_decoding_is_correct() {
+        assert_eq!(decode_html_entities("plain text"), "plain text");
+        assert_eq!(decode_html_entities("&amp;"), "&");
+        assert_eq!(decode_html_entities("&lt;&gt;"), "<>");
+        assert_eq!(decode_html_entities("&quot;&apos;"), "\"'");
+        assert_eq!(decode_html_entities("&#106;avascript"), "javascript");
+        assert_eq!(decode_html_entities("&#x6A;avascript"), "javascript");
+        assert_eq!(decode_html_entities("&colon;"), ":");
+        assert_eq!(decode_html_entities("&Tab;&NewLine;"), "\t\n");
+        assert_eq!(decode_html_entities("&nbsp;"), "\u{00A0}");
+        assert_eq!(decode_html_entities("&copy;"), "\u{00A9}");
+        assert_eq!(decode_html_entities("&mdash;"), "\u{2014}");
+    }
+
+    #[test]
+    fn whatwg_non_legacy_entities_require_semicolon() {
+        assert_eq!(decode_html_entities("/&sol=1"), "/&sol=1");
+        assert_eq!(decode_html_entities("/a&Tab=1"), "/a&Tab=1");
+        assert_eq!(decode_html_entities("&bsol"), "&bsol");
+        assert_eq!(decode_html_entities("&colon"), "&colon");
+        assert_eq!(decode_html_entities("&apos"), "&apos");
+        assert_eq!(decode_html_entities("&sol;"), "/");
+        assert_eq!(decode_html_entities("&Tab;"), "\t");
+    }
+
+    #[test]
+    fn whatwg_legacy_entities_attribute_value_rules() {
+        assert_eq!(decode_html_entities("&amp=1"), "&amp=1");
+        assert_eq!(decode_html_entities("&lt="), "&lt=");
+        assert_eq!(decode_html_entities("&nbsp=x"), "&nbsp=x");
+        assert_eq!(decode_html_entities("&copy=1"), "&copy=1");
+        assert_eq!(decode_html_entities("&reg=1"), "&reg=1");
+        assert_eq!(decode_html_entities("&COPY=1"), "&COPY=1");
+        assert_eq!(decode_html_entities("&REG=1"), "&REG=1");
+        assert_eq!(decode_html_entities("&amp"), "&");
+        assert_eq!(decode_html_entities("a&ampb"), "a&ampb");
+    }
+
+    #[test]
+    fn whatwg_numeric_entity_edge_cases() {
+        assert_eq!(decode_html_entities("&#47;evil.com"), "/evil.com");
+        assert_eq!(decode_html_entities("&#47evil.com"), "/evil.com");
+        assert_eq!(decode_html_entities("&#00000000047;evil.com"), "/evil.com");
+        assert_eq!(decode_html_entities("&#106avascript:"), "javascript:");
+        assert_eq!(decode_html_entities("/a&b&#10;c"), "/a&b\nc");
+        assert_eq!(decode_html_entities("&#0;"), "\u{FFFD}");
+        assert_eq!(decode_html_entities("&#x110000;"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn entity_size_boundary_65536_vs_65537() {
+        let path_65536 = format!("/{}", "a".repeat(65_535));
+        assert_eq!(path_65536.len(), 65_536);
+        assert!(validate_static_url(&path_65536, "href", &path_65536, 0).is_ok());
+
+        let path_65537 = format!("/{}", "a".repeat(65_536));
+        assert_eq!(path_65537.len(), 65_537);
+        assert!(validate_static_url(&path_65537, "href", &path_65537, 0).is_err());
+    }
+
+    #[test]
+    fn assigns_derive_rejects_reserved_field_names() {
+        let flash_err = derive_assigns(syn::parse_quote!(
+            struct Bad {
+                flash: String,
+            }
+        ))
+        .expect_err("flash field must be rejected")
+        .to_string();
+        assert!(
+            flash_err.contains("reserved by Phoenix") && flash_err.contains("put_flash"),
+            "got {flash_err:?}"
+        );
+
+        let live_action_err = derive_assigns(syn::parse_quote!(
+            struct Bad {
+                live_action: String,
+            }
+        ))
+        .expect_err("live_action field must be rejected")
+        .to_string();
+        assert!(
+            live_action_err.contains("reserved by Phoenix")
+                && live_action_err.contains("live_action()"),
+            "got {live_action_err:?}"
         );
     }
 }

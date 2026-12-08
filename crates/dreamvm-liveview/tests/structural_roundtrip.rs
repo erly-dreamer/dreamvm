@@ -82,7 +82,7 @@ mod view {
         event: String,
         payload: HashMap<String, String>,
         assigns: Page,
-    ) -> (Atom, Atom, Page, Vec<u64>, Atom, u64);
+    ) -> (Atom, Atom, Page, Vec<u64>, Atom, u64, Vec<u64>);
 }
 #[beam_module("dreamvm_liveview")]
 mod tracked {
@@ -151,7 +151,7 @@ fn nested_rows_are_descriptors_and_optional_removal_is_empty_binary() {
     assert_eq!(decode::<Atom>(rendered.remove(0)), atom("nil"));
     // Native Encode omits a None field. The writer must install explicit nil so
     // Phoenix removes a formerly present optional component.
-    let (_, _, assigns, _, _, _) = view::handle_event_blocking(
+    let (_, _, assigns, _, _, _, _) = view::handle_event_blocking(
         vm.node(),
         "structural_contract".into(),
         "noop".into(),

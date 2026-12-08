@@ -37,7 +37,7 @@ use crate::registry::{
 use crate::{BifErr, BifVal};
 
 /// Wire schema version for [`DevHostOps`] and the reentrant `dreamvm dev` C-ABI.
-pub const DEV_ABI_SCHEMA_VERSION: u32 = 2;
+pub const DEV_ABI_SCHEMA_VERSION: u32 = 3;
 
 /// Static UTF-8 slice descriptor passed across `#[repr(C)]` dev-reload ABI boundaries.
 #[repr(C)]
@@ -674,7 +674,7 @@ const _: () = assert_sync::<DevReentrantBifFactory>();
 /// `dreamvm_liveview` callback that may suspend its Phoenix process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevLiveViewCallback {
-    /// `dreamvm_liveview:mount/5`.
+    /// `dreamvm_liveview:mount/6`.
     Mount = 0,
     /// `dreamvm_liveview:handle_event/4`.
     HandleEvent = 1,
@@ -697,7 +697,7 @@ impl DevLiveViewCallback {
     #[must_use]
     pub const fn name_arity(self) -> (&'static str, u32) {
         match self {
-            Self::Mount => ("mount", 5),
+            Self::Mount => ("mount", 6),
             Self::HandleEvent => ("handle_event", 4),
             Self::HandleInfo => ("handle_info", 3),
             Self::HandleParams => ("handle_params", 5),
@@ -792,7 +792,7 @@ pub fn install_liveview_router(router: &'static LiveViewRouter) {
 pub const DEV_ABI_LAYOUT_WORD_COUNT: usize = 126;
 
 /// Number of `u64` words returned by [`dev_abi_constants_words`] (`<= 128`, fits one 1024-byte BLAKE3 chunk).
-pub const DEV_ABI_CONSTANTS_WORD_COUNT: usize = 104;
+pub const DEV_ABI_CONSTANTS_WORD_COUNT: usize = 108;
 
 const _: () = assert!(
     DEV_ABI_LAYOUT_WORD_COUNT * size_of::<u64>() <= 1024,
@@ -1073,6 +1073,11 @@ pub const fn dev_abi_constants_words() -> [u64; DEV_ABI_CONSTANTS_WORD_COUNT] {
         EXT_ID_KIND_PORT as u64,
         EXT_ID_KIND_REF as u64,
         EXT_REF_NODE_SLOT_MASK,
+        // DevLiveViewCallback arities (4)
+        DevLiveViewCallback::Mount.name_arity().1 as u64,
+        DevLiveViewCallback::HandleEvent.name_arity().1 as u64,
+        DevLiveViewCallback::HandleInfo.name_arity().1 as u64,
+        DevLiveViewCallback::HandleParams.name_arity().1 as u64,
     ]
 }
 

@@ -52,11 +52,17 @@ mod view;
 pub use budget::{Limits, MapLookupBudget, ProjectionBudget};
 pub use dreamvm_liveview_macro::{Assigns, Field, LiveEvent, heex, heex_svg};
 pub use field::{Field, Value};
-pub use html::{AttributeNumber, AttributeText, InternalRoute, SvgNumber, Translate, ViewBox};
+pub use html::{
+    AttributeHref, AttributeNumber, AttributeText, ExternalUrl, Href, InternalRoute, SvgNumber,
+    Translate, ViewBox,
+};
 #[doc(hidden)]
 pub use inventory;
 pub use render::{Component, ComponentAssigns, Dynamic, KeyedRows, RenderField, RowKey, Template};
-pub use view::*;
+pub use view::{
+    EventOutcome, FlashOp, HostAssign, LiveView, LiveViewError, MountCtx, Never, NoEvent, NoInfo,
+    ViewCtx, ViewEffects, ViewReady, ViewStep,
+};
 
 use dreamvm::__private::core_heap::binary::ON_HEAP_BIN_LIMIT;
 use dreamvm::__private::core_heap::flatmap::{MAX_FLATMAP_ARITY, find_atom_key_fast};
@@ -691,8 +697,9 @@ impl<'call> Payload<'call> {
         b: &ProjectionBudget,
     ) -> Result<T, ViewError> {
         b.nodes(1)?;
+        let key_atom = Atom::try_from(key).map_err(|_| ViewError::InvalidField)?;
         self.value
-            .with_atom_map_value_budgeted(&atom(key), &b.lookups, |v| T::read(v, b))?
+            .with_atom_map_value_budgeted(&key_atom, &b.lookups, |v| T::read(v, b))?
             .unwrap_or_else(T::missing)
     }
 
@@ -766,11 +773,11 @@ pub trait LiveEvent: Field {
 /// Common authoring imports.
 pub mod prelude {
     pub use crate::{
-        Assigns, AttributeNumber, AttributeText, Component, ComponentAssigns, Dynamic,
-        EventOutcome, Field, InternalRoute, KeyedRows, Limits, LiveEvent, LiveView, LiveViewError,
-        MountCtx, Never, NoEvent, NoInfo, Payload, ProjectionBudget, RowKey, SvgNumber, Template,
-        Translate, Value, ViewBox, ViewCtx, ViewEffects, ViewError, ViewReady, ViewStep, heex,
-        heex_svg, register_live_view,
+        Assigns, AttributeHref, AttributeNumber, AttributeText, Component, ComponentAssigns,
+        Dynamic, EventOutcome, ExternalUrl, Field, FlashOp, HostAssign, Href, InternalRoute,
+        KeyedRows, Limits, LiveEvent, LiveView, LiveViewError, MountCtx, Never, NoEvent, NoInfo,
+        Payload, ProjectionBudget, RowKey, SvgNumber, Template, Translate, Value, ViewBox, ViewCtx,
+        ViewEffects, ViewError, ViewReady, ViewStep, heex, heex_svg, register_live_view,
     };
 }
 
@@ -819,9 +826,10 @@ pub mod __private {
         enum_field, enum_record, enum_tag, enum_unit, read_atom_field, read_named_field,
         write_named_field,
     };
+    pub use crate::html::presence;
     pub use crate::html::{
-        attribute_boolean, attribute_number, attribute_route, attribute_text, attribute_translate,
-        attribute_view_box,
+        attribute_boolean, attribute_href, attribute_number, attribute_route, attribute_text,
+        attribute_translate, attribute_view_box,
     };
     pub use crate::render::{ContentContext, Slot, project_slot, render_content, render_text};
     pub use dreamvm::__private::core_bif::dev_abi::{DevLiveViewSpec, HostStaticLiveViewName};

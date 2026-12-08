@@ -1,0 +1,5 @@
+error: dynamic datetime is only supported on <time> elements, not <div> at line 1, column 15
+  --> tests/ui/fail_datetime_on_div.rs:13:24
+   |
+13 |     heex!(BadDatetime, r#"<div datetime={@ts}>content</div>"#)
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

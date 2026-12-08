@@ -133,8 +133,15 @@ impl Encode for Key {
     }
 }
 fn decode_state(term: OwnedTerm) -> State {
-    let (tag, reply, state, pushes, navigation, _): (Atom, Atom, State, Vec<OwnedTerm>, Atom, u64) =
-        term.decode().expect("actual typed Ready result");
+    let (tag, reply, state, pushes, navigation, _, _): (
+        Atom,
+        Atom,
+        State,
+        Vec<OwnedTerm>,
+        Atom,
+        u64,
+        Vec<OwnedTerm>,
+    ) = term.decode().expect("actual typed Ready result");
     assert_eq!(tag, atom("ready"));
     assert_eq!(reply, atom("nil"), "fixture callbacks never reply");
     assert!(
@@ -397,6 +404,7 @@ fn alias_lookups_and_nested_records_share_candidate_byte_node_and_depth_limits()
         let args = [
             OwnedTerm::encode(&"nested_form_contract".to_string()).unwrap(),
             params_term,
+            OwnedTerm::encode(&HashMap::<String, String>::new()).unwrap(),
             OwnedTerm::encode(&HashMap::<String, String>::new()).unwrap(),
             OwnedTerm::encode(&HashMap::<String, String>::new()).unwrap(),
             OwnedTerm::encode(&false).unwrap(),
