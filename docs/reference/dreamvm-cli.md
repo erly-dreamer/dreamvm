@@ -1,8 +1,9 @@
 # `dreamvm` command reference
 
-Run `dreamvm --help` for the command list or `dreamvm --version` to identify
-your executable. For a DREAM command such as `build`, use `dreamvm build --help`
-to see the options your installation accepts.
+Use `dreamvm` to develop a Rust or BEAM project, launch Erlang or Elixir
+tools, and inspect a running node. Choose a task below, or run
+`dreamvm build --help` for the exact build options in your installation.
+`dreamvm --help` lists commands and `dreamvm --version` identifies the executable.
 
 | What do you want to do? | Commands |
 | --- | --- |
@@ -23,12 +24,14 @@ environment variables and manifest settings.
 | `--config FILE` | A runtime configuration file layered over the base manifest. Overrides `DREAMVM_CONFIG`. |
 | `--profile NAME` | A named profile in the manifest. Overrides `DREAMVM_PROFILE`. |
 | `--locked` | Ignore local configuration on commands that accept it. On `build` it also enforces dependency lockfiles. |
-| `--json` | Machine-readable output on commands that offer it, including `config effective`, `check`, `doctor`, and `top`. |
+| `--json` | Machine-readable output on commands that offer it, including `config effective`, `check --specs`, `test --sim`, `doctor`, and `top`. |
 
 ## Run a project or a single BEAM function (`dreamvm run`)
 
 The [entry rules for `run`](cli/project-and-dev.md#run-a-project-or-a-single-beam-function-dreamvm-run)
 cover project directories, copied executables, and calls to exported functions.
+For example, `dreamvm run lists:sum/1 '[1,2,3]'` calls Erlang's list sum,
+and `dreamvm run Elixir.Enum:sum/1 '[1,2,3]'` calls its Elixir counterpart.
 
 ## Compatibility command names (`dreamvm link`)
 
@@ -37,7 +40,7 @@ For scripts that invoke commands such as `erl` or `mix` by name, see
 
 ## Exit status
 
-Argument parsing and configuration errors exit with status `2`. Language-tool
+DREAM uses status `2` for command-line usage errors. Language-tool
 commands preserve tool-specific exit codes (for example, `dreamvm erl` exits
 `1` on an invalid emulator flag such as `+P 1000` or `+t 8191`). Main DREAM
 subcommands use these conventions:
@@ -48,7 +51,7 @@ subcommands use these conventions:
 | `run` (MFA mode) | `1` | Function raised an exception or returned no result. |
 | `run` (MFA mode) | `3` | Module or export could not be loaded. |
 | `run` (MFA mode) | `4` | Internal VM fault. |
-| `check` | `0` / `1` / `2` | Clean / check or denied lint failure / invalid usage, config, or unknown lint ID. |
+| `check` | `0` / `1` / `2` | Checks passed (lint warnings allowed) / check or denied lint failure / invalid usage, config, or unknown lint ID. |
 | `check` | `3` | Incomplete lint scan. See the [lint exit rules](cli/project-and-dev.md#validate-config-lint-native-rust-and-verify-beam-specs-dreamvm-check). |
 | `test` | `0` / `1` / `2` | Every suite passed / a suite failed or the project could not be prepared / invalid invocation or configuration. |
 | `cluster ping` | `0` / `1` | Peer answered / could not be reached. |

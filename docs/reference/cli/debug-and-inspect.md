@@ -1,15 +1,32 @@
 # Debugging and inspection commands
 
-Use `inspect` to read a file, `top` to see what a node is doing, or `debug`
-to investigate a recorded failure. For clients that speak the Model Context
-Protocol, `mcp` serves diagnostic tools over standard input and output.
+Use `top` to see which processes are busy on a running node, or `inspect`
+to read a compiled module or crashdump offline. For a recorded failure,
+`debug` can export and replay a scenario, and `mcp` exposes diagnostic tools
+to a Model Context Protocol client.
+
+[Inspect files](#inspect-beam-files-crashdumps-and-rustler-compatibility-dreamvm-inspect) |
+[Process and memory usage](#inspect-live-processes-and-native-memory-dreamvm-top) |
+[Debugger commands](#debug-a-process-or-replay-a-failure-dreamvm-debug) |
+[Bisect](#bisect-a-regression) | [Replay](#replay-and-debugger-sessions) |
+[MCP](#serve-diagnostic-tools-dreamvm-mcp)
 
 ## Inspect BEAM files, crashdumps, and Rustler compatibility (`dreamvm inspect`)
 
+Pass the compiled module to `chunks`, `atoms`, or `ir`. For example, after
+compiling either version of the [checkout worker](../../guides/observability-and-debugging/03-time-travel-and-forensics.md),
+you can inspect its `submit/0` function (zero arguments).
+
 ```console
-$ dreamvm inspect chunks example.beam
-$ dreamvm inspect atoms example.beam
-$ dreamvm inspect ir example.beam example:handle/1
+$ dreamvm inspect chunks checkout.beam
+$ dreamvm inspect atoms checkout.beam
+$ dreamvm inspect ir checkout.beam checkout:submit/0
+$ dreamvm inspect ir Elixir.Checkout.beam Elixir.Checkout:submit/0
+```
+
+For a packaged executable or a crashdump, use the corresponding report.
+
+```console
 $ ./build/my_app inspect rustler-compatibility
 $ ./build/my_app inspect rustler-compatibility --json
 $ dreamvm inspect crashdump erl_crash.dump | jq '.header.slogan'
@@ -28,15 +45,20 @@ and `crates: []`. The [Rustler report reference](../rustler-compatibility-report
 explains the fields and coverage gaps.
 
 `inspect crashdump` converts either an OTP text dump or a DREAM CBOR dump
-to JSON. For CBOR, `query --tier summary` previews up to five processes and
-incidents alongside the counts. Select a list with `--section` and control
-its length with `--max-items`. The default limit per list is 10 for
-`summary`, 100 for `section`, and unlimited for `full`. The JSON
-`truncations` field identifies any list cut short. The atom table contains
+to JSON. For CBOR, the default `query --tier summary` shows counts, up to five
+processes each by reductions and queue length, and up to five incidents.
+Select a list with `--section` and control its length with `--max-items`.
+The default limit per list is 10 for
+`summary`, 100 for `section`, and unlimited for `full`. For section queries,
+`truncations` identifies lists cut short. The atom table contains
 decoded names, and `--section ets` is an alias for `--section ets_tables`.
 See [operator observability](../operations/observability.md) for dump fields.
 
 ## Inspect live processes and native memory (`dreamvm top`)
+
+Bare `dreamvm top` starts a fresh local VM with no application workload.
+The note on stderr identifies this as a temporary VM. To see your application
+processes, pass the running node's name or a saved CBOR dump.
 
 ```console
 $ dreamvm top --node api@127.0.0.1 --cookie local-dev --sort memory --limit 25
@@ -52,12 +74,20 @@ process has spent executing on a scheduler, instead.
 
 | Option | What to inspect |
 | --- | --- |
-| `--node NODE` | Read a live remote node over distribution. Supply `--cookie COOKIE` or use `--cookie-file FILE` to keep the value out of the process list. |
+| `--node NODE` | Read a live node over distribution. Supply `--cookie COOKIE` or `--cookie-file FILE`. With neither, DREAM reads `~/.erlang.cookie`. On Unix the cookie file must have owner-only permissions. |
 | `--dump FILE` | Read an offline CBOR snapshot. |
+| `--pa DIR` | Load compiled modules into the new local VM. Repeat for more directories. |
+| `--name NODE`, `--epmd-address IP:PORT`, `--timeout-ms MS` | For remote queries, set the probe node name (default `dreamvm_top@127.0.0.1`), registry address (default `127.0.0.1:4369`), or RPC timeout (default 10000 ms). |
+| `--sort FIELD`, `--limit N`, `--json` | Sort descending (default `executing`), limit process rows (default 50, minimum 1), or write the report as JSON. |
 | `--native` | Show only native Rust processes. |
 | `--grains` | On a live local or remote VM, show resident grains, forwarders, activations, passivations, restores, reminders, and fencing kills. |
 
 ## Debug a process or replay a failure (`dreamvm debug`)
+
+For `--pa`, supply the code that was running when you took the dump. A
+rebar3 build normally puts it in `_build/default/lib/my_app/ebin`. Mix uses
+`_build/dev/lib/my_app/ebin` in development and `_build/prod/lib/my_app/ebin`
+in production.
 
 ```console
 $ dreamvm debug dap --pa _build/dev/lib/my_app/ebin
@@ -69,27 +99,37 @@ $ dreamvm debug rings erl_crash.dump.cbor --json
 $ dreamvm debug replay counterexample.sim.cbor --pa _build/test/lib/my_app/ebin --step-cause
 $ dreamvm debug lineage erl_crash.dump.cbor --json
 $ dreamvm debug arm-context --match my_web:handle/2 --route "POST /checkout"
-$ dreamvm debug export --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin --out incident.sim.cbor
+$ dreamvm debug export 17 --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin --out incident.sim.cbor
 $ dreamvm debug bisect --scenario incident.sim.cbor --good v0.1.0 --bad HEAD
 ```
 
 | Subcommand | Purpose and key options |
 | --- | --- |
 | `debug dap` | Serve the Debug Adapter Protocol over `--stdio` or `--listen 127.0.0.1:PORT` (`--freeze-scope process\|tree\|node`, `--lease-ms`, `--dev-mode`, `--pa`), with copy-on-write `.beam` breakpoints, `ShadowRing` frames, stitched polyglot stacktraces, and reverse stepping (`stepBack`, `reverseContinue`). |
-| `debug arm-shadow <TARGET>` | Validate bounds and print the `dreamvm_debug:shadow_stack/2` `beam_call` expression (or JSON descriptor with `--json`) to evaluate on a live node (`--head`, `--tail`, `--json`). |
-| `debug freeze <TARGET>` | Validate scope/lease guardrails and print the `dreamvm_debug:freeze/3` `beam_call` expression (`--scope process\|tree\|node`, `--lease-ms` default `120000` / max `600000`, `--dev-mode` required for `node`, `--json`). Evaluating that call on the live node returns the `LeaseId` used to thaw. |
+| `debug arm-shadow <TARGET>` | Print the `dreamvm_debug:shadow_stack/2` `beam_call` expression (or JSON descriptor with `--json`) to evaluate on a live node (`--head` defaults to 16, `--tail` to 48). |
+| `debug freeze <TARGET>` | Validate scope/lease guardrails and print the `dreamvm_debug:freeze/3` `beam_call` expression (`--scope process\|tree\|node`, `--lease-ms` default `120000` / max `600000`, `--dev-mode` required for `node`, `--json`). The live call returns the lease ID in its success tuple. |
 | `debug thaw <LEASE_ID>` | Print the `dreamvm_debug:thaw/1` `beam_call` expression (or JSON with `--json`) to release a live `LeaseId` returned by `dreamvm_debug:freeze/3` before its auto-thaw timer expires. |
 | `debug rings <PATH>` | Query `FlightRing` and `ShadowRing` excerpts from a CBOR crashdump or snapshot (`--incident ID`, `--json`). |
 | `debug replay <SCENARIO>` | Deterministic time-travel replay of `.sim.cbor` counterexamples (`--pa`, `--turn`, `--flight-seq`, `--step-back`, `--step-cause`, `--checkpoint-interval`, `--command`, `--interactive`, `--json`) plus counterfactual branches (`--branch-partition A:B`, `--branch-asymmetric`, `--branch-drop-timers`, `--branch-permute`). |
 | `debug lineage <TARGET_OR_DUMP>` | Inspect the 16-slot `StateLineage` transition ring on a CBOR snapshot (`--incident ID`, `--json`) or print the live `dreamvm_debug:arm_lineage/2` and `lineage/1` calls for a process. |
 | `debug arm-context --match <M:F/A>` | Print the `dreamvm_debug:arm_context/2` `beam_call` expression (or JSON with `--json`) for an ingress `CausalToken` rule (`--match` / `--target`, `--route LABEL`, `--ttl-ms` default `300000`, `--json`). |
-| `debug export` | Reproduce a crash incident from a zero-arity entry point and write a `.sim.cbor` scenario (`--dump`, required `--pa`, `--out`). The entry point is inferred from the incident unless `--module` names it; `--function` (default `sim_entry`) needs `--module`. The scenario is minimized unless `--no-shrink` is given. A failed write leaves any previous file at `--out` unchanged, and `--json` prints ready-to-run `next_verbs` with the paths shell-quoted. |
-| `debug bisect` | Find the first failing revision on a linear Git history with `--scenario`, `--good`, and `--bad`. Use `--command CMD` for a custom probe. |
+| `debug export [<INCIDENT>]` | Reproduce an incident from a CBOR dump. Supply a numeric incident ID or omit it to select the latest. Requires `--dump FILE`, `--out FILE`, and at least one `--pa PATH` naming a compiled `.beam` file or directory containing the reproducing code. |
+| `debug bisect` | Find the first failing revision on a linear Git history with `--scenario`, `--good`, and `--bad`. Select a repository with `--repo DIR` (default current directory), add code with `--pa PATH`, or supply a custom probe with `--command CMD`. Use `--json` for a structured verdict. |
+
+Use an `incident_id` from the dump's `incidents` section in place of `17`,
+or omit it to export the latest incident. Export infers a zero-argument
+entry function from the dump. To select your
+own, pass `--module MOD` (default function `sim_entry`), or supply both
+`--module MOD --function FUN`. Export minimizes the reproduced scenario
+unless you pass `--no-shrink`. A failed write preserves an existing output
+file. With `--json`, `next_verbs` provides replay commands when the paths
+can be represented as shell arguments.
 
 ### Bisect a regression
 
-Choose a passing and a failing revision on one branch. The candidate range
-must be linear. Each probe runs in a temporary worktree with
+Choose a passing and a failing revision on one branch. The built-in probe
+compiles and replays each revision's code with the same compiler and
+simulator. A custom `--command` runs in a temporary worktree with
 `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`,
 and `DREAMVM_BISECT_WORKTREE` set.
 
@@ -115,28 +155,28 @@ could explain stays unlinked. A counterfactual branch reports
 result or a recorded incident appears after the mutation, not whether it is the
 failure seen before the branch. An out-of-range focus node is an error.
 
-The `debug dap` session reports what it observed. A request needs a numeric
-`seq` and a `command`, or it fails without running. `launch` arguments must be
-an array of integers in the small-integer range, and any other entry fails the
-request instead of being dropped. Each `launch` that names a call starts a fresh
-simulated cluster and an empty rewind history. A `setBreakpoints` reply carries
-one result per requested breakpoint, with an unverified entry for a missing or
-out-of-range line. A `pause` request answers with a `stopped` event of reason
-`pause`; a breakpoint hit reports reason `breakpoint` with the frozen process as
-the thread. A `continue` or `next` that exhausts its step budget with work still
-runnable emits a `stopped` event with reason `pause`; `terminated` means the
-program ran to completion. A reverse step that lands on the launch state reports
-reason `entry`. When a rewind cannot replay to its checkpoint, the request fails
-with `replay_diverged` and the session is left as it was. Continuing releases
-only the debugger's own freeze leases; a process the program suspended with
-`erlang:suspend_process/1` stays suspended. The `variables` scope lists the
-non-nil inline X registers (the first few) and selected causal fields, not
-extended X registers or Y slots.
+For an editor using `debug dap`, each request needs a numeric `seq` and a
+`command`. A launch that names a function starts a fresh simulated cluster
+with an empty rewind history. Pass its arguments as an array of small integers.
+
+| Debugger action | What the response tells you |
+| --- | --- |
+| Set breakpoints | Each requested line gets a result. A missing or out-of-range line is marked unverified. |
+| Pause or continue | A breakpoint reports `stopped` with reason `breakpoint` and the frozen process as the thread. An explicit pause or exhausted step budget with runnable work reports `pause`. A completed program reports `terminated`. |
+| Rewind | Returning to the launch state reports `entry`. If replay cannot reach its checkpoint, the request fails with `replay_diverged` and preserves the session state. |
+| Resume | Continuing releases the debugger's freeze leases. A process suspended by the program stays suspended. |
+| Inspect variables | The scope shows non-nil inline X registers and selected causal fields. Extended X registers and Y slots are unavailable. |
 
 The `arm-shadow`, `freeze`, `thaw`, and `arm-context` commands print a
-validated `dreamvm_debug:*` expression (`beam_call` in JSON). To apply
-it, evaluate the expression in the running node's remote shell or via RPC. Evaluating `dreamvm_debug:freeze/3` on
-the live node returns the numeric `LeaseId` to pass to `dreamvm debug thaw`.
+`dreamvm_debug` call (`beam_call` in JSON). Evaluate it on the target node
+to apply it. For a process registered as `my_worker`, these remote shell
+expressions freeze it for up to 30 seconds and capture the ID needed to
+thaw it early:
+
+| Action | Erlang shell | IEx |
+| --- | --- | --- |
+| Freeze | `{ok, LeaseId, _} = dreamvm_debug:freeze(my_worker, process, 30000).` | `{:ok, lease_id, _} = DreamVM.Debug.freeze(:my_worker, :process, 30_000)` |
+| Thaw | `dreamvm_debug:thaw(LeaseId).` | `DreamVM.Debug.thaw(lease_id)` |
 
 ## Serve diagnostic tools (`dreamvm mcp`)
 
@@ -144,18 +184,17 @@ the live node returns the numeric `LeaseId` to pass to `dreamvm debug thaw`.
 $ dreamvm mcp --stdio --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin
 ```
 
-`dreamvm mcp` serves the Model Context Protocol (MCP) triage server for
-crashdump, live-node, replay, and diagnostic tools (`read_only` by default
-unless `--allow-mutating` is passed), advertising `capability`,
-`runtime_cost`, and `payload_class` alongside `dreamvm://session/summary`.
-`dreamvm_incident_annotate` requires a loaded dump and a known incident id and
-reports an error otherwise. With `--allow-mutating` it saves the dump through a
-temporary file and a rename; if saving fails it returns `persist_failed` and
-leaves both the file and the session unchanged. `dreamvm_debug_freeze` rejects
-a `scope` other than `process`, `tree`, or `node`, and `dreamvm_sim_check`
-rejects integer arguments outside the small-integer range and reports
-`turn_limit_reached` when a run stops at its turn bound. Requests that are not
-valid JSON-RPC 2.0 envelopes receive error `-32600`, including a `params` that is
-not an object. `dreamvm_debug_arm_shadow` only plans: it returns the call to
-evaluate on a live node, and the session summary's `planned_shadow_count`
-counts those plans, not armed actors.
+MCP uses standard input and output by default. To accept a TCP client, use
+`--listen IP:PORT` (a non-loopback address requires `--allow-remote`).
+Tools are read-only by default. Pass `--allow-mutating` to permit changes
+and `--dev-mode` for operations that require a development grant. Each tool
+advertises its capability, cost, and payload class. Read
+`dreamvm://session/summary` for the session state.
+
+| Tool or request | Result |
+| --- | --- |
+| `dreamvm_incident_annotate` | Annotates an incident in the loaded dump (default first incident). Notes stay in the session by default. With `--allow-mutating` they are also saved to disk unless `persist` is false. A failed save returns `persist_failed` and preserves the previous file and session. |
+| `dreamvm_debug_freeze` | Prints the call for a `process`, `tree`, or `node` freeze. Whole-node scope requires `--dev-mode`. |
+| `dreamvm_debug_arm_shadow` | Returns a call to evaluate on a live node. The session's `planned_shadow_count` counts these requests. |
+| `dreamvm_sim_check` | Requires integer arguments within the small-integer range. Returns `turn_limit_reached` when the run exhausts its turn budget. |
+| Invalid JSON-RPC 2.0 envelope | Returns `-32600`, including when the supplied `params` value is not an object. |

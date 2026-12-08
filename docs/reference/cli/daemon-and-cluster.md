@@ -1,7 +1,12 @@
 # Daemon and cluster commands
 
-Use `daemon` to start a node, `cluster` to contact a peer, and `doctor` to
-check the executable and its host.
+Start a long-lived application with `daemon` and use `cluster` to check
+whether a peer can reach it. If startup or a connection fails, `doctor` checks
+the installed runtime, distribution settings, and host services.
+
+[Daemon options](#start-a-long-lived-node-dreamvm-daemon) |
+[EPMD modes](#epmd-modes) | [Cluster probes](#probe-a-cluster-dreamvm-cluster) |
+[Installation checks](#check-an-installation-dreamvm-doctor)
 
 ## Start a long-lived node (`dreamvm daemon`)
 
@@ -9,8 +14,14 @@ check the executable and its host.
 requested OTP applications, and serves until it receives a shutdown signal.
 
 ```console
-$ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
+$ ./build/my_app daemon --name api@127.0.0.1 --cookie local-dev
 ```
+
+In an assembled executable, the daemon uses the embedded `[project] start_apps`
+when it loads no configuration file and receives no `--start`. Loading a
+manifest or operator configuration suppresses that fallback even if the
+configured list is empty. The daemon starts configured applications first,
+then any `--start APP` entries, skipping duplicates in order.
 
 | Option | Purpose |
 | --- | --- |
@@ -21,7 +32,7 @@ $ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
 | `--sname NODE` | Start a distributed node with a short name (like `erl -sname`). Cannot be combined with `--name`. |
 | `--cookie COOKIE` | Set the distribution cookie, including an explicitly empty value (`""`). |
 | `--log-level LEVEL` | Set the primary log level, from `emergency` through `debug`, or choose `all` or `none`. |
-| `--beam-env inherit\|empty` | Choose whether BEAM code inherits host variables. Empty mode supplies a private tool `PATH`; either mode supplies a private `HOME` when none is set. |
+| `--beam-env inherit\|empty` | Inherit host variables (default) or begin with an empty environment. Both modes expose DREAM's tool directory and supply a private `HOME` if needed. |
 | `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeatable. |
 | `--release-root DIR` | Launch from an OTP release tree, including its boot script, code, config, cookie, node defaults, and release environment. |
 | `--otp-root DIR\|auto` | Load an on-disk OTP installation, or use `auto` to find it through `erl` on `PATH`. |
@@ -36,10 +47,23 @@ $ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
 | `--epmd-mode MODE` | Select `auto`, `embedded`, `external`, `private`, or `none` as described below. |
 | `--healthz-addr IP:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
 | `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools inherit `[vm] slice_reductions` or `DREAMVM_SLICE_REDUCTIONS`). |
-| `--shutdown-time MS` | Bound the daemon's shutdown drain. A positive `MS` forwards `-shutdown_time MS` to OTP `init`, which forces the remaining processes to stop when it fires; `0` means no deadline (unbounded drain). When omitted, the daemon checks the guest's `-shutdown_time` and then an explicit `[vm] shutdown_timeout`. Also set the service manager's stop timeout (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) as the hard wall-clock kill boundary. |
+| `--shutdown-time MS` | Set the OTP shutdown drain deadline in milliseconds. Use `0` for an unbounded drain. |
 | `--shell` | Start an interactive Erlang shell on the node. |
 | `--crashdump-format FORMAT` | Write `text`, `cbor`, or `both` (default) on a fatal fault. |
 | `--check` | Parse and validate `dreamvm.toml`, `vm.args`, `sys.config`, environment overrides, and node/cookie settings without booting the BEAM runtime, loading `.app` files for `start_apps`, or binding sockets. |
+
+The daemon uses the first applicable shutdown deadline in this order.
+
+1. Daemon option `--shutdown-time MS`. A positive value replaces any guest
+   timer. Zero removes the timer and lets processes finish draining.
+2. Erlang guest flag `-shutdown_time MS`, from the launch arguments. Under
+   OTP semantics, `-shutdown_time 0` starts an immediate timer.
+3. Explicit `[vm] shutdown_timeout`. A positive duration bounds the drain.
+   Zero or an omitted setting leaves it unbounded.
+
+When the timer expires, OTP `init` terminates the remaining processes. The
+service manager sets the hard wall-clock limit, for example systemd's
+`TimeoutStopSec=` or Kubernetes' `terminationGracePeriodSeconds`.
 
 ### EPMD modes
 
@@ -56,10 +80,10 @@ starting applications so startup can synchronize with peers. A boot script that
 starts `kernel` publishes distribution through the supervised `net_kernel`
 child's startup request.
 
-A node name and its name domain must agree. Short names cannot carry a dotted
+The node name must match the naming mode. Short names cannot carry a dotted
 host, so `-sname n@127.0.0.1` is refused at startup with
 `Can't set short node name!` and exit status `1`, matching Erlang. Use `-name`
-for a dotted host; a host without a dot is valid under either domain. A name
+for a dotted host. A host without a dot is valid under either domain. A name
 supplied without choosing a domain (`[node] name` in `dreamvm.toml` or
 `DREAMVM_NODE`) takes its domain from the name itself (a dotted host selects
 long names). `dreamvm daemon --name` always selects long names and
@@ -74,12 +98,12 @@ $ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
     -config releases/0.1.0/sys
 ```
 
-- **`+A N`:** Sets the async I/O worker count (`1..=1024`). Without `+A`,
-  `ERL_THREAD_POOL_SIZE` (including via `-env`) supplies the count, clamped to
-  that range; an out-of-range explicit `+A` fails startup.
-  `erlang:system_info(thread_pool_size)` reports the active count (a
-  synchronously driven embedded VM without an async runtime raises
-  `error:notsup`).
+- **Async I/O workers.** `+A N` accepts 1 through 1024. Without it, the
+  daemon checks an explicit `ERL_THREAD_POOL_SIZE` assignment in the guest
+  environment, then the configured `[vm] async_threads`, then an inherited
+  `ERL_THREAD_POOL_SIZE`. The daemon default is 4 and the Erlang launcher
+  default is 1. Inspect the active count with
+  `erlang:system_info(thread_pool_size)` or `:erlang.system_info(:thread_pool_size)`.
 - **`-pa` and `-pz`:** Inline `-pa` adds each directory to the front of the
   code path in turn (`-pa a b -pa c` yields `c`, `b`, `a`), preceding
   `--vm-args` `-pa` entries. `-pz` appends in source order. (`dreamvm run --pa`
@@ -104,17 +128,19 @@ peers over Erlang distribution without requiring a local DREAM daemon.
 | `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term as `io_lib:format("~tw", [Term])` does, such as `{ok,42}`. Atoms outside Latin-1 print as themselves. |
 | `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
 
-Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
-repeatable `--arg TERM` options (integers, quoted strings, and atoms). A string
-arg carries its double quotes literally through the shell, as in
-`--arg '"a string"'`; the inner characters are taken as-is (no escape
-notation).
-`MODULE` and `FUNCTION` names must fit OTP's 255-character atom limit.
+Probes accept `--name`, `--cookie`, and `--epmd-address` (default
+`127.0.0.1:4369`). For `rpc` and `global-converge`, `--timeout-ms`
+defaults to 30000 per RPC. Supply one `--arg TERM` per RPC argument.
+Supported terms are signed 32-bit decimal integers, quoted strings (Erlang
+character lists), and atoms. In `--arg '"a string"'`, the shell preserves
+the double quotes for the probe. Characters inside them are taken literally.
+Module and function names must fit OTP's 255-character atom limit.
 
-Reserve a dedicated `--global-name` for `cluster global-converge`. On
-convergence it prints `converged` (exit `0`); on disagreement it prints
-`divergent` (exit `1`); if registration, RPC, transport, or cleanup fails it
-writes diagnostics to stderr with nothing on stdout and exits `1`.
+Reserve a dedicated `--global-name` for `cluster global-converge` (default
+`myglobal`). When both nodes resolve the name to the same process, the probe
+prints `converged` and exits `0`. A disagreement prints `divergent` and
+exits `1`. Registration, RPC, transport, or cleanup failures also exit `1`,
+with diagnostics on stderr and empty stdout.
 
 ```console
 $ dreamvm cluster ping api@127.0.0.1 --cookie local-dev
@@ -129,6 +155,10 @@ $ dreamvm cluster rpc api@127.0.0.1 erlang system_info \
     --arg schedulers_online --cookie local-dev
 ```
 
+From an Erlang shell on the target, the equivalent query is
+`erlang:system_info(schedulers_online).` In IEx, use
+`:erlang.system_info(:schedulers_online)`.
+
 ## Check an installation (`dreamvm doctor`)
 
 ```console
@@ -139,16 +169,15 @@ $ dreamvm doctor --compat --json
 ```
 
 `doctor` checks the embedded runtime, build provenance, EPMD, distribution
-cookie, and host services. Build provenance compares the digest metadata
-stamped at assembly time against the digests recorded on the embedded OTP and
-Elixir archives, the stamped application names and versions against the
-bundled applications, and the application-bundle digest's presence against
-whether applications are bundled; archive bytes are not re-hashed.
+cookie, and host services. It exits nonzero if a check fails. For EPMD on
+another port, pass `--epmd-address IP:PORT` (default `127.0.0.1:4369`).
+The provenance check compares the executable's assembly stamp with archive
+metadata and packaged application names and versions. It also checks for an
+application-bundle digest when applications are bundled.
 
-`doctor --compat` prints the embedded compatibility report: pinned OTP, ERTS,
-Elixir, Gleam, `rebar3`, and Rust versions; the runtime capabilities compiled
-into the executable (`jit`, `aot`, `distribution`, `rustler`, `c_openssl`,
-`pcre2`, `runtime_profile`); module and linked native BIF counts; and
-explicit architectural boundaries. Combine with `--json` for the schema
-matching `dreamvm:compat_report/0`. It runs no health checks, so it rejects
-`--epmd-address` and `--mise-toml`.
+`doctor --compat` reports the pinned OTP, ERTS, Elixir, Gleam, rebar3, and
+Rust versions alongside compiled runtime capabilities, module and native
+function counts, and architectural limits. Add `--json` for the report
+available as `dreamvm:compat_report().` in Erlang or
+`:dreamvm.compat_report()` in IEx. The health-check options
+`--epmd-address` and `--mise-toml` apply only to ordinary `doctor` runs.

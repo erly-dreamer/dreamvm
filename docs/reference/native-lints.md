@@ -1,8 +1,13 @@
 # Checking native Rust code
 
-`dreamvm check --lint` looks for Rust patterns that are legal to compile but
-unsafe or surprising inside a DREAM process. It complements `rustc` and Clippy;
-it does not check general Rust style.
+Use `dreamvm check --lint` to find Rust code that can block a scheduler,
+abort a node, or call the runtime during cleanup. Look up a finding by ID
+to see which code triggers it and how to fix it.
+
+[Explain a finding](#understand-a-finding) |
+[Suppress a finding](#handling-intentional-exceptions) |
+[Lint catalog](#checks-available-today) |
+[Scanner limits](#what-the-scanner-can-and-cannot-prove)
 
 Run it from a project root (with `dreamvm.toml`) or pass one or more files and
 directories directly (no manifest or Cargo build required):
@@ -19,27 +24,21 @@ should fail the job:
 $ dreamvm check --lint --deny-lints native/my_app/src
 ```
 
-Every run ends with a coverage line on stderr, so a clean result says what it
-covered: `no findings in 12 files`, or `12 files scanned, 0 skipped` when there
-are findings. An input the scanner cannot cover (an unreadable file, directory
-or directory entry, or a file that does not parse) is listed as skipped, and
-the summary reports `N scanned, M skipped; coverage is incomplete`.
+Check stderr for the coverage summary. For example, `no findings in 12 files`
+means those files parsed and passed. The scanner lists unreadable inputs
+and files that fail to parse as skipped. When some files were scanned and
+some were skipped, the summary says `coverage is incomplete`.
 
 | Exit | Meaning |
 | ---- | ------- |
-| `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it. |
-| `1` | `--deny-lints` and at least one finding. This takes precedence over `3`. |
-| `3` | The scan did not cover its input: skipped inputs left no Rust file scanned, or, under `--deny-lints`, any input was skipped. |
+| `0` | Scan passed. By default, findings are warnings. A partial scan passes if it scanned at least one Rust file. A readable tree with no Rust files also passes. |
+| `1` | At least one finding under `--deny-lints`, or a failed project `cargo check`. Either takes precedence over incomplete coverage in the lint phase. |
+| `2` | Invalid usage, such as a named path that is missing or is neither a directory nor a Rust source file for `--lint`. |
+| `3` | Skipped inputs left no Rust file scanned, or `--deny-lints` was set and the scanner skipped an input without finding a denied lint. |
 
-An empty but readable tree is not an incomplete scan. A named path that does
-not exist, or that is neither a directory nor a file the selected checks read,
-is rejected before scanning with exit `2`.
-
-Running bare `dreamvm check` in a project validates `dreamvm.toml`, runs these
-native Rust lints plus `cargo check`, and verifies BEAM specs together.
-`dreamvm build` also runs warning-level lint checks over native crates named in
-`dreamvm.toml`. The DREAM workspace runs the linter over its native examples
-and external SDK fixture in `just gate`.
+In a project, bare `dreamvm check` also validates the configuration, runs
+`cargo check` when it finds a Rust manifest, and verifies BEAM specs.
+`dreamvm build` scans linked native crates for warnings during assembly.
 
 ## Understand a finding
 
@@ -50,10 +49,23 @@ $ dreamvm check --explain-lint DVM-L020
 $ dreamvm check --list-lints
 ```
 
-The explanation describes why the pattern is risky and shows the preferred
-alternative. For example, a blocking host call from async process code should
-use its async form. Put supervised blocking work in a thread process or use
-`tokio::task::spawn_blocking` for a blocking call from async Tokio code. Passing an unknown lint ID exits with status `2`.
+You can use the full ID, a short form such as `l20`, or the slug
+`blocking-twin-in-wrong-tier`. An unknown ID exits with status `2`.
+
+**DVM-L020** matches the following method calls inside an `async fn` or a
+function marked `#[bif]`.
+
+- **Calls and messages.** `call_blocking`, `multi_call_blocking`,
+  `cast_blocking`, `send_blocking`.
+- **Code loading and evaluation.** `compile_and_load_blocking`,
+  `load_beam_bytes_blocking`, `eval_blocking`.
+- **VM inspection.** `memory_stats_blocking`, `process_summary_blocking`,
+  `summary_blocking`.
+
+In async code, await the corresponding method, for example
+`node.load_beam_bytes(bytes).await`. Use a reentrant BIF when a callback
+needs to suspend. To answer a pending request, call `reply` directly.
+It is synchronous and safe to use in async code.
 
 ## Handling intentional exceptions
 
@@ -79,7 +91,8 @@ std::thread::sleep(Duration::from_secs(1)); // dreamvm-allow(l001)
 ```
 
 Place `// dreamvm-allow(lNNN)` (or `// dreamvm-allow(all)`) on the flagged
-line. This is the recommended form because it compiles on every Rust toolchain.
+line, at the start of a Rust line comment. Text inside a string literal or
+block comment does not suppress a finding.
 
 **Item-level attribute** (nightly only):
 
@@ -110,9 +123,9 @@ pages are reserved, but `dreamvm check --lint` does not emit them yet.
 | `DVM-L003` | `checkpoint-free-hot-loop` | catalog only, advisory | A long fiber loop with no suspension point. |
 | `DVM-L010` | `panic-in-drop` | built in | `panic!`, `unwrap`, or `expect` inside `Drop`. |
 | `DVM-L011` | `process-exit-in-native` | built in | Process code that exits or aborts the host OS process. |
-| `DVM-L012` | `spawn-outside-the-model` | built in | A bare OS-thread or Tokio-runtime spawn inside native process code. |
-| `DVM-L020` | `blocking-twin-in-wrong-tier` | built in | A blocking facade method, including `compile_and_load_blocking`, from async or scheduler code. |
-| `DVM-L021` | `ambient-clock-in-process` | built in | Direct wall or monotonic clock reads where the process environment should supply time. |
+| `DVM-L012` | `spawn-outside-the-model` | built in | A bare `thread::spawn` or a runtime constructor such as `Runtime::new` inside native process code. |
+| `DVM-L020` | `blocking-twin-in-wrong-tier` | built in | A blocking method such as `load_beam_bytes_blocking` inside an `async fn` or `#[bif]` function. |
+| `DVM-L021` | `ambient-clock-in-process` | built in | `Instant::now()` or `SystemTime::now()` inside a fiber or `#[bif]` function. |
 | `DVM-L030` | `persistent-term-put-in-loop` | built in | A call inside a loop whose string argument names `persistent_term:put` (a string heuristic; it does not check that the call evaluates Erlang). |
 | `DVM-L031` | `big-parent-pinned` | catalog only, advisory | A small borrowed slice that keeps a large binary alive. |
 | `DVM-L032` | `hot-eval-import` | built in, advisory | An isolated `#[import]` call (`name(..)`, `module::name(..)` or `module::eval::name(..)`) inside a loop. `#[import(process)]` and the `apply`/`fiber` routes are not flagged. Enable with `--advisory`. |
@@ -130,17 +143,11 @@ default warnings.
 
 The built-in checks recognize local syntax and scopes such as `#[bif]`,
 `ProcessSpec::fiber`, `ProcessSpec::thread`, `Drop`, async functions, and loops.
-Scopes are recognized by spelling: a call whose last path segment is `fiber` or
-`thread` and that has a closure argument opens process scope for that closure,
-and the blocking-call and runtime-operation checks match method names without
-resolving the receiver type, so a same-named method on an unrelated type is
-reported too. Thread-local access is matched by unqualified name, so a local
-variable that reuses the name of a `thread_local!` static is reported. They do
-not follow calls into another function. A
-blocking helper called indirectly from a fiber may therefore require ordinary
-code review even when the linter is quiet.
+A call named `fiber` or `thread` opens process scope for its closure
+arguments. Method checks match names without resolving the receiver type,
+so an unrelated type with a method named `call_blocking` can trigger DVM-L020.
+A reference to `NAME` or `self::NAME` can match a `thread_local!` static
+declared in the same file, even when a local variable shadows the name.
 
-When a misuse can be prevented by an API type or macro error, DREAM uses the
-type system or macro check instead of adding a lint. A compiler-integrated lint
-pack only earns its place when concrete missed cases or false positives require
-type information.
+The scanner doesn't follow calls into other functions. If a fiber calls a
+helper that blocks, review the helper even if the scan passes.

@@ -1,7 +1,8 @@
 # Project and development commands
 
-Start with `new` for a new application or `init` to bring an existing one to
-DREAM. Once you have a manifest, you can work from the project directory.
+Use `new` to create an application or `init` to add DREAM to an existing
+project. From that directory, you can inspect the configuration, run code with
+hot reload, test it, and build the executable you'll deploy.
 
 | Task | Command |
 | --- | --- |
@@ -9,7 +10,7 @@ DREAM. Once you have a manifest, you can work from the project directory.
 | See which settings apply | [`config check` and `config effective`](#initialize-and-inspect-configuration-dreamvm-init-dreamvm-config) |
 | Work on a running application | [`dev`](#develop-with-hot-reload-dreamvm-dev) or [`run`](#run-a-project-or-a-single-beam-function-dreamvm-run) |
 | Exercise or check your code | [`test` and `test --sim`](#run-project-tests-and-simulations-dreamvm-test), [`check --lint` and `check --specs`](#validate-config-lint-native-rust-and-verify-beam-specs-dreamvm-check) |
-| Ship an executable | [`build`](#assemble-an-executable-dreamvm-build) |
+| Ship an executable | [`build`](#assemble-an-executable-dreamvm-build) and [package BEAM fixtures](#ship-compiled-beam-modules-with-a-rust-crate) |
 
 ## Create a project (`dreamvm new`)
 
@@ -27,40 +28,42 @@ Choose a destination that doesn't exist yet. Its directory name becomes the
 package name unless you pass `--name NAME`. A native starter's Cargo manifest
 points directly into `.dreamvm/source`, where the CLI puts its bundled SDK.
 
-Use `--erlang`, `--elixir`, or `--gleam` when the application keeps BEAM code
-beside its Rust service:
+For a mixed project, choose one language and a fresh directory. These
+commands create equivalent starters for Erlang (rebar3) and Elixir (Mix).
+
+| Starter | Erlang | Elixir |
+| --- | --- | --- |
+| Create | `dreamvm new --erlang sample-service` | `dreamvm new --elixir sample-service` |
+| Generated test | `?assertEqual(42, dreamvm_math:add(20, 22)).` | `assert :dreamvm_math.add(20, 22) == 42` |
+| Start the linked Rust counter | `{ok, Counter} = dreamvm_native:spawn_link(dreamvm_counter, [], counter).` | `{:ok, counter} = DreamVM.Native.spawn_link(:dreamvm_counter, [], :counter)` |
+| Send it a request | `gen_server:call(Counter, {increment, 42}).` | `GenServer.call(counter, {:increment, 42})` |
+
+The generated test calls `dreamvm_math:add/2`, a Rust built-in function that
+takes two integers. The application entry exercises a different interface. It
+gets a process ID from `spawn_link` and sends that process a counter request.
+The `--gleam` starter exercises both interfaces through Gleam's Erlang externals.
+
+From either starter, run the tests and package the application:
 
 ```console
-$ dreamvm new --elixir sample-service
 $ cd sample-service
 $ dreamvm test
-$ dreamvm dev
-```
-
-The generated language test calls the typed Rust BIF `dreamvm_math:add/2`.
-After leaving the development session, build and run the standalone executable:
-
-```console
 $ dreamvm build
 $ ./build/sample_service run
 ```
 
-The executable invokes its configured `[project] entry` and exits when that
-function returns. The starter entry calls the Rust counter through the
-language's ordinary `gen_server` protocol.
-
-The Erlang starter uses rebar3, the Elixir starter uses Mix, and the Gleam
-starter uses Gleam's build tool. In a mixed starter, hyphens in the project
-name become underscores in the executable name. Inside `native/service`,
-Cargo can check and test the Rust code using the starter's
-[SDK source and Cargo patches](../../guides/install.md#use-the-rust-sdk-crates).
+The executable calls its embedded entry and exits when the call returns.
+The generated manifest converts hyphens in the project name to underscores
+for the executable name. For interactive changes, run `dreamvm dev` in the
+project root. Inside `native/service`, Cargo uses the starter's
+[SDK patches](../../guides/install.md#use-the-rust-sdk-crates) for Rust checks and tests.
 
 ## Initialize and inspect configuration (`dreamvm init`, `dreamvm config`)
 
-Run `dreamvm init` in an existing Mix, Phoenix, Gleam, rebar3, or Cargo
-project. It writes `dreamvm.toml` and adds `/dreamvm.local.toml`,
-`/.dreamvm/`, and `/build/` to `.gitignore`. To replace a manifest that's
-already there, pass `--force`.
+Run `dreamvm init [PATH]` in an existing Mix, Phoenix, Gleam, rebar3, or Cargo
+project. The path defaults to the current directory. DREAM writes
+`dreamvm.toml` and adds `/dreamvm.local.toml`, `/.dreamvm/`, and `/build/`
+to `.gitignore`. To replace a manifest that's already there, pass `--force`.
 
 When it finds a `Cargo.toml` in the root, in `native/`, or in a direct child
 of `native/` or `crates/`, the default CLI
@@ -85,8 +88,9 @@ without starting a VM. To find out why a setting took a particular value,
 use `config effective`. Each row shows the value and the source that supplied
 it, such as a profile, an environment variable, or the command line.
 
-Both commands search parent directories for `dreamvm.toml` or accept an
-explicit `--manifest FILE` (alias `--manifest-path`). Use `--config FILE` or
+Both commands default to the daemon profile, `prod`. They search parent
+directories for `dreamvm.toml` or accept `--manifest FILE` (alias
+`--manifest-path`). Use `--config FILE` or
 `DREAMVM_CONFIG` to layer a runtime file over it, `--target TRIPLE` to select
 target settings, and `--locked` to omit `dreamvm.local.toml`. See the
 [configuration reference](../configuration.md) for all fields and their
@@ -95,7 +99,10 @@ precedence.
 ## Develop with hot reload (`dreamvm dev`)
 
 `dreamvm dev` watches BEAM, Gleam, configuration, dependency, and Rust source
-files together and applies changes without losing live sockets or shell state.
+files together. It reloads compatible changes into the running application.
+When the terminal shortcut reader starts, it prints its keys, including `r`
+to reload changed crates and `o` to open the latest compile error.
+
 In Rust-outer projects with a managed BEAM subproject (`[project] beam`), it
 also compiles and watches the BEAM subproject and forwards resolved runtime
 context (`DREAMVM_MANIFEST`, optional `DREAMVM_CONFIG`, `DREAMVM_PROFILE`,
@@ -125,8 +132,8 @@ Rust crate that is first built when its module calls `:erlang.load_nif/2`,
 such as a dependency's crate without `--force-build`, compiles during that call,
 which holds the scheduler running it until the build finishes.
 
-Trailing arguments after `--` are passed to the outer runner (for example,
-`dreamvm dev -- phx.server`). See
+Arguments after `--` go to the outer runner. For example, in a Phoenix
+project use `dreamvm dev -- phx.server` to start the web server. See
 [Interactive development and hot reload](../../guides/dev-workflow-and-hot-reload.md)
 and the [dev reload contract](../rust-sdk/dev-reload.md) for layout-hash state
 survival, `config/*.exs` live diffing, and `dreamvm:code_info/0,1`.
@@ -137,45 +144,43 @@ A BEAM function is identified by its module, function name, and number of
 arguments (arity), often abbreviated to MFA. You can run a project entry
 or name a single function yourself.
 
-1. **Project mode (`dreamvm run [-- APP_ARGS...]`):** When invoked with no
-   positional module/MFA arguments inside a directory tree containing
-   `dreamvm.toml`, `dreamvm run` prebuilds and preloads any `[rust]` leaf
-   crates, compiles stale BEAM and Rust artifacts, and launches the project
-   entry point (see the entry rules below). Pass `--release` to build and run
-   under the `prod` profile, and place application arguments after `--` (for
-   example, `dreamvm run -- --port 4000`).
-2. **Single-MFA mode (`dreamvm run [MODULE.beam] module:function/arity [TERMS...]`):**
-   Loads a `.beam` file directly (classic form) or resolves a module already on
-   the code path (shorthand form), calls one exported function, and prints its
-   return value using Erlang term syntax.
-
-   Arity is 0 to 255. Each `TERM` is an integer of any size, an atom (a bare
-   atom starts with a lowercase letter, so `_ignored` and `Name` are rejected;
-   quoted atoms accept the escapes `\'` and `\\`), or a list or tuple of terms;
-   empty elements such as `[1,]` are rejected. A first argument with
-   directories (`ebin/foo.beam`) must be an existing file; a bare `foo` or
-   `foo.beam` is looked up on the code path.
-
-**Entry rules.** `[project] entry` is either a call, `"module:function/0"` or
-`"module:function/1"` (an arity-1 function receives the arguments after `--`
-as a list of strings), or a Mix task such as `"mix phx.server"`.
-
-| Where `run` starts | What it runs |
+| Invocation | What it runs |
 | --- | --- |
-| Project directory (`dreamvm run`) | A Rust binary project runs its Cargo binary. A BEAM project starts `start_apps` and then calls the entry, or runs the Mix task entry. Without an entry, a Mix project runs `mix phx.server` for Phoenix, `mix run --no-halt` for an application with a `mod:` callback, and `mix run` otherwise; a Gleam project runs `gleam run`; any other project starts `start_apps` and keeps running. A Rust library, or a project with nothing to start, exits `2`. |
-| Assembled executable (`./build/<name> run`) | Starts the `start_apps` embedded at build time, then calls the embedded entry (without an entry, the node keeps running after the applications start). Only a call entry is embedded; `dreamvm build` drops a Mix task entry because the executable has no project sources, so such a project needs `start_apps` (or a call entry) to run. With neither, `run` exits `2`. |
+| `dreamvm run [-- APP_ARGS...]` | Run the project in this directory or a parent. DREAM compiles the necessary artifacts and prepares linked Rust code for BEAM projects. Put application arguments after `--`, as in `dreamvm run -- --port 4000`. |
+| `dreamvm run [MODULE.beam] module:function/arity [TERMS...]` | Call one export and print the result as an Erlang term. Omit the file to find the module on the code path. A path with a directory must name an existing file. |
+
+Arity ranges from 0 to 255. Arguments can be integers of any size, atoms,
+lists, or tuples. A bare atom starts with a lowercase letter. Within a
+single-quoted atom, use `\'` for a quote and `\\` for a backslash.
+An empty list is valid, but an empty element such as the last one in
+`[1,]` is a usage error.
+
+**Project entry rules**
+
+| Where `run` starts | What happens |
+| --- | --- |
+| Rust binary project | Runs the Cargo binary. A Rust library without a binary or BEAM entry has nothing to run and exits `2`. |
+| BEAM project with `[project] entry` | Starts `start_apps` and calls `"module:function/0"` or `"module:function/1"`. An arity-1 entry receives the arguments after `--` as a list of strings. A Mix task entry such as `"mix phx.server"` runs that task. |
+| Mix project without an entry | Runs `mix phx.server` for Phoenix, `mix run --no-halt` for an application with a `mod:` callback, or `mix run` otherwise. |
+| Other BEAM project without an entry | A Gleam project runs `gleam run`. Other projects start `start_apps` and keep running, or exit `2` if there's nothing to start. |
+| Copied executable (`./build/<name> run`) | Starts the embedded applications and calls the embedded entry. With applications alone, it keeps running. Only a function entry can be embedded, so a project with a Mix task entry needs `start_apps` to run this way. With neither, it exits `2`. |
 
 With an OTP runtime, single-MFA mode boots OTP as `erl -noshell` does and calls
 the function in `init`'s boot process after the boot script with the registered
 `user` process as its group leader.
 
 ```console
-$ dreamvm run
-$ dreamvm run factorial.beam factorial:fact/1 20
-2432902008176640000
-$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app:main/0
-$ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
+$ dreamvm run lists:sum/1 '[1,2,3]'
+6
+$ dreamvm run Elixir.Enum:sum/1 '[1,2,3]'
+6
 ```
+
+The shell quotes keep the list together as one argument. Both commands call a compiled
+function and print its return value. For
+your own module, pass its file before the function name or put its `ebin`
+directory (compiled modules) on the code path with `--pa`. Elixir module
+names on this command line include their `Elixir.` prefix.
 
 | Option | Purpose |
 | --- | --- |
@@ -194,8 +199,8 @@ on `--pz` so it cannot shadow OTP boot modules.
 If the called function calls `erlang:halt/0` or `erlang:halt/1`, `run` exits
 with the requested status instead of printing a return value, preserving prior
 output. If the function raises an exception, `run` prints its class, Erlang
-reason, and stacktrace to stderr and exits with status `1`. An ordinary
-`exit(17)` is an exception, not a request to exit the host with status `17`.
+reason, and stacktrace to stderr and exits with status `1`. For example,
+`exit(17)` raises an exception and exits the CLI with status `1`.
 
 `run` in MFA mode is intended for a bounded call. Use `daemon` when the
 application needs a persistent node or OTP application lifecycle.
@@ -207,10 +212,20 @@ $ dreamvm test
 $ dreamvm test --rust
 $ dreamvm test --beam
 $ dreamvm test --sim
-$ dreamvm test --sim --seeds 100 --nodes 3 --chaos net,vfs \
-    --pa _build/test/lib/my_app/ebin --module my_sim --function run_suite
-$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.sim.cbor
 ```
+
+To run one scenario, point `--pa` at its compiled code and name the
+zero-argument function. These commands exercise the Erlang and Elixir
+versions of the [checkout replay example](../../guides/observability-and-debugging/03-time-travel-and-forensics.md).
+
+| Task | Erlang | Elixir |
+| --- | --- | --- |
+| Compile | `dreamvm erlc +debug_info checkout.erl` | `dreamvm elixirc checkout.ex` |
+| Simulate | `dreamvm test --sim --pa checkout.beam --module checkout --function submit` | `dreamvm test --sim --pa Elixir.Checkout.beam --module Elixir.Checkout --function submit` |
+
+Both versions raise a `{short_reservation, 1, 2}` exception. The simulator
+exits with status 1 and saves a reproducer for that seed. Use `--replay` with
+the saved file and the same `--pa` path to check a fix.
 
 | Option | Purpose |
 | --- | --- |
@@ -218,42 +233,54 @@ $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.
 | `--locked` | Ignore `dreamvm.local.toml`. |
 | `--rust`, `--beam` | Run only Rust (`cargo test`) or only BEAM (`mix test`, `gleam test`, `rebar3 eunit`/`ct`) tests. |
 | `--sim` | Run the single-OS-thread deterministic multi-node simulator. |
-| `--seeds N`, `--seed VALUE` | Number of deterministic seeds to explore and explicit starting 64-bit seed (decimal or `0x...` hex). |
-| `--nodes N`, `--schedulers N` | Isolated simulated nodes (`1..=16`) and virtual schedulers per node. |
-| `--max-turns N`, `--chaos LIST` | Turn budget per seed and comma-separated fault domains (`net`, `vfs`, or `net,vfs`; anything else is rejected). |
+| `--seeds N`, `--seed VALUE` | Number of seeds (default 1) and starting 64-bit seed (default `0x51A02026`, decimal or hex accepted). |
+| `--nodes N`, `--schedulers N` | Simulated nodes (default 3, clamped to 1 through 16) and virtual schedulers per node (default 2, minimum 1). |
+| `--max-turns N`, `--chaos LIST` | Turn budget per seed (default 5000) and optional comma-separated fault domains (`net`, `vfs`, or `net,vfs`; anything else is rejected). |
 | `--out-reproducer FILE` | Write a failing seed's `.sim.cbor` counterexample to `FILE`. |
-| `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample; JSON `outcome` is `reproduced`, `different_failure`, `nondeterministic`, or `resolved` (see the simulation guide). |
-| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths (each must exist) and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`; a run fails when it raises or returns a tuple headed by `error`. A path that does not exist, a module that cannot load, or an entrypoint the code does not export is a setup error (exit 1), not a counterexample. A configured `[project].code_paths` entry that is not a directory is also a setup error. |
-| `--json` | Emit structured JSON summary on stdout. |
+| `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample; JSON `outcome` is `reproduced`, `different_failure`, `nondeterministic`, or `resolved`. Only a resolved replay exits `0`. |
+| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths (each must exist) and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`; a run fails when it raises or returns a tuple headed by `error`. A path that does not exist, a module that cannot load, or an entrypoint the code does not export fails setup (exit 1) before a scenario runs. A configured `[project].code_paths` entry that is not a directory is also a setup error. |
+| `--json` | Emit a simulation summary on stdout. Requires `--sim`. |
 
 Without `--sim`, `dreamvm test` discovers `dreamvm.toml` (under the `test`
 profile), prebuilds and preloads any `[rust]` leaf crates, runs BEAM tests,
 and runs `cargo test` with resolved `DREAMVM_MANIFEST`, `DREAMVM_PROFILE`, and
-runtime paths exported. Pass positional `FILTER` tokens or forward extra runner
-arguments after `--`.
+runtime paths exported. In a rebar3 project, EUnit runs first, followed by
+Common Test if `test/` contains a `*_SUITE.erl` file. In a Mix project the
+BEAM test command is `mix test`. Use positional `FILTER` arguments to select
+tests. When both suites are configured, select `--rust` or `--beam` before
+forwarding runner options after `--`.
 
-With `--sim`, passing `--module` or `--replay`/`--scenario` runs that single
-standalone target directly (even outside a project). Otherwise, inside a
-`dreamvm.toml` project, `dreamvm test --sim` compiles BEAM sources,
-auto-prepends compiled `ebin` directories, and executes all `[[test.sim]]`
-scenarios declared in `dreamvm.toml` (CLI flags override scenario defaults).
-Simulation runs BEAM code and warns when the project configures `[rust]`
-crates, which are skipped in this mode.
-When multiple `[[test.sim]]` scenarios run in one invocation, each derives a
-distinct reproducer filename (`<module>_<function>.sim.cbor`, or
-`<stem>_<module>_<function>.sim.cbor` when `--out-reproducer` is set) so
-scenarios do not overwrite each other. When invoked with no `[[test.sim]]`,
-`--module`, or `--replay`, it runs the built-in cluster-quiescence scenario.
+Without a DREAM manifest, the current directory selects the suite by its
+first matching build file (`mix.exs`, `gleam.toml`, `rebar.config`, then `Cargo.toml`).
+
+In a project, `--sim` compiles the BEAM sources and adds their compiled
+directories to the simulator's code path. If the project has a native Rust
+manifest or packages, it warns that simulation skips those crates. Use
+`dreamvm test --beam` to exercise a BEAM suite that calls native Rust.
+
+By default the simulator runs each `[[test.sim]]` scenario in manifest
+order. Command-line options override the scenario settings. With several
+scenarios, a failure writes `<module>_<function>_<n>.sim.cbor`, where `n`
+starts at 1. With `--out-reproducer fail.sim.cbor`, the corresponding name
+is `fail_<module>_<function>_<n>.sim.cbor` in the same directory.
+
+**A successful run with 0 turns** is expected for the built-in idle cluster.
+Without a scenario or entry function, the simulator has no application work
+to schedule. It also warns on stderr if a non-replay run loads no user
+`.beam` files. To exercise your code, declare a `[[test.sim]]` scenario or
+pass `--pa PATH --module MOD --function FUN` (default function `sim_entry`).
+An explicit module or `--replay` selects one target and also works outside
+a project.
 
 `dreamvm test` exits `0` when every suite passes, `1` when a suite fails or the
-project cannot be prepared (whatever status the underlying runner used), and
+project cannot be prepared, and
 `2` for an invalid invocation or project configuration.
 
 ## Validate config, lint native Rust, and verify BEAM specs (`dreamvm check`)
 
 `dreamvm check` runs up to three phases: configuration, native Rust lints,
-and BEAM spec and behaviour verification. What it builds depends on whether you
-name files:
+and BEAM spec and behaviour verification. You can combine phase selectors.
+What it builds depends on whether you name files:
 
 - **Project mode (`dreamvm check`, optionally with `--only-config`, `--lint`, or
   `--specs` to select phases):** Discovers `dreamvm.toml` and checks the
@@ -265,7 +292,8 @@ name files:
 - **Path mode (`dreamvm check --lint PATH...` or `dreamvm check --specs
   PATH...`):** Checks only the named `.rs` files (lint), `.beam` files
   (specs), or directories, and rejects a path that no selected phase reads.
-  It needs no manifest and never builds anything. Outside a project, `--lint`
+  With paths and no phase selector, both lint and specs run. Path mode needs
+  no manifest and never builds anything. Outside a project, `--lint`
   or `--specs` without a path checks the current directory the same way.
 
 The specs phase checks each module once. Identical copies of a `.beam` file
@@ -302,7 +330,7 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 | `--list-lints` | Print the complete native lint catalog and exit. |
 | `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. Each file is replaced whole, so a failed write leaves it unchanged; a symlink's target is stamped. Stamping stops at the first file it cannot write, and files stamped before it keep their stamp. |
 | `--no-compile` | In project mode, skip the BEAM compile and `cargo check` and check existing artifacts only. |
-| `--json` | Emit machine-readable JSON diagnostics. |
+| `--json` | Write the BEAM spec report as JSON on stdout. Lint findings and coverage go to stderr. |
 
 A lint run ends with a coverage line on stderr, such as `no findings in 12
 files` or `12 files scanned, 0 skipped`. Inputs it cannot cover are listed as
@@ -317,12 +345,7 @@ scanned at all.
 | `2` | Usage error. A named path is rejected before scanning when it does not exist, its metadata cannot be read, or it is not a directory or a file the selected checks read. |
 | `3` | The scan did not cover its input: skipped inputs left no Rust file scanned (even without `--deny-lints`), or, under `--deny-lints`, any input was skipped. |
 
-An input that passes the path check can still be skipped. A readable directory
-holding an unreadable `.rs` file is scanned without that file, which is listed
-as skipped and so ends with `3` only under the conditions above. In a project
-run, a failed `cargo check` ends the lint phase with `1` even when the scan
-alone would have ended with `3`. When `dreamvm check` runs both the lint and
-specs phases, the higher of their two exit codes wins.
+When lint and specs both run, the higher phase exit code wins.
 
 Look up individual findings in the [native Rust lint catalog](../native-lints.md).
 
@@ -334,16 +357,14 @@ Look up individual findings in the [native Rust lint catalog](../native-lints.md
 `[project] name` is unset), adding the target's executable suffix (`.exe` on
 Windows, `.wasm` on `wasm32`). `--output FILE` takes precedence over
 `[build] output`, which is resolved relative to the manifest directory and
-takes precedence over the default:
+takes precedence over the default.
 
-- **Rust-outer binary projects** (pure-Rust actors or a root Rust binary
-  embedding BEAM): compiles the Cargo `--release` binary (honoring
-  `[rust] manifest`, `[rust] bin`, and `--target`) and stages it to the
-  configured output path.
-- **BEAM-outer projects** (`mix`, `rebar3`, `gleam`): compiles the BEAM
-  producer and any linked Rust crates, packs the runtime bundle, embeds
-  `project.entry` and `start_apps`, and assembles a standalone runner
-  executable at the configured output path.
+- For a project with a Rust binary, DREAM builds the selected Cargo binary
+  using `[rust] cargo_profile` (default `release`) and copies it to the output
+  path. Use `[rust] manifest`, `[rust] bin`, and `--target` to select the build.
+- For a Mix, rebar3, or Gleam application, DREAM compiles the BEAM project
+  and linked Rust crates, then packages them with the runtime. The executable
+  carries the project's function entry and `start_apps`.
 
 ```console
 $ dreamvm build
@@ -358,15 +379,15 @@ $ ./build/my_app daemon --start my_app
 | `--output FILE` | Destination path (overrides `[build] output`; otherwise `build/<project.name>` beside the manifest). |
 | `--profile NAME` | Active `[profiles.<NAME>]` overlay (`prod` by default). |
 | `--target TRIPLE` | Rust target triple for cross-compilation. Overrides `DREAMVM_TARGET` and `[build] target`; the host triple is the default. |
-| `--codegen MODE` | `jit` (default), `aot`, `aot-only` (omits Cranelift and `memmap2`), or `aot-closed` (direct cross-module calls, disables hot reload). A standalone AOT build fails with an error when the embedded frozen atom table does not decode, rather than silently rebuilding it. |
-| `--shake MODE` | `none`, `modules`, or `deep` reachability tree-shaking (paired with `[build] keep_modules`). |
+| `--codegen MODE` | `jit` (default), `aot`, `aot-only` (precompiled code without the JIT), or `aot-closed` (direct cross-module calls, disables hot reload). An unreadable embedded atom table stops standalone AOT compilation. |
+| `--shake MODE` | Select `none` (default), `modules`, or `deep` to control removal of unreachable code. Use `[build] keep_modules` to retain modules called by name at runtime. |
 | `--snapshot`, `--no-snapshot` | Require a boot snapshot or skip capture. By default capture is attempted for a BEAM build and a capture failure falls back to bundled modules. Rebuild after upgrading DREAM: a snapshot module generated by another version, such as one kept with `--eject`, is rejected at startup. |
 | `--strip`, `--no-strip` | Strip symbols in the generated release binary (`--strip`) or keep them (`--no-strip`). |
 | `--verify-specs` | Run static cross-module spec and behaviour verification before packing. |
 | `--locked` | Enforce committed `Cargo.lock` and BEAM lockfiles (`mix.lock`, `rebar.lock`, `manifest.toml`). |
 | `--package-cache DIR` | Redirect Hex, rebar3, and Gleam package caches. |
 | `--scratch-dir DIR` | Override `DREAMVM_BUILD_SCRATCH_DIR` for temporary assembly artifacts (conflicts with `--eject`). |
-| `--eject DIR` | Keep the generated Rust binary crate for inspection or offline Cargo builds (preserves an existing `<DIR>/Cargo.lock` unless `--force` is passed). |
+| `--eject DIR` | Keep the generated Rust binary crate for inspection or offline Cargo builds (reuses the lockfile from a previous assembly unless you pass `--force`). |
 | `--force` | Overwrite an existing `<DIR>/Cargo.lock` when regenerating with `--eject`. |
 
 `Cargo.toml` and `Cargo.lock` own the Rust dependency graph, while `[rust]` in
@@ -387,12 +408,14 @@ crate's `bif_module!("name")` default, which is read from `src/lib.rs` (or
 stops the build with an error naming the file. Stubs list exports found in
 source and are not stamped as spec verified.
 
-A Rust library that ships precompiled Erlang or Elixir modules can declare
-them in its `Cargo.toml`.
+### Ship compiled BEAM modules with a Rust crate
+
+Declare the files in the library's `Cargo.toml` so applications that depend
+on it can compile against those modules and include them in an executable.
 
 ```toml
 [package.metadata.dreamvm]
-beam_fixtures = ["fixtures/my_adapter.beam"]
+beam_fixtures = ["fixtures/arith.beam"]
 ```
 
 Include those files when you publish the crate. Use paths relative to the
@@ -401,14 +424,14 @@ Symlink targets must stay inside the crate. Name each file after its BEAM
 module, followed by `.beam`. Packages can share a fixture filename when
 the files have identical contents.
 
-Set `[rust] manifest` in `dreamvm.toml` to your library's `Cargo.toml` to
-build it with `dreamvm dev`, `dreamvm mix`, and `dreamvm run` even when
+In the consuming application, set `[rust] manifest` in `dreamvm.toml` to
+the native library's `Cargo.toml` to build it with `dreamvm dev`, `dreamvm mix`, and `dreamvm run` even when
 its SDK dependencies come through an ecosystem crate such as
 `dreamvm-liveview`.
 
 DREAM stages fixtures from the native crate and its resolved Rust
-dependencies in `.dreamvm/companions/ebin` for BEAM compilation. Assembled
-executables carry the modules in the `dreamvm_companions` application.
+runtime dependencies in `.dreamvm/companions/ebin` for BEAM compilation.
+A packaged BEAM application carries them in `dreamvm_companions`.
 
 Follow the [assembly walkthrough](../../guides/assembly.md) to try a copied
 executable, or look up a manifest field in the
