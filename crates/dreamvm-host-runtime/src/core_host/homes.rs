@@ -114,10 +114,7 @@ where
     decode_nif_on_owner(&temp, root, atoms, resources, None)
 }
 
-/// Encode an exit reason as a [`DetachedTerm`].
-///
-/// When `shutdown_detail` is `Some`, the reason is `{shutdown, detail}`;
-/// otherwise it is a bare atom.
+#[cfg(feature = "fiber")]
 pub(crate) fn encode_exit_reason(
     atoms: &AtomTable,
     reason: &str,
