@@ -1,62 +1,60 @@
 #![forbid(unsafe_code)]
 
-//! Compile and package Erlang, Gleam, and Elixir Mix applications at `cargo build`
-//! time for embedding in a Rust executable.
-//!
-//! Add `dreamvm-build` to `[build-dependencies]`, then invoke [`ErlangApp`],
-//! [`RebarApp`], [`GleamApp`], or [`MixApp`] from `build.rs`. Each builder resolves the matching
-//! BEAM toolchain via [`toolchain`], emits `cargo:rerun-if-changed` and
-//! `cargo:rerun-if-env-changed` directives, compiles sources into an isolated
-//! staging directory, and writes a deterministic ZIP archive into `OUT_DIR`
-//! validated by `dreamvm-core-code`.
+//! Compile Erlang, Elixir, or Gleam code when Cargo builds your Rust executable.
+//! Cargo runs a build script (`build.rs`) before compiling your crate. The script
+//! can build individual Erlang modules or hand a project to Rebar3, Mix, or Gleam,
+//! then bundle the compiled application in a ZIP file for embedding.
 //!
 //! # Quick start
 //!
+//! Add the helper to your build script's dependencies in `Cargo.toml`.
+//!
+//! ```toml
+//! [build-dependencies]
+//! dreamvm-build = "0.1"
+//! ```
+//!
+//! With the Erlang compiler available on the build machine, save this module
+//! as `beam/greeting.erl`. In Erlang, `hello/0` names a function with no arguments.
+//!
+//! ```erlang
+//! -module(greeting).
+//! -export([hello/0]).
+//! hello() -> <<"hello">>.
+//! ```
+//!
+//! Place this `build.rs` beside `Cargo.toml`, then run `cargo build`.
+//!
 //! ```no_run
+//! use dreamvm_build::ErlangApp;
+//!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     dreamvm_build::ErlangApp::new("my_app", "1.2.3")
-//!         .sources(["beam/order_rules.erl"])
-//!         .pack_to_out_dir("my_app.zip")?;
+//!     ErlangApp::new("greetings", "1.0.0")
+//!         .source("beam/greeting.erl")
+//!         .pack_to_out_dir("greetings.zip")?;
 //!     Ok(())
 //! }
 //! ```
 //!
-//! Rebar3, Gleam, and Elixir Mix subprojects follow the same pattern via
-//! [`RebarApp::new`], [`GleamApp::new`], and [`MixApp::new`].
+//! The archive holds the compiled `greeting` module and its application
+//! descriptor. In your Rust application,
+//! `include_bytes!(concat!(env!("OUT_DIR"), "/greetings.zip"))` embeds those
+//! bytes in the executable. Editing the Erlang source tells Cargo to rebuild it.
 //!
-//! # Main entry points
+//! # Packaging an application
 //!
-//! - [`ErlangApp`], [`RebarApp`], [`GleamApp`], and [`MixApp`] compile Erlang
-//!   `.erl` sources, Rebar3 projects, Gleam Erlang-target projects, and Elixir
-//!   Mix projects directly into `OUT_DIR` archives with automatic Cargo rebuild
-//!   tracking.
-//! - [`toolchain`] locates `erlc`, `elixirc`, `mix`, `gleam`, and `rebar3` across
-//!   explicit `DREAMVM_*_ROOT` overrides, the pinned `dreamvm` tool cache, and
-//!   sanctioned `PATH` discovery.
-//! - [`pack_application`] and [`pack_application_with_options`] package an
-//!   already-compiled OTP application directory (`ebin/<name>.app` and optional
-//!   `priv/`) into deterministic [`ArchiveCompression::Deflated`] or
-//!   [`ArchiveCompression::Stored`] archive bytes validated by
-//!   `dreamvm-core-code`.
-//! - [`AppBuildError`], [`PackApplicationError`], and
-//!   [`ArchiveValidationError`] describe toolchain, compilation, packaging, and
-//!   validation failures.
+//! - Use [`RebarApp`], [`MixApp`], or [`GleamApp`] when the project already has
+//!   a `rebar.config`, `mix.exs`, or Erlang-target `gleam.toml`, respectively.
+//! - Use [`pack_application`] for an existing compiled application. It packages
+//!   the `ebin/` directory and optional `priv/` application data. Native libraries
+//!   and executable resources need to be deployed separately.
+//! - If the builder can't find your compiler, [`toolchain`] documents how each
+//!   tool is located, including the `DREAMVM_OTP_ROOT` override for Erlang.
 //!
-//! # Related crates
+//! # Feature flags
 //!
-//! - `dreamvm-cli` implements `dreamvm build`, parsing `dreamvm.toml`,
-//!   driving language compilers, and calling [`pack_application`] for each
-//!   application.
-//! - `dreamvm-core-code` validates embedded application archives at runtime
-//!   through `EmbeddedApplication::from_zip_bytes` and `ApplicationBundle`.
-//!
-//! # Runtime stance
-//!
-//! Synchronous and build-time only. Returned bytes are deterministic when input
-//! file contents are unchanged; host timestamps and permissions do not enter
-//! the archive. Native libraries, object files, and executable `priv` resources
-//! are rejected because an immutable archive cannot execute them on the target
-//! host.
+//! The builders and archive helpers work with the default features.
+//! `cli-assembly` enables the assembly pipeline used by the DREAM CLI.
 
 #[cfg(feature = "cli-assembly")]
 #[doc(hidden)]

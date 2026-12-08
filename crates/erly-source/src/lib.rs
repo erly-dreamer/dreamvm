@@ -1,68 +1,53 @@
-//! Parse Erlang, Elixir, and Gleam source into a lossless concrete syntax
-//! tree (CST), with byte-offset spans and line/column helpers.
+//! Inspect Erlang, Elixir, and Gleam source from Rust while preserving the
+//! author's comments and spacing. The parser builds a concrete syntax tree,
+//! which keeps punctuation and whitespace alongside the declarations. An editor
+//! can walk that tree even while the user is halfway through a function.
 //!
-//! Pass UTF-8 source text in, get back a [`ParsedSource`] holding a rowan
-//! green tree (the lossless CST rust-analyzer uses), the live tree-sitter
-//! tree for incremental re-parses, and any recovery errors tree-sitter
-//! reported. Spans remain byte offsets into that text.
+//! # Quick start
 //!
-//! ## Quick start
-//!
+//! ```toml
+//! [dependencies]
+//! erly-source = "0.1"
 //! ```
-//! use erly_source::Language;
 //!
-//! let src = "-module(foo).\n-export([bar/0]).\nbar() -> ok.\n";
-//! let parsed = erly_source::parse(Language::Erlang, src);
+//! You'll need a C toolchain on the build machine. Tree-sitter and its
+//! grammars compile C code, including the default Erlang grammar. All 15
+//! `erly-*` crates forbid unsafe code in their own Rust source, and the
+//! other 14 build as pure Rust with their default features.
+//!
+//! ```rust
+//! # #[cfg(feature = "erlang")] {
+//! use erly_source::{Language, SyntaxNode, parse};
+//!
+//! let source = "-module(counter).\n\n% Initial value\nnew() -> 0.\n";
+//! let parsed = parse(Language::Erlang, source);
 //! assert!(parsed.errors.is_empty());
-//! assert_eq!(parsed.language, Language::Erlang);
+//!
+//! let root = SyntaxNode::new_root(parsed.green);
+//! assert_eq!(root.text().to_string(), source);
+//! # }
 //! ```
 //!
-//! ## Background
+//! The text recovered from the tree includes the comment and the blank line
+//! above it. If an edit leaves a function incomplete, [`ParsedSource::errors`]
+//! gives the byte ranges where the parser had to recover.
 //!
-//! Tree-sitter is an incremental, error-tolerant parser: broken input still
-//! produces a tree, with `ERROR` and `MISSING` nodes marking the recovery
-//! sites. This crate surfaces those as [`ParseError`] values rather than
-//! failing the call. Rowan is the lossless green-tree representation
-//! rust-analyzer uses: every source byte (including whitespace and comments)
-//! has a place in the tree, so the original text round-trips exactly.
+//! # Working with source
 //!
-//! If you are coming from the BEAM side: this crate gives you a typed,
-//! walkable view of source text from Rust. The BEAM `Dbgi` debug chunk does
-//! not preserve comments or whitespace; the source CST does.
+//! - [`Language::from_path`] identifies the language by filename extension.
+//!   Enable the matching grammar before calling [`parse()`]. Parsing requires
+//!   the source length to fit in a 32-bit byte offset.
+//! - [`SyntaxNode`] and [`SyntaxToken`] walk the tree. For a grammar's original
+//!   node names, use [`ParsedSource::kind_strings`]. [`LineMap`] turns byte
+//!   offsets into lines and columns for diagnostics.
+//! - To reparse after an edit, apply the edit to the previous tree-sitter tree
+//!   and pass it to [`parse_with_options`].
 //!
-//! ## Main entry points
+//! # Feature flags
 //!
-//! - [`parse()`] / [`parse_with_options()`] - parse a source string into a
-//!   [`ParsedSource`]. Both are total: broken input yields a recovery tree
-//!   with [`ParseError`] entries, never an `Err`. They panic only on the
-//!   documented caller preconditions: a language whose grammar feature is
-//!   not compiled in, or a source beyond the crate's `u32` byte-offset
-//!   domain.
-//! - [`ParsedSource`] - the parse result: the source text, the rowan green
-//!   tree, the live tree-sitter tree, the per-node-and-token kind strings,
-//!   and the recovered errors.
-//! - [`Language`] - selects the grammar, with [`Language::from_path`] and
-//!   [`Language::from_extension`] for detection.
-//! - [`SyntaxNode`] / [`SyntaxToken`] / [`SyntaxElement`] - typed rowan
-//!   cursors for walking the CST.
-//! - [`LineMap`] - O(log n) byte-offset to line/column conversion.
-//!
-//! ## Related crates
-//!
-//! - `erly-syntax` - sans-I/O BEAM ASTs, specs, behaviours, and structural diff.
-//! - `erly-beam` - reads compiled `.beam` bytes when source is unavailable.
-//! - `erly-release` - OTP release metadata and Mix/rebar3/Gleam project discovery.
-//!
-//! ## Runtime stance and limitations
-//!
-//! Sans-io: no file I/O, no runtime, no threads, no logging. The crate
-//! accepts `&str` and returns a value; reading files and managing edited
-//! buffers belong to the caller.
-//!
-//! The crate parses source only. It does not type-check, lint, name-resolve,
-//! or interpret code. [`SyntaxKind`] is an opaque hash of the tree-sitter
-//! kind string (collisions are possible and intentional); use the
-//! `kind_strings` field on [`ParsedSource`] for grammar-level classification.
+//! - `erlang` (default), `elixir`, and `gleam` enable their respective grammars.
+//!   `elixir` also provides scanners for module definitions and function declarations.
+//! - `exdoc` enables `elixir` and extracts Elixir documentation attributes.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::panic)]

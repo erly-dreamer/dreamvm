@@ -1,103 +1,50 @@
-//! Build and reason about BEAM types as a set-theoretic lattice.
+//! Check which values an Erlang or Elixir type specification admits. In Rust,
+//! you build types in a [`TypeCtx`] and compare them as sets of BEAM values.
+//! For example, you can ask whether a function that promises `ok | error`
+//! can satisfy a caller expecting an atom (a named constant).
 //!
-//! Types are sets of values; the operators are union ([`ops::sup`]),
-//! intersection ([`ops::inf`]), and negation ([`ops::negate`]).
-//! Subtyping is set inclusion, decided by emptiness checking on
-//! `A & ~B`. The model follows Castagna et al.'s set-theoretic types as
-//! adapted in "Design Principles of the Elixir Type System" (Castagna,
-//! Duboc, Valim 2023).
+//! # Quick start
 //!
-//! ## Quick start
-//!
+//! ```toml
+//! [dependencies]
+//! erly-types = "0.1"
 //! ```
-//! use erly_symbols::Atom;
-//! use erly_types::{IntRange, IntBound, TypeCtx, ops};
+//!
+//! ```rust
+//! use erly_types::{Atom, TypeCtx, ops};
 //!
 //! let ctx = TypeCtx::new();
-//!
-//! // Build types: atom literals, integer ranges, unions.
 //! let ok = ctx.atom_lit(Atom::known("ok"));
-//! let err = ctx.atom_lit(Atom::known("error"));
-//! let results = ctx.union(vec![ok, err]);
-//! let one_to_ten = ctx.int_range(IntRange {
-//!     low: IntBound::Value(1),
-//!     high: IntBound::Value(10),
-//! });
+//! let error = ctx.atom_lit(Atom::known("error"));
+//! let result = ctx.union(vec![ok, error]);
 //!
-//! // Subtyping, intersection, and emptiness are set operations.
-//! assert!(ops::is_subtype(&ctx, one_to_ten, ctx.integer()));
-//! assert!(ops::is_empty(&ctx, ops::inf(&ctx, one_to_ten, ctx.atom_any())));
-//! assert!(ops::is_subtype(&ctx, ok, results));
+//! assert!(ops::is_subtype(&ctx, result, ctx.atom_any()));
+//! assert!(!ops::is_subtype(&ctx, ctx.atom_any(), result));
 //! ```
 //!
-//! ## Background
+//! Both possible results are atoms, so the caller can accept either one.
+//! Reversing the check fails because `atom()` also admits names other than
+//! `ok` and `error`.
 //!
-//! Erlang typespecs describe types with a fixed vocabulary: `integer()`,
-//! `atom()`, `[T]`, `{A, B}`, `fun((A) -> B)`, and so on (Elixir specs
-//! lower to the same Erlang forms; Gleam's surface annotations differ).
-//! A type checker or analyser needs to decide
-//! relationships between these: is `1..10` a subtype of `integer()`? Is
-//! `ok` disjoint from `1..10`? Set-theoretic types answer these questions
-//! by treating every type as the set of values it admits, and reducing
-//! subtype and disjointness queries to emptiness checks on
-//! intersections and complements.
+//! # Working with types
 //!
-//! Every type is encoded as a binary decision diagram (BDD) over
-//! [`AtomKind`] decisions. A [`Type`] is a `Copy` newtype over a `u32`
-//! index into a [`TypeCtx`] arena; equality is index comparison and
-//! structural sharing is the unique-table's job. The ctx owns the
-//! unique-table (hash-cons), the computed-table (memoised operation
-//! results), the user-type / opaque body table, and the bounded
-//! expand-limit state, all behind interior mutability so the recursive
-//! algebra threads through as `&TypeCtx`, never `&mut`.
+//! - [`Type`] is a small handle into a [`TypeCtx`]. Build and compare types in
+//!   the same context. Independently created contexts can assign the same
+//!   handle to different types.
+//! - Use [`ops::inf`] to intersect two types and [`ops::is_empty`] to check
+//!   whether they have any values in common. Use [`render`] to show a type in
+//!   a diagnostic.
+//! - [`WideningParams`] controls how much work to spend expanding complex
+//!   types. A subtype check can return false when it reaches the expansion
+//!   limit. Function-type emptiness checks are also conservative above 24
+//!   live positive function arrows.
 //!
-//! ## Main entry points
+//! # Feature flags
 //!
-//! - [`TypeCtx`] - the arena. Construct one, then build types and run
-//!   lattice operations against it.
-//! - [`Type`] - a hash-consed handle into a `TypeCtx`. `Copy`, cheap to
-//!   compare, only meaningful against the ctx that minted it.
-//! - [`ops`] - free functions for [`sup`], [`inf`], [`negate`],
-//!   [`is_subtype`], and [`is_empty`]. `TypeCtx` has method wrappers
-//!   (`union`, `intersection`, `negation`) for convenience.
-//! - [`AtomKind`] / [`TypeKind`] - the data shapes stored in the BDD and
-//!   the structural view reconstructed on demand for pattern-matching
-//!   callers. Named user types and opaques expose their immutable arguments
-//!   through [`NamedTypeArgs`], which dereferences to `[Type]`.
-//! - [`pretty::render`] - render a type back to Erlang typespec syntax,
-//!   with documented diagnostic spellings for shapes Erlang source
-//!   cannot express (`cons(H, T)`, `improper_list_tail(H, T)`, `not T`,
-//!   one-sided ranges); see the module docs.
-//! - [`WideningParams`] / [`WideningPreset`] - configure how eagerly the
-//!   lattice collapses large unions and bounds recursive unfolding.
-//!
-//! ## Related crates
-//!
-//! - `erly-symbols` - identity types (`Atom`, `TypeRef`, `ModuleRef`)
-//!   used as leaf values and named-type references.
-//! - `erly-types-stdlib` - registers the Erlang/STDLib built-in type
-//!   bodies into a `TypeCtx` so user code can reference `queue:queue()`,
-//!   `sets:set/1`, and friends.
-//! - `erly-syntax` - parses `-spec` and `-type` declarations lowered into
-//!   this lattice under `feature = "spec-lower"`.
-//!
-//! ## Runtime stance and limitations
-//!
-//! Pure data. No I/O, no async, no logging. [`Type`] handles are `Send +
-//! Sync` plain indices; [`TypeCtx`] uses interior mutability (`RefCell` /
-//! `Cell`) over `Rc`-shared snapshot storage, so it is neither `Send`
-//! nor `Sync`: keep it on one thread and pass it by shared reference.
-//!
-//! A [`Type`] index is only meaningful against the [`TypeCtx`] that
-//! minted it. Mixing indices from two contexts is a construction bug;
-//! out-of-bounds index access panics on arena lookup. The ctx does not
-//! tag indices with a ctx id.
-//!
-//! Function-arrow emptiness uses an exponential subset rule capped at 24
-//! live positive arrows. Above that bound it conservatively reports the
-//! candidate line non-empty. At or below the bound, the subset walk uses
-//! `O(positive arrows * arity + negative arrows)` traversal state; this
-//! excludes types interned in the ctx arena and its operation caches.
+//! The default build includes type construction, comparison, and rendering.
+//! `spec-lower` converts parsed Erlang type and function declarations into
+//! types in your context. `serde` enables Serde support on shared symbol types
+//! and on term and syntax dependencies when they're enabled.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]

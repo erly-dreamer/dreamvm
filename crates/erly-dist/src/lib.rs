@@ -1,155 +1,58 @@
-//! Sans-io state machine for the Erlang distribution protocol.
+//! Exchange messages with Erlang or Elixir nodes from Rust. A node is a named
+//! participant in an Erlang cluster. [`Handshake`] introduces two nodes and
+//! authenticates them with their shared secret (the Erlang cookie). Once they're
+//! connected, [`Connection`] translates between Rust messages and wire bytes.
 //!
-//! Drives the two phases of Erlang node-to-node communication: a
-//! [`Handshake`] that negotiates identity, flags, and a shared secret,
-//! and a [`Connection`] that parses the post-handshake message stream
-//! and encodes outbound messages.
+//! # Quick start
 //!
-//! ## Quick start
-//!
-//! The codec is driven in a pull-based loop. Feed bytes in; get events
-//! out. Send by handing a [`DistMessage`] to [`Connection::send`] and
-//! writing the returned bytes to your transport.
-//!
-//! ```no_run
-//! use erly_dist::{
-//!     DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-//!     HandshakeRole, NodeName,
-//! };
-//! use std::io::{Read, Write};
-//! use std::net::TcpStream;
-//!
-//! let local = HandshakeIdentity::new(
-//!     NodeName::parse("erly@127.0.0.1").unwrap(),
-//!     1,
-//!     HandshakeRole::Initiator,
-//!     DFlags::default(),
-//! );
-//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//!
-//! // `initiate` returns the machine and the first bytes to write.
-//! // The port is the peer's distribution port, which EPMD reports for
-//! // the peer's name; 127.0.0.1:5672 here stands in for that address.
-//! let (mut hs, initial_out) =
-//!     Handshake::initiate(local, peer, "cookie", 1, Framing::Packet2);
-//!
-//! let mut stream = TcpStream::connect("127.0.0.1:5672").unwrap();
-//! stream.write_all(&initial_out).unwrap();
-//!
-//! // Drive the handshake: read a chunk, feed it in, and answer every
-//! // `WriteBytes` event, until the handshake completes or the peer goes
-//! // away. Only `HandshakeComplete` means the machine is ready to
-//! // convert -- never call `into_connection_with_remainder` before it.
-//! let (mut conn, remainder) = loop {
-//!     let mut chunk = [0u8; 4096];
-//!     let n = stream.read(&mut chunk).unwrap();
-//!     if n == 0 {
-//!         panic!("peer closed the connection mid-handshake");
-//!     }
-//!     let mut complete = false;
-//!     for event in hs.feed_bytes(&chunk[..n]) {
-//!         match event {
-//!             HandshakeEvent::WriteBytes(out) => {
-//!                 stream.write_all(&out).unwrap();
-//!             }
-//!             HandshakeEvent::HandshakeComplete { .. } => complete = true,
-//!             HandshakeEvent::Closed { reason } => {
-//!                 panic!("handshake closed: {reason:?}")
-//!             }
-//!             _ => {} // diagnostics, pauses the adapter resolves, ...
-//!         }
-//!     }
-//!     if complete {
-//!         break hs
-//!             .into_connection_with_remainder()
-//!             .expect("complete handshake converts");
-//!     }
-//! };
-//!
-//! // The peer may have pipelined the first post-handshake message into
-//! // the same read as the final handshake frame; those bytes arrive here
-//! // as `remainder`. Feed them to the connection before entering the
-//! // steady-state read loop so nothing is lost.
-//! conn.feed_bytes(&remainder);
-//!
-//! // Steady state is the same pull-based loop with `Connection`:
-//! // `conn.feed_bytes(&chunk[..n])` yields `DistEvent`s per inbound
-//! // frame, and `conn.send(message)` returns framed bytes to write.
+//! ```toml
+//! [dependencies]
+//! erly-dist = "0.1"
 //! ```
 //!
-//! ## Background
+//! Build the first packet of a TCP distribution handshake and read the name
+//! that the peer will see.
 //!
-//! The Erlang distribution protocol (called "dist") lets two Erlang
-//! nodes exchange messages over a TCP connection. Each node has a name
-//! (`name@host`), a cookie (shared secret for authentication), and a
-//! set of distribution flags negotiated during the handshake.
+//! ```rust
+//! use erly_dist::{DFlags, Framing, Handshake, HandshakeIdentity, HandshakeRole, NodeName};
+//! use erly_dist::send_name_peer;
 //!
-//! If you are coming from Rust and have not worked with BEAM
-//! distribution: the protocol has two phases. The handshake
-//! authenticates both nodes via a challenge-response keyed by the
-//! cookie and negotiates capabilities (which message formats, atom
-//! caching, fragmentation). After the handshake, both sides exchange
-//! messages encoded as Erlang external term format. [`Connection::send`]
-//! frames each message with a distribution header carrying atom-cache
-//! references when the atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`) is
-//! negotiated, and with the plain pass-through framing otherwise; with
-//! fragments also negotiated, a large atom-cache message becomes a
-//! fragment header frame followed by continuation frames as needed.
-//! Inbound, [`Connection::feed_bytes`] decodes each of these shapes,
-//! reassembling fragments when they were negotiated.
+//! let name = NodeName::parse("orders@localhost").unwrap();
+//! let peer = NodeName::parse("billing@localhost").unwrap();
+//! let local = HandshakeIdentity::new(name.clone(), 1, HandshakeRole::Initiator, DFlags::default());
+//! let framing = Framing::Packet2;
+//! let (_handshake, packet) = Handshake::initiate(local, peer, "example-cookie", 0, framing);
 //!
-//! Outbound encoding does not consume Rust call stack in proportion to
-//! [`Term`] nesting depth. [`Connection::send`] uses explicit
-//! continuation frames for capability checks, atom-cache collection and
-//! substitution, and the pass-through ETF encoder. Auxiliary traversal state
-//! grows with nesting depth rather than sibling count, and flat compounds use
-//! direct loops. The optional traffic-observer copy is stack-safe as well.
-//! Output bytes still grow with the message, and observer implementations
-//! remain responsible for their own behavior.
+//! let body = &packet[framing.prefix_len()..];
+//! assert_eq!(send_name_peer(body), Some(name));
+//! ```
 //!
-//! **Sans-io** means this crate does not own a socket or a runtime.
-//! You call [`Handshake::feed_bytes`] / [`Connection::feed_bytes`] when
-//! bytes arrive from your transport, and you write the bytes returned
-//! by [`Connection::send`] to that transport yourself. The benefit is
-//! runtime neutrality: the same codec works under blocking I/O, tokio,
-//! or any custom transport.
+//! The packet introduces `orders@localhost`, including a length prefix so your
+//! transport can write it as-is. The returned handshake keeps the state needed
+//! to authenticate the peer as replies arrive.
 //!
-//! If you do not need direct protocol control, enable the `blocking`
-//! (`erly_dist::blocking`) or `tokio` (`erly_dist::tokio`) feature, which own
-//! the transport and drive the codec for you.
+//! # Driving a connection
 //!
-//! ## Main types
+//! Feed incoming bytes to [`Handshake::feed_bytes`] and write outgoing
+//! [`HandshakeEvent::WriteBytes`] to your transport. On
+//! [`HandshakeEvent::HandshakeComplete`], call
+//! [`Handshake::into_connection_with_remainder`]. Pass any remaining bytes to
+//! [`Connection::feed_bytes`] first because the final handshake packet and
+//! the first message can arrive in the same read.
 //!
-//! - [`Handshake`] - the handshake driver. Produces [`HandshakeEvent`]s
-//!   and outgoing bytes. Transitions into a [`Connection`] via
-//!   [`Handshake::into_connection`].
-//! - [`Connection`] - the post-handshake driver. Parses inbound
-//!   [`DistEvent`]s and encodes outbound [`DistMessage`]s.
-//! - [`DistMessage`] - outbound message type (`SEND`, `LINK`,
-//!   `MONITOR`, `SPAWN_REQUEST`, ...).
-//! - [`DistEvent`] - inbound event type.
-//! - [`DFlags`] / [`DFlag`] - the capability flags negotiated during
-//!   handshake (atom caching, UTF-8 atoms, fragmentation, etc.).
-//! - [`HandshakeIdentity`] / [`HandshakeRole`] - local node name,
-//!   creation counter, and whether you are initiating or accepting.
-//! - [`Adapter`] / [`AsyncAdapter`] - the transport traits that the
-//!   `blocking` and `tokio` modules implement.
+//! Use [`Connection::send`] to encode a [`DistMessage`] and handle [`DistEvent`]
+//! values when you feed bytes back in. The [`rpc`] module builds remote
+//! function calls on top of an established connection.
 //!
-//! ## Related modules and crates
+//! # Feature flags
 //!
-//! - `blocking` (`feature = "blocking"`) - blocking dist adapter over TCP.
-//! - `tokio` (`feature = "tokio"`) - async dist adapter over tokio TCP.
-//! - `blocking::tls` (`features = ["blocking", "tls"]`) /
-//!   `tokio::tls` (`features = ["tokio", "tls"]`) - TLS variants.
-//! - `erly-etf` - the term format used inside dist messages.
-//! - [`rpc`] - higher-level `rpc:call` / `erpc:call` state machine
-//!   layered on top of an established dist connection.
+//! The default codec leaves transport and timing to you.
 //!
-//! ## Runtime stance
-//!
-//! Sans-io: no sockets, no runtime, no threads, no logging. The state
-//! machines are `Send + Sync + 'static` value types; the caller owns one
-//! machine per connection and may move it between threads.
+//! - `blocking` and `tokio` provide TCP adapters. Add `tls` to either adapter
+//!   for encrypted connections. `quic` includes `tokio` and `tls` for QUIC peers.
+//! - `pool` adds connection pool configuration and, with a transport adapter,
+//!   clients that manage multiple peers.
+//! - `test-helpers` exposes helpers for simulating transport failures.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

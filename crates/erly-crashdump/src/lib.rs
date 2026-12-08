@@ -1,107 +1,56 @@
-//! Parse OTP crash dumps (`erl_crash.dump`).
+//! Read the crash reason, processes, and memory usage from an `erl_crash.dump`
+//! in Rust. This is the text snapshot that Erlang's `crashdump_viewer` opens
+//! after a VM stops unexpectedly. You can inspect the header even when the VM
+//! couldn't finish writing the file.
 //!
-//! When a BEAM VM terminates abnormally it writes an `erl_crash.dump`
-//! text file describing the state at crash time: the slogan, the process
-//! table, ports, ETS tables, memory breakdown, loaded modules, scheduler
-//! run queues, allocators, pending timers, and (lazily) process heaps,
-//! mailboxes, dictionaries, persistent terms, and binaries. This crate
-//! reads those bytes into a typed [`CrashDump`] value.
+//! # Quick start
 //!
-//! ## Quick start
-//!
-//! The parser needs the `reader` feature:
-//!
+//! ```toml
+//! [dependencies]
+//! erly-crashdump = "0.1"
 //! ```
+//!
+//! Read a dump that ends just after the header.
+//!
+//! ```rust
 //! # #[cfg(feature = "reader")] {
+//! use erly_crashdump::from_bytes;
+//!
 //! let bytes = b"=erl_crash_dump:0.5\n\
 //!     Wed Jan  1 00:00:00 2025\n\
-//!     Slogan: test\n\
+//!     Slogan: out of memory\n\
 //!     System version: Erlang/OTP 28\n\
-//!     Atoms: 1\n\
-//!     Calling Thread: scheduler:1\n\
-//!     =atoms\n\
-//!     ok\n\
-//!     =end\n";
-//! let dump = erly_crashdump::from_bytes(bytes).unwrap();
-//! assert_eq!(dump.header.slogan, "test");
-//! assert_eq!(dump.atoms.atoms.len(), 1);
-//! assert!(!dump.is_truncated());
+//!     Calling Thread: scheduler:1\n";
+//! let dump = from_bytes(bytes)?;
+//! assert_eq!(dump.header.slogan, "out of memory");
+//! assert!(dump.is_truncated());
 //! # }
+//! # Ok::<(), erly_crashdump::CrashDumpError>(())
 //! ```
 //!
-//! ## Background
+//! The slogan is the VM's own description of the failure. The missing `=end`
+//! marker tells you that later sections may be absent, while the crash reason
+//! is still available to report.
 //!
-//! An `erl_crash.dump` is a line-oriented text file produced by
-//! `erts/emulator/beam/erl_crash_dump.c`. Sections open with `=tag` or
-//! `=tag:id` at column 0 and run until the next `=tag` line or `=end`.
-//! The format is bespoke: it is not ETF (`term_to_binary`) and not
-//! Erlang source. Most section bodies are `Key: Value` pairs the
-//! emulator prints directly; a few (process heaps, mailboxes, persistent
-//! terms) use a custom single-character-tag term encoding, and the
-//! [`TermValue`] and [`HeapEntry`] variants document their individual
-//! tags.
+//! # Inspecting a dump
 //!
-//! Atom-table rows use the atom display syntax emitted by OTP rather than
-//! carrying quotes as data. Quoted rows are decoded to their original names,
-//! including escaped quotes, backslashes, named control escapes, three-digit
-//! octal escapes, and literal UTF-8 code points.
+//! - [`probe`] recognizes the dump header. With the default reader, `from_bytes`
+//!   accepts dump formats through 0.5 and returns a [`CrashDump`] borrowing the
+//!   input bytes. [`CrashDumpError`] describes failures such as a missing
+//!   required header field.
+//! - Start with the process table and [`CrashDump::parse_warnings`] for issues
+//!   found while reading it and other sections. Process heaps and mailboxes
+//!   are decoded on demand, so you can focus on the process you're investigating.
+//! - The text format omits the creation number for process and port identifiers.
+//!   The reader uses 1 for that field when it reconstructs them.
 //!
-//! If you are coming from Rust: the crash dump is OTP's post-mortem
-//! snapshot, the input to `crashdump_viewer` and `observer`'s crash-dump
-//! mode. Real dumps are routinely truncated (the VM died mid-write) and
-//! carry mangled lines (OOM, disk-full); the parser treats those as soft
-//! degradations recorded in [`CrashDump::parse_warnings`] rather than
-//! rejecting the whole dump.
+//! # Feature flags
 //!
-//! ## Main entry points
-//!
-//! - [`from_bytes`] - parse a full dump into a [`CrashDump`]. The
-//!   returned value borrows the input bytes for zero-copy section bodies;
-//!   term-decoded sections (heaps, mailboxes, dictionaries, persistent
-//!   terms, binaries) stay lazy and are materialised on demand.
-//! - [`probe`] - cheap byte-level check for whether a slice starts with
-//!   the `=erl_crash_dump:` header. Useful when a tool routes bytes
-//!   between several BEAM format parsers.
-//! - [`CrashDump`] - the parsed value. Walk its public fields for the
-//!   eagerly parsed sections (processes, ports, ETS, memory, schedulers,
-//!   allocators, timers, stacks, funs); call its methods for the lazy
-//!   term-decoded sections.
-//! - [`CrashDumpError`] / [`ParseWarning`] - hard errors (no header,
-//!   invalid UTF-8, atom-count cap exceeded) come back from
-//!   [`from_bytes`]; per-line degradations land in
-//!   [`CrashDump::parse_warnings`].
-//! - [`CrashDumpBuilder`] - assemble a [`CrashDump`] from producer-held
-//!   state for the sibling encoder to serialise.
-//!
-//! ## Related crates
-//!
-//! - [`erly_symbols`] - the identity types ([`erly_symbols::Atom`],
-//!   [`erly_symbols::Pid`], [`erly_symbols::Port`],
-//!   [`erly_symbols::NodeName`], [`erly_symbols::MonitorTarget`])
-//!   carried by a parsed dump.
-//! - `encode` - the `encode` feature module that serialises a
-//!   [`CrashDump`] back to OTP text bytes.
-//! - `cbor` - the `cbor` / `encode` feature module providing pure
-//!   structured CBOR crashdump and `.sim.cbor` reproducer schemas.
-//!
-//! ## Runtime stance and limitations
-//!
-//! Sans-io: no sockets, no runtime, no threads, no logging. [`CrashDump`]
-//! borrows the input bytes for zero-copy section bodies; callers wanting
-//! owned data clone individual fields.
-//!
-//! The `serde` feature (off by default) adds `Serialize` and `Deserialize`
-//! derives on public types. The input bytes themselves are skipped during
-//! serialization (the caller already holds them), so [`CrashDump`] and
-//! [`SectionIndex`], whose readers need those bytes, serialize only.
-//!
-//! The parser accepts dump format versions up to 0.5. Lazy binary and term
-//! readers use hex for earlier dumps and Base64 for 0.5. Point readers and
-//! iterators read the indexed source, independently of edits to materialised
-//! fields. Pid and port creation is not
-//! emitted in the textual format; this crate synthesises `creation = 1`
-//! as a sentinel so crashdump-origin identifiers stay distinguishable from
-//! live local-encoding identifiers (which carry creation 0).
+//! - `reader` (default) parses OTP text dumps. `encode` writes them and includes
+//!   `cbor` for structured crash reports and simulation reproducers.
+//! - `cbor` includes `serde`. With `serde`, individual records support
+//!   serialization and deserialization. The text [`CrashDump`] and its
+//!   [`SectionIndex`] support serialization only because they borrow the input.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

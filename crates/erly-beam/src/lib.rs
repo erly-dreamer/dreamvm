@@ -1,89 +1,53 @@
-//! Read and write BEAM files: the IFF container format that holds
-//! compiled Erlang, Elixir, and Gleam modules.
+//! Inspect a compiled Erlang, Elixir, or Gleam module from Rust. A `.beam`
+//! file stores bytecode alongside named sections called chunks. Like Erlang's
+//! `beam_lib`, [`ParsedBeam`] lets you read the module's public functions,
+//! imports, and debug information without loading the module into a VM.
 //!
-//! Parse a `.beam` file into typed chunks, walk the atom table,
-//! exports, imports, locals, line table, literals, and debug info,
-//! and re-emit the bytes. The decoder matches `beam_lib` from OTP;
-//! the encoder produces bytes that `beam_lib` accepts on load.
+//! # Quick start
 //!
-//! ## Quick start
-//!
-//! ```
-//! use erly_beam::{probe, ParsedBeam};
-//!
-//! // A minimal valid BEAM file: FOR1 header, BEAM tag, and the five
-//! // mandatory chunks (AtU8 with a zero atom count, then Code, ExpT,
-//! // ImpT, StrT with empty payloads).
-//! let beam: &[u8] = b"FOR1\x00\x00\x00\x30BEAM\
-//!     AtU8\x00\x00\x00\x04\x00\x00\x00\x00\
-//!     Code\x00\x00\x00\x00\
-//!     ExpT\x00\x00\x00\x00\
-//!     ImpT\x00\x00\x00\x00\
-//!     StrT\x00\x00\x00\x00";
-//!
-//! assert!(probe(beam));
-//!
-//! let parsed = ParsedBeam::parse(beam).unwrap();
-//! assert_eq!(parsed.atoms().len(), 0);
-//! assert_eq!(parsed.chunks().len(), 5);
-//!
-//! // Round-trip back to identical bytes.
-//! let reencoded = parsed.encode().unwrap();
-//! assert_eq!(reencoded.as_slice(), beam);
+//! ```toml
+//! [dependencies]
+//! erly-beam = "0.1"
 //! ```
 //!
-//! ## Background
+//! List the exports of a compiled module. Save this as `src/main.rs` and
+//! run `cargo run -- path/to/module.beam` with a file from your build.
 //!
-//! A `.beam` file is an EA IFF 1985 form: a leading `FOR1` magic
-//! word, a 32-bit big-endian form size, a `BEAM` type tag, then a
-//! sequence of chunks. Each chunk has a 4-byte ASCII id (`AtU8`,
-//! `Code`, `ExpT`, ...), a 32-bit payload size, the payload bytes,
-//! and zero to three pad bytes to align the next chunk on a 4-byte
-//! boundary. `beam_asm.erl` writes the container; `beam_lib.erl`
-//! reads it back.
+//! ```no_run
+//! use erly_beam::ParsedBeam;
 //!
-//! If you are coming from Rust and have not worked with the BEAM
-//! before: a `.beam` file is the compiled output of an Erlang,
-//! Elixir, or Gleam module, analogous to a `.class` file for the
-//! JVM or a `.o` object for a native toolchain. Several chunk types
-//! (`Attr`, `CInf`, `Dbgi`, `Docs`, `LitT`) carry payloads encoded
-//! with Erlang's external term format; those are decoded through
-//! [`erly_etf`].
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let path = std::env::args_os().nth(1).ok_or("supply a .beam file")?;
+//!     let bytes = std::fs::read(path)?;
+//!     let module = ParsedBeam::parse(&bytes)?;
+//!     for export in module.exports()? {
+//!         println!("{}/{}", export.name, export.arity);
+//!     }
+//!     Ok(())
+//! }
+//! ```
 //!
-//! ## Main entry points
+//! Each line gives a function name and its argument count, so `start/0` and
+//! `start/1` identify different entry points. The list comes from the compiled
+//! file and works even when the source is unavailable.
 //!
-//! - [`ParsedBeam`] - the parsed container, borrowed from the input
-//!   bytes. Call its accessors to reach each decoded chunk.
-//! - [`probe`] - cheap byte-level check for the `FOR1`/`BEAM` magic.
-//!   Use it to route bytes to this parser when a tool handles several
-//!   BEAM-adjacent formats.
-//! - [`module_md5_from_chunks`] - compute the module identity digest
-//!   matching `beam_lib:md5/1`, with the `FunT` `OldUniq` field
-//!   zeroed as OTP does before hashing.
-//! - [`BeamError`] / [`EncodeError`] - typed errors for every
-//!   malformed-input shape (truncation, bad magic, out-of-range atom
-//!   indices, malformed version-0 Line tables, decompression failure,
-//!   unexpected term shape in an ETF-bearing chunk).
+//! # Working with chunks
 //!
-//! ## Related crates
+//! - [`probe`] recognizes an uncompressed BEAM header. [`ParsedBeam::parse`]
+//!   checks the container and decodes its atom table (the module's names).
+//! - [`ParsedBeam::imports`] lists calls into other modules. [`ParsedBeam::dbgi`]
+//!   reads optional debug information and identifies encrypted payloads.
+//! - To edit metadata, take owned chunks with [`ParsedBeam::to_chunks`], then
+//!   write them back with [`encode_chunks`]. [`ParsedBeam::module_md5`] computes
+//!   the module identity used by Erlang's `beam_lib:md5/1`.
 //!
-//! - [`erly_etf`] - decodes the ETF payloads carried by the `Attr`,
-//!   `CInf`, `Docs`, `Dbgi`, and `LitT` chunks.
-//! - [`erly_symbols`] - the [`Atom`] type used in
-//!   the atom table, exports, imports, and locals.
+//! # Feature flags
 //!
-//! ## Runtime stance and limitations
-//!
-//! Sans-io: no sockets, no runtime, no threads, no logging. The
-//! parser borrows from the input buffer; call [`ParsedBeam::encode`]
-//! to obtain owned bytes.
-//!
-//! `LitT` decompression uses the pure-Rust `zlib-rs` `flate2` backend (no
-//! system libz). Encrypted `Dbgi` payloads are surfaced as the
-//! [`DebugInfo::Encrypted`] variant; decryption is out of scope.
-//! Enable `feature = "disasm"` for `Code` chunk instruction disassembly
-//! (`disasm`), `feature = "companion"` for the bundled companion BEAM matrix
-//! (`companion`), and `feature = "ez"` for `.ez` archive reading (`ez`).
+//! - `deflate` (default) reads gzip-wrapped modules and compressed literal
+//!   tables using a Rust decompressor.
+//! - `disasm` decodes bytecode instructions. `ez` reads Erlang application
+//!   archives, and `companion` provides bundled companion modules.
+//! - `serde` enables Serde support on the shared symbol and term types.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

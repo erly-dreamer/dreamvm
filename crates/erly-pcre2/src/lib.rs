@@ -1,56 +1,55 @@
-//! Pure-Rust, resumable PCRE2 10.47 regular expression engine.
-//!
-//! `erly-pcre2` compiles PCRE2 regular expressions into an immutable, `Send + Sync`
-//! [`Code`] program and executes matches through a cooperative, budget-bounded
-//! [`MatchState`]. Callers can run a match to completion in one step or slice
-//! long-running searches across fixed work budgets so scheduler threads never
-//! block on backtracking or large subjects.
+//! Find matches using the PCRE2 10.47 pattern syntax familiar from Erlang's
+//! `re` module. This safe Rust engine compiles a pattern once and lets each
+//! search keep its own state, so a long match can yield and pick up where it
+//! left off.
 //!
 //! # Quick start
+//!
+//! ```toml
+//! [dependencies]
+//! erly-pcre2 = "0.1"
+//! ```
+//!
+//! Capture a word and use a backreference to find a second copy.
 //!
 //! ```rust
 //! use erly_pcre2::{Bsr, Code, CompileOptions, Limits, MatchOptions, MatchState, Newline, Step};
 //!
-//! let code = Code::compile(
+//! let pattern = Code::compile(
 //!     br"(?<word>\w+)\s+\k<word>",
-//!     CompileOptions::UTF | CompileOptions::UCP,
+//!     CompileOptions::EMPTY,
 //!     Newline::Lf,
 //!     Bsr::Unicode,
-//! )
-//! .expect("valid pattern");
-//!
-//! let subject = "hello hello".as_bytes();
-//! let mut state = MatchState::new(code.capture_count() + 1);
-//! state.reset(&code, 0, MatchOptions::EMPTY, Limits::default());
+//! )?;
+//! let subject = b"hello hello";
+//! let mut state = MatchState::new(pattern.capture_count() + 1);
+//! state.reset(&pattern, 0, MatchOptions::EMPTY, Limits::default());
 //!
 //! loop {
-//!     match state.step(&code, subject, 1024) {
-//!         Step::Match { .. } => {
-//!             assert_eq!(state.captures().get(0), Some((0, 11)));
-//!             assert_eq!(state.captures().get_by_name(&code, "word"), Some((0, 5)));
-//!             break;
-//!         }
+//!     match state.step(&pattern, subject, 64) {
 //!         Step::Yielded { .. } => continue,
-//!         Step::NoMatch { .. } => panic!("expected a match"),
-//!         Step::Error(err, _) => panic!("unexpected error: {err}"),
+//!         Step::Match { .. } => break,
+//!         other => panic!("expected a repeated word, got {other:?}"),
 //!     }
 //! }
+//! assert_eq!(state.captures().get(0), Some((0, 11)));
+//! assert_eq!(state.captures().get_by_name(&pattern, "word"), Some((0, 5)));
+//! # Ok::<(), erly_pcre2::CompileError>(())
 //! ```
 //!
-//! # Architecture and guarantees
+//! Capture zero spans both words and the space between them. The named capture
+//! holds just the first `hello`. The backreference consumes the second one.
 //!
-//! - **Safe Rust (`#![forbid(unsafe_code)]`)**: zero `unsafe` blocks and zero C
-//!   FFI dependencies.
-//! - **Heap-stack parser and matcher**: neither compilation nor execution uses
-//!   OS-stack recursion; parenthesis nesting is bounded at compile time and
-//!   backtracking depth, match calls, and matcher heap bytes are enforced via
-//!   [`Limits`].
-//! - **Unicode 16.0.0 UCD**: embedded 2-stage lookup tables cover General
-//!   Category, Script (`sc`), Script Extensions (`scx`), Bidi Class (`bc`),
-//!   binary Unicode properties, C+S case folding (with `CASELESS_RESTRICT` and
-//!   `TURKISH_CASING`), and UAX #29 extended grapheme clusters (`\X`).
-//! - **Raw-byte non-UTF mode**: when [`CompileOptions::UTF`] is unset, patterns
-//!   and subjects are matched as raw bytes without Latin-1 expansion.
+//! # Controlling a search
+//!
+//! - [`Code`] can be shared across threads. Set [`CompileOptions::UTF`] for
+//!   UTF-8 matching and [`CompileOptions::UCP`] for Unicode character classes
+//!   such as `\w`. The default operates on bytes.
+//! - [`MatchState::step`] accepts a work budget for one call. When it returns
+//!   [`Step::Yielded`], another task can run before you resume with the same
+//!   pattern, subject, and state.
+//! - [`Limits`] bounds backtracking work, stack depth, and matcher heap usage
+//!   across the search. [`Captures`] gives byte offsets into the original subject.
 
 #![forbid(unsafe_code)]
 

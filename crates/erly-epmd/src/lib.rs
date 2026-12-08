@@ -1,88 +1,53 @@
-//! Sans-io codec for the Erlang Port Mapper Daemon (EPMD) protocol.
+//! Find the port of a running Erlang or Elixir node, or register a node so
+//! others can find it. The Erlang Port Mapper Daemon (EPMD) keeps the directory
+//! of node names on a host. From Rust, you can use the protocol directly or
+//! let a TCP client send requests and read replies for you.
 //!
-//! Encode the four EPMD request frames into byte buffers and decode
-//! EPMD replies into typed values. The codec owns no sockets, no
-//! timers, no runtime; your code does the I/O and feeds bytes in.
+//! # Quick start
 //!
-//! ## Quick start
-//!
-//! ```no_run
-//! use erly_epmd::{RegisterRequest, encode_register, decode_register_response};
-//!
-//! // Register this node with the local EPMD.
-//! let req = RegisterRequest::new("mynode", 12345);
-//! let bytes = encode_register(&req).unwrap();
-//!
-//! // Write `bytes` to your TCP connection to EPMD, read the reply
-//! // buffer, then decode it:
-//! //
-//! //   let resp = decode_register_response(&reply).unwrap();
-//! //   if resp.accepted() {
-//! //       println!("creation: {}", resp.creation);
-//! //   }
-//! //
-//! // Keep that registration socket open: the daemon unregisters the
-//! // node as soon as it closes. The `blocking` and `tokio` adapters
-//! // hold this lease for you behind their registration handles.
+//! ```toml
+//! [dependencies]
+//! erly-epmd = "0.1"
 //! ```
 //!
-//! ## Background
+//! Decode the reply behind an `epmd -names` listing. The wire format starts
+//! with EPMD's own port, followed by one line per registered node.
 //!
-//! EPMD is the Erlang Port Mapper Daemon, a small name service that
-//! every Erlang node registers with on startup. A node sends
-//! `ALIVE2_REQ` to publish its name and distribution port; peers look
-//! it up with `PORT_PLEASE2_REQ` to discover where to open the
-//! distribution connection. `NAMES_REQ` lists every node registered
-//! on the host; `KILL_REQ` asks the daemon to terminate (it refuses
-//! when any nodes are still registered).
+//! ```rust
+//! use erly_epmd::decode_names_response;
 //!
-//! **Sans-io** means the codec does not own a socket or a runtime.
-//! You call an encoder to produce bytes, write them yourself, read
-//! the reply, then call the matching decoder. The benefit is runtime
-//! neutrality: the same codec works under blocking I/O, tokio, or any
-//! custom transport.
+//! let mut reply = 4369_u32.to_be_bytes().to_vec();
+//! reply.extend_from_slice(b"name orders at port 51234\n");
 //!
-//! If you do not need direct protocol control, enable the `blocking`
-//! (`erly_epmd::blocking`) or `tokio` (`erly_epmd::tokio`) feature, which own the socket
-//! and drive the codec for you.
+//! let names = decode_names_response(&reply)?;
+//! assert_eq!(names.epmd_port, 4369);
+//! assert_eq!(names.entries[0].name, "orders");
+//! assert_eq!(names.entries[0].port, 51234);
+//! # Ok::<(), erly_epmd::EpmdError>(())
+//! ```
 //!
-//! ## Main entry points
+//! Port 4369 belongs to the directory service. A peer can now open a
+//! distribution connection to `orders` on port 51234 of the same host.
 //!
-//! - [`encode_register`] / [`decode_register_response`] - register a
-//!   node with EPMD (`ALIVE2_REQ` against `ALIVE2_X_RESP` or the
-//!   legacy `ALIVE2_RESP`).
-//! - [`encode_port_please`] / [`decode_port_response`] - look up a
-//!   node by name (`PORT_PLEASE2_REQ` against `PORT2_RESP`).
-//! - [`encode_names`] / [`decode_names_response`] - list every
-//!   registered node on the host (`NAMES_REQ`).
-//! - [`encode_kill`] / [`decode_kill_response`] - ask the daemon to
-//!   terminate (`KILL_REQ`).
-//! - [`RegisterRequest`] - the input to [`encode_register`]; build it
-//!   with [`RegisterRequest::new`] for defaults or a struct literal
-//!   for hidden-node registration or non-default version fields.
-//! - [`best_version`] - compute the negotiated distribution protocol
-//!   version from the local and peer version ranges.
+//! # Requests and replies
 //!
-//! ## Related modules and crates
+//! - To list the directory, send [`encode_names`] and pass the reply bytes
+//!   to [`decode_names_response`]. For one node, use [`encode_port_please`]
+//!   and [`decode_port_response`].
+//! - To publish a name and port, pass a [`RegisterRequest`] to
+//!   [`encode_register`] and check [`decode_register_response`]. Keep the
+//!   registration connection open for as long as the name should be visible.
+//! - [`encode_kill`] requests daemon shutdown. [`decode_kill_response`]
+//!   tells you whether EPMD accepted it.
 //!
-//! - `blocking` (`feature = "blocking"`) - blocking EPMD client over `std::net` TCP.
-//! - `tokio` (`feature = "tokio"`) - async EPMD client over tokio TCP.
-//! - `host` (`feature = "host"`) - the sans-io server-side EPMD daemon,
-//!   this module's counterpart: it decodes the requests the client codec
-//!   encodes and encodes the responses it decodes.
-//! - `tokio::host` (`features = ["host", "tokio"]`) - tokio driver for that
-//!   daemon: accepts TCP connections, strips the length prefix, and drives it.
-//! - `erly-dist` - the distribution protocol crate that consumes
-//!   the port and creation values this crate returns.
+//! # Feature flags
 //!
-//! ## Runtime stance
-//!
-//! The codec is sans-io: no sockets, no runtime, no threads, no
-//! logging. (The feature-gated `blocking`, `tokio`, and `host` drivers
-//! are the exceptions: they own sockets and timeouts.) The decoders
-//! return [`EpmdError`] for malformed or unexpected reply bytes.
-//! [`encode_register`] and [`encode_port_please`] validate names and
-//! `extra` at encode time so a bad input never reaches the wire.
+//! - `cookie` (default) reads or creates the Erlang cookie used to authenticate
+//!   distribution connections.
+//! - `blocking` and `tokio` provide synchronous and asynchronous TCP clients.
+//!   Their registration handles keep the registration connection alive.
+//! - `host` provides the daemon's registry and request handling. Add `tokio`
+//!   to serve requests over TCP.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
