@@ -400,8 +400,7 @@ fn installed_monitors_hear_of_an_exit_before_queued_ones() {
             let queued = ctx.monitor(&target_pid).expect("second monitor");
             // The monitor goes out with this process's next send: once a marker
             // sent to itself arrives, the request waits in the target's inbox.
-            ctx.send(ctx.pid(), atom("sent"))
-                .expect("send the marker");
+            ctx.send(ctx.pid(), atom("sent")).expect("send the marker");
             loop {
                 match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
                     Ok(Delivery::Info(term)) if term.as_atom() == Some(atom("sent")) => break,

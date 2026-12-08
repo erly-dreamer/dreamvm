@@ -255,10 +255,7 @@ fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
     write(path.join("native/service/Cargo.toml"), &native_cargo(name))?;
     write(path.join("native/service/src/lib.rs"), MIXED_NATIVE_RS)?;
     prepare_mixed_rust_sdk(path)?;
-    write(
-        path.join("test/test_helper.exs"),
-        "ExUnit.start()\n",
-    )?;
+    write(path.join("test/test_helper.exs"), "ExUnit.start()\n")?;
     write(
         path.join(format!("test/{app}_test.exs")),
         &elixir_test(&module),

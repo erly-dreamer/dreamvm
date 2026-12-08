@@ -41,6 +41,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+pub use crate::sdk::NoMessage;
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 use dreamvm_cluster::grain_dist::{
     ClusterGrainCoordinator, ClusterGrainResidence, FailoverResolveOutcome, GrainCacheHint,
@@ -67,7 +68,6 @@ pub use dreamvm_core_actor::grain::{
     SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StorageError, StoreId, build_snapshot_record,
     checked_effect_ordinal, filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
-pub use crate::sdk::NoMessage;
 use dreamvm_core_actor::grain::{OwnedActivationPermit, PublishedClusterView, StatelessWorkerPool};
 use dreamvm_core_actor::instant_after;
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -12272,8 +12272,8 @@ mod purge_tests {
     use dreamvm_core_word::AtomTable;
     use erly_symbols::Atom;
 
-    use super::{GrainCtx, GrainHost, GrainSpec, SyncGrainCtx, SyncGrainSpec};
     use super::NoMessage;
+    use super::{GrainCtx, GrainHost, GrainSpec, SyncGrainCtx, SyncGrainSpec};
 
     struct Counter;
 
@@ -13383,8 +13383,8 @@ mod pending_passivation_tests {
     use dreamvm_core_word::AtomTable;
     use tokio::sync::Notify;
 
-    use super::{GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder};
     use super::NoMessage;
+    use super::{GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder};
 
     static HOLDING: AtomicBool = AtomicBool::new(false);
     static RELEASE: Notify = Notify::const_new();
@@ -13607,8 +13607,8 @@ mod rewrite_lock_tests {
     };
     use dreamvm_core_word::AtomTable;
 
-    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec, encode_grain_bytes};
     use super::NoMessage;
+    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec, encode_grain_bytes};
 
     static HOST: OnceLock<Arc<GrainHost>> = OnceLock::new();
 
@@ -13687,8 +13687,8 @@ mod sync_dispatch_tests {
     use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
     use dreamvm_core_word::AtomTable;
 
-    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
     use super::NoMessage;
+    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
 
     static HANDLER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
 
@@ -13885,8 +13885,8 @@ mod eviction_overlap_tests {
     use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
     use dreamvm_core_word::AtomTable;
 
-    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
     use super::NoMessage;
+    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
 
     static HOLDING: AtomicBool = AtomicBool::new(false);
     static OVERLAPPED: AtomicBool = AtomicBool::new(false);

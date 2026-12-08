@@ -60,12 +60,8 @@ impl TypedGenServer for Recorder {
         } else if msg.as_atom() == Some(atom("echo")) {
             ctx.send_self(atom("echoed")).expect("send_self");
         } else if msg.as_atom() == Some(atom("later")) {
-            ctx.send_after(
-                ctx.pid(),
-                atom("timer_fired"),
-                Duration::from_millis(5),
-            )
-            .expect("send_after");
+            ctx.send_after(ctx.pid(), atom("timer_fired"), Duration::from_millis(5))
+                .expect("send_after");
         }
         TypedAction::Continue
     }

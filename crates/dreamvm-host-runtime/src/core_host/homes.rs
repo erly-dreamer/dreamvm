@@ -15050,7 +15050,9 @@ backlog(PortBin) ->
                 .start_application("kernel"),
         )
         .expect("VM boots kernel");
-        vm.node().load_beam_bytes_blocking(&probe()).expect("probe loads");
+        vm.node()
+            .load_beam_bytes_blocking(&probe())
+            .expect("probe loads");
         let answer: erly_symbols::Atom = vm
             .node()
             .eval_blocking(
@@ -15108,7 +15110,8 @@ backlog(PortBin) ->
         )
         .expect("VM boots kernel");
         let node = vm.node();
-        node.load_beam_bytes_blocking(&probe()).expect("probe loads");
+        node.load_beam_bytes_blocking(&probe())
+            .expect("probe loads");
         let timeout = Duration::from_secs(30);
         let none: [OwnedTerm; 0] = [];
         let answer: erly_symbols::Atom = node

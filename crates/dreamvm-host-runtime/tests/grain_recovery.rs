@@ -11,10 +11,10 @@ use dreamvm_core_actor::grain::{
     StaleEpoch,
 };
 use dreamvm_core_word::AtomTable;
+use dreamvm_host_runtime::NoMessage;
 use dreamvm_host_runtime::grain_host::{
     GrainHost, MergeFn, ReminderDelivery, SyncGrainCtx, SyncGrainSpec,
 };
-use dreamvm_host_runtime::NoMessage;
 
 struct ReminderGrain;
 
@@ -1465,6 +1465,7 @@ mod fs_wal_schema_upcast {
         JournalRecord, JournalTurnKind, ReentrancyPolicy, SnapshotPayloadKind, SnapshotRecord,
     };
     use dreamvm_core_word::{BrandWord, RawWord};
+    use dreamvm_host_runtime::NoMessage;
     use dreamvm_host_runtime::grain_host::{
         GrainCtx, GrainSpec, decode_grain_bytes, encode_grain_bytes,
     };
@@ -1472,7 +1473,6 @@ mod fs_wal_schema_upcast {
     use dreamvm_nif::core_codec::{
         BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
     };
-    use dreamvm_host_runtime::NoMessage;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct LedgerStateV1 {
@@ -2919,10 +2919,10 @@ mod schema_rewrite {
         SnapshotPayloadKind, SnapshotRecord,
     };
     use dreamvm_core_word::AtomTable;
+    use dreamvm_host_runtime::NoMessage;
     use dreamvm_host_runtime::grain_host::{
         GrainHost, SyncGrainCtx, SyncGrainSpec, decode_grain_bytes, encode_grain_bytes,
     };
-    use dreamvm_host_runtime::NoMessage;
 
     /// Schema 1 counted whole units; schema 2 counts hundredths.
     struct CentsCounter;

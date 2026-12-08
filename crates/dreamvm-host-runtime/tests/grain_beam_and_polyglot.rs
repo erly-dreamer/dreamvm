@@ -27,12 +27,12 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dreamvm_host_runtime::NoMessage;
 use dreamvm_host_runtime::core_vm::{CodePath, ExecOutcome, VmIsolate, VmIsolateConfig};
 use dreamvm_host_runtime::grain_host::{
     DurabilityMode, GrainError, GrainHost, GrainKey, GrainOptions, InMemoryGrainStore,
     SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx, SyncGrainSpec,
 };
-use dreamvm_host_runtime::NoMessage;
 use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandboxBuilder};
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation, output_bounded};

@@ -11083,10 +11083,10 @@ mod forwarded_waiter_tests {
     use tokio::sync::Notify;
 
     use super::{CallerWait, PendingCaller, create_forwarding_responder};
+    use crate::NoMessage;
     use crate::grain_host::{
         GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, encode_grain_bytes,
     };
-    use crate::NoMessage;
 
     static TURNS: AtomicUsize = AtomicUsize::new(0);
     static RELEASE: Notify = Notify::const_new();

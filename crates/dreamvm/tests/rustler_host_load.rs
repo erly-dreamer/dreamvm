@@ -59,7 +59,8 @@ fn host_load_runs_a_rustler_load_callback_once() {
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node();
     assert_eq!(
-        node.load_beam_bytes_blocking(&wrapper).expect("wrapper loads"),
+        node.load_beam_bytes_blocking(&wrapper)
+            .expect("wrapper loads"),
         atom("counted_load_mod")
     );
     let doubled: i64 = node

@@ -50,7 +50,8 @@ fn host_load_reports_a_refused_on_load() {
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node();
 
-    let loaded = node.load_beam_bytes_blocking(include_bytes!("../../fixtures/on_load_refused.beam"));
+    let loaded =
+        node.load_beam_bytes_blocking(include_bytes!("../../fixtures/on_load_refused.beam"));
     assert!(
         matches!(
             &loaded,

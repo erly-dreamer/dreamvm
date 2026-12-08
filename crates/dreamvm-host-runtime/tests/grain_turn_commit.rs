@@ -19,11 +19,11 @@ use dreamvm_core_actor::grain::{
     SnapshotPayloadKind, SnapshotRecord, StorageError,
 };
 use dreamvm_core_word::AtomTable;
+use dreamvm_host_runtime::NoMessage;
 use dreamvm_host_runtime::grain_host::{
     GrainCtx, GrainHost, GrainSpec, MergeFn, ReminderDelivery, SyncGrainCtx, SyncGrainSpec,
     decode_grain_bytes, encode_grain_bytes,
 };
-use dreamvm_host_runtime::NoMessage;
 
 use grain_support::{
     At, HookedStore, crash_after, crash_after_snapshot, crashed, fail_oversized_fallback,

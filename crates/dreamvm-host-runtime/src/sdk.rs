@@ -14089,10 +14089,7 @@ impl Vm {
     ///
     /// Returns [`VmRunError::Boot`] if VM startup fails, or
     /// [`VmRunError::Shutdown`] if the shutdown task fails after the body completes.
-    pub async fn run<F, R>(
-        config: VmConfig,
-        body: F,
-    ) -> Result<(R, ShutdownOutcome), VmRunError<R>>
+    pub async fn run<F, R>(config: VmConfig, body: F) -> Result<(R, ShutdownOutcome), VmRunError<R>>
     where
         F: AsyncFnOnce(Node) -> R,
     {

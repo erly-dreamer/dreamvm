@@ -414,8 +414,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     let leg_a = legacy_srv.clone();
     let _async_caller = node
         .spawn_process(ProcessSpec::async_task(move |mut ctx| async move {
-            ctx.send(ProcessDest::from(ctx.pid()), 777_i64)
-                .unwrap();
+            ctx.send(ProcessDest::from(ctx.pid()), 777_i64).unwrap();
             let r1 = ctx
                 .call(
                     ProcessDest::from(otp_a),
@@ -473,8 +472,7 @@ async fn recv_demand_call_waits_wake_isolation_hibernate_profiling_and_debugger_
     let leg_t = legacy_srv.clone();
     let _thread_caller = node
         .spawn_process(ProcessSpec::thread(move |mut ctx| {
-            ctx.send(ProcessDest::from(ctx.pid()), 999_i64)
-                .unwrap();
+            ctx.send(ProcessDest::from(ctx.pid()), 999_i64).unwrap();
             let r1 = ctx
                 .call(
                     ProcessDest::from(otp_t),

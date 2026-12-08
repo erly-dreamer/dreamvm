@@ -4407,7 +4407,8 @@ fn beam_outer_watch_loop(
                                                 if ep.extension().is_some_and(|e| e == "beam")
                                                     && let Ok(bytes) = std::fs::read(&ep)
                                                 {
-                                                    let _ = live.node.load_beam_bytes_blocking(&bytes);
+                                                    let _ =
+                                                        live.node.load_beam_bytes_blocking(&bytes);
                                                 }
                                             }
                                         }
