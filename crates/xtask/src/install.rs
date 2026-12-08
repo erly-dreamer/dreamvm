@@ -49,9 +49,8 @@
 //! writes the pinned OTP version from `mise.toml` so ecosystem tools see DREAM
 //! as compatible with that OTP release.
 //!
-//! The versioned prefix (`~/.local/share/dream/<vsn>/`) aligns with the
-//! `mise` per-user versioned install convention so a forthcoming
-//! `mise install dream@<vsn>` plugin can point at this tree directly.
+//! The `mise` plugin installs this layout for source builds and prebuilt
+//! releases.
 //! See `docs/guides/start/01-install.md` for the installation options.
 //!
 //! # Usage
@@ -472,6 +471,118 @@ fn set_executable(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mise_plugin_lists_published_versions_and_falls_back_to_the_checkout() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let list_all = workspace_root().unwrap().join("mise-dream/bin/list-all");
+        let list = |source_build| {
+            let output = Command::new(&list_all)
+                .env("DREAM_RELEASES_JSON_FILE", fixture.path())
+                .env("DREAM_SOURCE_BUILD", source_build)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        fs::write(
+            fixture.path(),
+            r#"[
+                {"tag_name": "v0.10.0", "draft": false},
+                {"tag_name": "v1.0.0", "draft": true},
+                {"tag_name": "v0.9.0", "draft": false, "prerelease": true},
+                {"tag_name": "v0.2.0", "draft": false},
+                {"tag_name": "nightly", "draft": false,
+                 "body": "{\"tag_name\": \"v2.0.0\", \"draft\": false}"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(list("0"), "0.2.0\n0.10.0\n");
+        let checkout = format!("{}\n", workspace_version().unwrap());
+        assert_eq!(list("1"), checkout);
+        fs::write(fixture.path(), "[]").unwrap();
+        assert_eq!(list("0"), checkout);
+    }
+
+    #[test]
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn mise_plugin_installs_verified_release_and_rejects_bad_checksum() {
+        use sha2::{Digest, Sha256};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+        let version = workspace_version().unwrap();
+        let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+            ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+            ("macos", "aarch64") => "aarch64-apple-darwin",
+            platform => unreachable!("{platform:?}"),
+        };
+        let archive_root = format!("dreamvm-v{version}-{target}");
+        let archive_name = format!("{archive_root}.tar.gz");
+        let bin = base.join(&archive_root).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("dreamvm");
+        fs::write(&launcher, "#!/bin/sh\nprintf 'DREAM fixture\\n'\n").unwrap();
+        set_executable(&launcher).unwrap();
+        create_symlink(Path::new("dreamvm"), &bin.join("erl")).unwrap();
+        assert!(
+            Command::new("tar")
+                .current_dir(base)
+                .args(["-czf", &archive_name, &archive_root])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let checksum = Sha256::digest(fs::read(base.join(&archive_name)).unwrap());
+        let manifest = base.join("SHA256SUMS");
+        let destination = base.join("install");
+        fs::create_dir(&destination).unwrap();
+        let install = workspace_root().unwrap().join("mise-dream/bin/install");
+        let run = || {
+            Command::new(&install)
+                .env("ASDF_INSTALL_TYPE", "version")
+                .env("ASDF_INSTALL_VERSION", &version)
+                .env("ASDF_INSTALL_PATH", &destination)
+                .env("DREAM_SOURCE_BUILD", "0")
+                .env(
+                    "DREAM_RELEASE_BASE_URL",
+                    format!("file://{}", base.display()),
+                )
+                .output()
+                .unwrap()
+        };
+
+        fs::write(&manifest, format!("{checksum:x}  {archive_name}\n")).unwrap();
+        let installed = run();
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let erl = destination.join("bin/erl");
+        assert_eq!(fs::read_link(&erl).unwrap(), Path::new("dreamvm"));
+        let launched = Command::new(&erl).output().unwrap();
+        assert!(launched.status.success());
+        assert_eq!(launched.stdout, b"DREAM fixture\n");
+
+        fs::write(&manifest, format!("{:064x}  {archive_name}\n", 0)).unwrap();
+        let refused = run();
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("SHA-256 checksum mismatch"));
+        assert_eq!(fs::read_link(erl).unwrap(), Path::new("dreamvm"));
+    }
 
     fn bin_with(dreamvm: &[u8], erl: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let root = tempfile::TempDir::new().expect("temp install root");

@@ -22,6 +22,9 @@ dreamvm doctor --compat
 The version identifies the executable on your shell's search path, while the
 compatibility report identifies its language versions.
 
+To use DREAM's Erlang and Elixir launchers in a mise project, see the
+[mise plugin guide](../../../mise-dream/README.md).
+
 ### Build the CLI from a source checkout
 
 With Git, a C compiler and linker, and [mise](https://mise.jdx.dev/) installed,
@@ -41,9 +44,6 @@ mise exec -- cargo install --locked --path crates/dreamvm-cli
 
 If the shell can't find `dreamvm` after `cargo install`, add Cargo's binary
 directory (usually `$HOME/.cargo/bin`) to `PATH`.
-
-To select DREAM's BEAM launchers with mise, follow the
-[local mise plugin workflow](../../../mise-dream/README.md).
 
 ### Run a calculation
 

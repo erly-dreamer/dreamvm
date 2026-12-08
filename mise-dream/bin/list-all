@@ -1,24 +1,115 @@
 #!/bin/sh
 set -eu
 
-# Follow the link made by mise plugins link back to the checkout.
-REPO_ROOT="$(CDPATH='' cd -P "$(dirname "$0")/../.." && pwd)"
-if [ ! -f "${REPO_ROOT}/crates/dreamvm-cli/Cargo.toml" ] || [ ! -f "${REPO_ROOT}/Cargo.toml" ]; then
-    echo "mise-dream/list-all: cannot locate the DREAM workspace. From its root, run mise plugins link --force dream ./mise-dream." >&2
+PLUGIN_DIR="$(CDPATH='' cd -P "$(dirname "$0")/.." && pwd)"
+# shellcheck source=mise-dream/lib/common.sh disable=SC1091
+. "$PLUGIN_DIR/lib/common.sh"
+
+fail() {
+    printf 'mise-dream/list-all: %s\n' "$*" >&2
     exit 1
+}
+
+use_checkout_version() {
+    [ -n "$CHECKOUT_VERSION" ] || return 1
+    printf '%s\n' "$CHECKOUT_VERSION"
+    exit 0
+}
+
+if [ "${DREAM_SOURCE_BUILD:-0}" = 1 ]; then
+    use_checkout_version ||
+        fail "link the plugin from a DREAM source checkout with mise plugins link dream ./mise-dream"
 fi
 
-VERSION=$(awk '
-    /^\[workspace\.package\]/ { in_section=1; next }
-    /^\[/ { in_section=0 }
-    in_section && /^version[[:space:]]*=[[:space:]]*"/ {
-        split($0, parts, "\"")
-        print parts[2]
-        exit
-    }
-' "${REPO_ROOT}/Cargo.toml")
-if [ -z "${VERSION}" ]; then
-    echo "mise-dream/list-all: missing version in [workspace.package] in Cargo.toml" >&2
-    exit 1
+select_parser() {
+    if command -v jq >/dev/null 2>&1; then
+        parser=jq
+    elif command -v python3 >/dev/null 2>&1; then
+        parser=python3
+    else
+        use_checkout_version || fail "install jq or python3, or build from a checkout with DREAM_SOURCE_BUILD=1"
+    fi
+}
+
+release_page_count() {
+    if [ "$parser" = jq ]; then
+        jq -er 'if type == "array" then length else error("expected a release list") end'
+    else
+        python3 -c '
+import json, sys
+
+page = json.load(sys.stdin)
+if not isinstance(page, list):
+    sys.exit("expected a release list")
+print(len(page))
+'
+    fi
+}
+
+release_pages() {
+    repo="${DREAM_GITHUB_REPO:-erly-dreamer/dreamvm}"
+    token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+    set -- --header "Accept: application/vnd.github+json"
+    if [ -n "$token" ]; then
+        set -- "$@" --header "Authorization: Bearer $token"
+    fi
+    page=1
+    while :; do
+        url="https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
+        release_file="$scratch/$page.json"
+        download "$release_file" "$url" "$@" || return 1
+        if [ "$page" -eq 1 ]; then
+            select_parser
+        fi
+        count="$(release_page_count < "$release_file")" || return 1
+        [ "$count" -eq 100 ] || break
+        page=$((page + 1))
+    done
+}
+
+if [ -n "${DREAM_RELEASES_JSON_FILE:-}" ]; then
+    select_parser
+    set -- "$DREAM_RELEASES_JSON_FILE"
+else
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/dream-releases.XXXXXX")"
+    trap 'rm -rf "$scratch"' 0
+    release_pages || use_checkout_version || fail "could not read releases for $repo"
+    set -- "$scratch/"*.json
 fi
-printf '%s\n' "${VERSION}"
+
+# Sort stable version tags by their numeric components.
+if [ "$parser" = jq ]; then
+    versions="$(jq -sr '
+    map(if type == "array" then . else error("expected a release list") end)
+    | flatten(1)
+    | map(select(.draft == false and (.prerelease // false) == false) | .tag_name | strings
+        | select(test("^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z")) | .[1:])
+    | unique
+    | sort_by(split(".") | map([length, .]))
+    | .[]
+' -- "$@")"
+else
+    versions="$(python3 -c '
+import json, re, sys
+
+pattern = re.compile(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+versions = set()
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as source:
+        releases = json.load(source)
+    if not isinstance(releases, list):
+        sys.exit("expected a release list")
+    for r in releases:
+        tag = r.get("tag_name")
+        if (not r.get("draft", False) and not r.get("prerelease", False)
+                and isinstance(tag, str) and pattern.fullmatch(tag)):
+            versions.add(tag[1:])
+for version in sorted(versions, key=lambda version: [(len(n), n) for n in version.split(".")]):
+    print(version)
+' "$@")"
+fi
+if [ -n "$versions" ]; then
+    printf '%s\n' "$versions"
+else
+    use_checkout_version || true
+fi

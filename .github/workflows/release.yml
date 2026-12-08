@@ -1,0 +1,177 @@
+---
+# Actions use full commit pins. Resolve annotated version tags to their
+# commits with git ls-remote ("refs/tags/<ref>^{}") when updating a pin.
+name: Draft release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Workspace version to package (defaults to Cargo.toml)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-14
+    env:
+      ERL_CRASH_DUMP: /dev/null
+      TARGET: ${{ matrix.target }}
+
+    steps:
+      - name: Check out dreamvm
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify release version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          workspace_version="$(awk -F'"' '
+            /^\[workspace\.package\][[:space:]]*$/ { in_package=1; next }
+            /^\[/ { in_package=0 }
+            in_package && /^version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)"
+          if [[ ! "$workspace_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]; then
+            echo "::error::Could not read the workspace package version from Cargo.toml"
+            exit 1
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${INPUT_VERSION:-$workspace_version}"
+            version="${version#v}"
+          fi
+          if [[ "$version" != "$workspace_version" ]]; then
+            printf '::error::Release version %q must match Cargo.toml (%s)\n' "$version" "$workspace_version"
+            exit 1
+          fi
+          {
+            echo "VERSION=$version"
+            echo "ARCHIVE=dreamvm-v${version}-${TARGET}"
+          } >> "$GITHUB_ENV"
+
+      # The CLI's default features embed the OTP and Elixir pins in mise.toml.
+      - name: Install mise and pinned toolchain
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "${{ github.workspace }} -> target"
+          key: release-${{ matrix.target }}
+
+      - name: Build release CLI
+        run: mise exec -- cargo build --release --locked -p dreamvm-cli
+
+      - name: Stage and package release tree
+        run: |
+          STAGE_ROOT="$(mktemp -d "$RUNNER_TEMP/dream-stage.XXXXXX")"
+          trap 'rm -rf "$STAGE_ROOT"' EXIT
+          mise exec -- cargo xtask install --prefix "$STAGE_ROOT" --vsn "$VERSION"
+          cp LICENSE NOTICE "$STAGE_ROOT/$VERSION/"
+          mv "$STAGE_ROOT/$VERSION" "$STAGE_ROOT/$ARCHIVE"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/$ARCHIVE.tar.gz" -C "$STAGE_ROOT" "$ARCHIVE"
+
+      - name: Smoke-test packaged launchers
+        run: |
+          smoke_root="$(mktemp -d "$RUNNER_TEMP/dream-smoke.XXXXXX")"
+          trap 'rm -rf "$smoke_root"' EXIT
+          tar -xzf "$RUNNER_TEMP/$ARCHIVE.tar.gz" -C "$smoke_root"
+          unpacked="$smoke_root/$ARCHIVE"
+          mkdir "$smoke_root/home"
+          cd "$smoke_root"
+          smoke() {
+            env -i PATH=/usr/bin:/bin HOME="$smoke_root/home" LANG=en_US.UTF-8 \
+              ERL_CRASH_DUMP=/dev/null "$@"
+          }
+          smoke "$unpacked/bin/dreamvm" --version
+          smoke "$unpacked/bin/dreamvm" erl --version
+          smoke "$unpacked/bin/erl" -version
+          smoke "$unpacked/bin/elixir" --version
+          boot_output="$(smoke "$unpacked/bin/erl" -noshell -eval 'io:format("ok~n"), halt().')"
+          printf '%s\n' "$boot_output"
+          test "$boot_output" = ok
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ runner.temp }}/${{ env.ARCHIVE }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish-draft-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dreamvm-v*
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Generate and verify checksums
+        working-directory: release-bundle
+        run: |
+          sha256sum dreamvm-v*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update draft release
+        if: github.event_name == 'push'
+        working-directory: release-bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"; then
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $TAG is already published"
+              exit 1
+            fi
+            gh release upload "$TAG" --clobber dreamvm-v*.tar.gz SHA256SUMS
+          else
+            gh release create "$TAG" --draft --verify-tag --title "DREAM $TAG" \
+              --generate-notes dreamvm-v*.tar.gz SHA256SUMS
+          fi
+
+      - name: Upload dry-run release bundle
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: release-bundle/
+          if-no-files-found: error
+          compression-level: 0
