@@ -331,7 +331,7 @@ Rustler NIFs, and `dreamvm` Rust services together in one persistent session.
 Editing a `[rust]` leaf service, BIF, or LiveView crate recompiles a checked
 generation in the background and reloads it in place inside the running VM,
 keeping open TCP and WebSocket connections, ETS tables, and `iex` history
-alive. `#[derive(Service)]` actors keep their live PID and state when their
+alive. `#[derive(ReloadableService)]` actors keep their live PID and state when their
 struct layout is unchanged, or transform state across a layout change when the
 service implements `migrate_state`. `#[derive(Resource)]` and Rustler resource
 handles survive in place when their struct layout is unchanged, and mark

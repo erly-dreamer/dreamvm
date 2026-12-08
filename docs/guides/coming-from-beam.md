@@ -67,13 +67,13 @@ under an OTP supervisor via `DreamVM.Native.spawn_link/2,3` (or Erlang
 ```
 
 On the Rust side, `#[derive(Decode, Encode, Request)]` maps BEAM terms onto
-Rust structs and enums, `#[derive(Inspect, Service)]` enables live state
-inspection and reload tracking, and `dreamvm::register_service!` exposes the
-factory to `DreamVM.Native.spawn_link/2,3`:
+Rust structs and enums, `#[derive(Inspect, ReloadableService)]` enables live
+state inspection and reload tracking, and `dreamvm::register_service!` exposes
+the factory to `DreamVM.Native.spawn_link/2,3`:
 
 ```rust
 use dreamvm::prelude::*;
-use dreamvm::process::Service;
+use dreamvm::dev::ReloadableService;
 
 #[derive(Decode)]
 struct PricingInit {
@@ -91,7 +91,7 @@ enum PricingReply {
     Scaled(i64),
 }
 
-#[derive(Inspect, Service)]
+#[derive(Inspect, ReloadableService)]
 struct PriceEngine {
     factor: i64,
 }

@@ -167,7 +167,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (354 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (355 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -491,7 +491,7 @@ The named modules below remain the complete facade.
 | `VmClusterError` | `dreamvm-host-runtime` |
 | `VmNodeExt` | `dreamvm-host-runtime` |
 
-### `dreamvm::process` (tier `experimental`, 100 items)
+### `dreamvm::process` (tier `experimental`, 99 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -563,7 +563,6 @@ The named modules below remain the complete facade.
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
 | `SerializedServiceContext` | `dreamvm-host-runtime` |
-| `Service` | `dreamvm-nif-derive` |
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceInitContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
@@ -643,12 +642,14 @@ The named modules below remain the complete facade.
 | `ResourceState` | `dreamvm-nif` |
 | `resource` | `dreamvm-nif-derive` |
 
-### `dreamvm::dev` (tier `experimental`, 3 items)
+### `dreamvm::dev` (tier `experimental`, 5 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `ReloadableService` | `dreamvm-nif-derive` |
 | `ResourceReloadAction` | `dreamvm-host-runtime` |
 | `ServiceReloadAction` | `dreamvm-host-runtime` |
+| `mark_ready` | `dreamvm-host-runtime` |
 | `take_or_bind_listener` | `dreamvm-host-runtime` |
 
 ### `dreamvm::time` (tier `experimental`, 5 items)

@@ -115,7 +115,7 @@ To opt a `dreamvm` service or resource into compile-time layout tracking:
 ```rust,no_run
 use std::sync::atomic::AtomicU64;
 use dreamvm::prelude::*;
-use dreamvm::process::Service;
+use dreamvm::dev::ReloadableService;
 use dreamvm::resources::resource;
 
 #[resource(name = "rate_counter")]
@@ -123,7 +123,7 @@ struct RateCounter {
     hits: AtomicU64,
 }
 
-#[derive(Encode, Decode, Service)]
+#[derive(Encode, Decode, ReloadableService)]
 #[service(name = "quote_cache", migrate = true)]
 struct QuoteCache {
     version: u32,

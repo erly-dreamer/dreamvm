@@ -273,7 +273,7 @@ use std::sync::atomic::{{AtomicI64, Ordering}};
 use dreamvm::bif::{{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif}};
 use dreamvm::codec::raw::{{TermSink, encode_to_bif_ctx}};
 use dreamvm::codec::{{Decode, DecodeError, Encode}};
-use dreamvm::process::Service;
+use dreamvm::dev::ReloadableService;
 use dreamvm::resources::{{Resource, ResourceError, resource}};
 
 #[resource(name = "dev_probe_counter")]
@@ -281,7 +281,7 @@ pub struct DevProbeCounter {{
     pub count: AtomicI64,
 {extra_decl}}}
 
-#[derive(Encode, Decode, Service)]
+#[derive(Encode, Decode, ReloadableService)]
 #[service(name = "dev_probe_svc", migrate = true)]
 pub struct DevProbeSvc {{
     pub base: i64,

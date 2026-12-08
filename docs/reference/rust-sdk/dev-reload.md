@@ -84,7 +84,7 @@ NIF wrapper module there still returns `{:error, {:upgrade, ...}}`.
 ## Compile-time `LAYOUT_HASH` and `dylib_gen` rules
 
 `#[resource]`, `#[derive(Resource)]`, `#[rustler::resource_impl]`, and
-`#[derive(Service)]` compute a deterministic 64-bit FNV-1a `LAYOUT_HASH` over:
+`#[derive(ReloadableService)]` compute a deterministic 64-bit FNV-1a `LAYOUT_HASH` over:
 
 1. the Rust type identifier and variant count;
 2. `core::mem::size_of::<T>()` and `core::mem::align_of::<T>()` (for `'static`

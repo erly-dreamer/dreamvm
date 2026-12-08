@@ -1191,7 +1191,7 @@ fn expand_service(
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new(
             input.generics.span(),
-            "#[derive(Service)] does not support generic service state types",
+            "#[derive(ReloadableService)] does not support generic service state types",
         ));
     }
     let mut svc_name: Option<String> = None;

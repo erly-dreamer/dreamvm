@@ -967,7 +967,6 @@ pub mod process {
         TypedHibernate, TypedImport, WaitError, async_calls, calls,
     };
     pub use dreamvm_host_runtime::{OsSignal, SignalTrap, TrapSignalError};
-    pub use dreamvm_nif_derive::NativeService as Service;
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -1113,8 +1112,9 @@ pub mod dev {
     //! [`ResourceReloadAction`] and [`ServiceReloadAction`] classify how state
     //! layouts transition across reloaded generations.
     pub use dreamvm_host_runtime::dev::{
-        ResourceReloadAction, ServiceReloadAction, take_or_bind_listener,
+        ResourceReloadAction, ServiceReloadAction, mark_ready, take_or_bind_listener,
     };
+    pub use dreamvm_nif_derive::NativeService as ReloadableService;
 }
 
 pub mod time {
