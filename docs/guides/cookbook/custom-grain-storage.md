@@ -1,52 +1,40 @@
-# Keep a grain's state when its worker stops
+# Implement a custom grain store
 
-A trail counter should remember the last hiker even after its worker goes
-idle. In this recipe you'll store the count, stop the worker, and call
-the same trail again. You'll also race two writers for the same key and
-check what the losing writer can change.
+Use these recipes when a grain must keep its state in a backend you own.
+Fence out old writers, replace history atomically, and test that a fresh worker restores the same key.
 
-A **grain** is an actor addressed by a type and a key. An **activation**
-is the worker currently serving that address. Rust implements the storage
-contract for the node, so a BEAM application using `DreamVM.Grain` or
-`dreamvm_grain` can use the same backend. If you're choosing an existing
-store, `InMemoryGrainStore` keeps records for the lifetime of the store
-and `FsWalGrainStore` writes them to disk. Here we'll build a process-local
-store so you can inspect every operation that protects the count.
+- [Map the adapter methods to storage operations](#map-the-adapter-methods-to-storage-operations)
+- [Fence out an old writer](#fence-out-an-old-writer)
+- [Refuse a newer schema and replace history atomically](#refuse-a-newer-schema-and-replace-history-atomically)
+- [Page through keys and purge their state](#page-through-keys-and-purge-their-state)
+- [Register the store and verify passivation](#register-the-store-and-verify-passivation)
 
-Run `cargo new --lib trail-store`. Use these dependencies in its
-`Cargo.toml`, and put the Rust blocks below in order in `src/lib.rs`.
+## Map the adapter methods to storage operations
 
-```toml
-[dependencies]
-dreamvm = "0.1"
-```
+Implement `dreamvm::grain::storage::GrainStorageAdapter` in the Rust host
+(`dreamvm = "0.1"`). A grain is addressed by type and key. Its current
+worker, the *activation*, can be written in Rust, Erlang, or Elixir.
 
-## Give each key a fence
+| Method group | Methods | What your backend must do together |
+| --- | --- | --- |
+| Fencing | `current_epoch`, `claim_fence`, `fence_bump_and_load`, `fence_bump_and_snapshot_if_epoch` | Read or claim the owner number (epoch). Load records with the new fence. At handoff, compare the expected fence, advance it, install the snapshot, and prune in one commit. |
+| Snapshots and journals | `put_snapshot`, `append_journal`, `fence_bump_and_load_if_rewrite_needed`, `replace_snapshot_and_journal`, `put_branch`, `list_branches`, `merge_branches` | Preserve ordered turns under the writer's fence. A branch merge checks the exact records it read, applies the merge, and seals the consumed IDs. |
+| Reminders | `put_reminder`, `ack_or_advance_reminder`, `cancel_reminder`, `list_shard_reminders` | Acknowledge only the expected due time. When cancellation includes a journal receipt, commit it with the removal. |
+| Key management | `store_id`, `is_blocking_io`, `has_state`, `list_keys_by_type`, `purge_grain` | Identify the backing records, page through keys of one type, and retain the fence after deleting state. |
 
-The first worker gets an **epoch**, a number it must present on every
-snapshot or journal write. When the next worker claims the key, it gets a
-higher number. A mutex around the table makes the comparison and the write
-one operation, even when two host threads reach the same key together.
-The public trait is `dreamvm::grain::storage::GrainStorageAdapter`. Each
-method takes `&self`, so callers can share one store across threads.
-
-A snapshot holds state through a numbered turn. The journal records what
-happens within a turn, including its effects and reply. A failed batch must
-leave the whole old history readable. For example, the handoff below checks
-the old epoch, installs the new owner's snapshot, prunes covered records,
-and advances the fence under the same lock.
+Here is the row layout for the method excerpts below. A mutex serializes
+changes in this process-local example. In a shared database, use one
+transaction per operation and serialize competing claims even on a missing key.
 
 ```rust
+use dreamvm::grain::{GrainKey, ReminderId, StorageError};
+use dreamvm::grain::storage::{
+    BranchId, BranchRecord, GrainStorageAdapter, JournalRecord, ListKeysPage,
+    LoadedGrainRecord, ReminderRecord, RewriteLoadOutcome, SnapshotRecord, StaleEpoch,
+};
+use dreamvm::process::Atom;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
-
-use dreamvm::grain::storage::{
-    BranchId, BranchRecord, CancelReceipt, GrainStorageAdapter, JournalRecord,
-    ListKeysPage, LoadedGrainRecord, ReminderRecord, RewriteLoadOutcome,
-    SnapshotRecord, StaleEpoch, StoreId,
-};
-use dreamvm::grain::{GrainKey, ReminderId, ReminderSchedule, StorageError};
-use dreamvm::process::Atom;
 
 #[derive(Default)]
 struct Row {
@@ -60,47 +48,61 @@ struct Row {
 }
 
 type Rows = BTreeMap<GrainKey, Row>;
-type Stored<T> = Result<T, StorageError>;
-
-pub struct TrailStore {
-    id: StoreId,
+struct Store {
+    id: dreamvm::grain::storage::StoreId,
     rows: Mutex<Rows>,
 }
 
-impl Default for TrailStore {
-    fn default() -> Self {
-        Self { id: StoreId::process_local(), rows: Mutex::default() }
-    }
-}
-
-fn stale(attempted_epoch: u64, current_epoch: u64) -> StorageError {
-    StaleEpoch { attempted_epoch, current_epoch }.into()
-}
-
-fn next_epoch(current: u64) -> Stored<u64> {
-    current.checked_add(1).ok_or_else(|| StorageError::CorruptData("epoch exhausted".into()))
-}
-
-impl TrailStore {
-    fn lock(&self) -> Stored<MutexGuard<'_, Rows>> {
+impl Store {
+    fn lock(&self) -> Result<MutexGuard<'_, Rows>, StorageError> {
         self.rows.lock().map_err(|_| StorageError::Io("store lock poisoned".into()))
     }
+}
+```
 
-    fn fenced<T>(&self, key: &GrainKey, epoch: u64, write: impl FnOnce(&mut Row) -> Stored<T>)
-        -> Stored<T>
-    {
-        let mut rows = self.lock()?;
-        let row = rows.get_mut(key).ok_or_else(|| stale(epoch, 0))?;
-        if epoch == 0 || row.epoch != epoch {
-            return Err(stale(epoch, row.epoch));
-        }
-        write(row)
+Return the same `id` on every `store_id()` call: allocate it once with
+`StoreId::process_local()` for an in-memory store, or persist a random
+`StoreId::Shared` value with your records for a shared database. Keep the
+default `is_blocking_io() == true` for disk and network backends so blocking
+I/O stays off scheduler and Tokio worker threads.
+
+## Fence out an old writer
+
+Put these methods in your adapter implementation. A claim accepts the same
+positive epoch again, while a bump gives each new activation a strictly
+higher epoch. Hold the lock from the comparison through the load.
+
+```rust
+fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Result<(), StorageError> {
+    let mut rows = self.lock()?;
+    let current = rows.get(key).map_or(0, |row| row.epoch);
+    if epoch == 0 || epoch < current {
+        return Err(StaleEpoch { attempted_epoch: epoch, current_epoch: current }.into());
     }
+    rows.entry(key.clone()).or_default().epoch = epoch;
+    Ok(())
 }
 
+fn fence_bump_and_load(
+    &self, key: &GrainKey, min_next_epoch: u64,
+) -> Result<LoadedGrainRecord, StorageError> {
+    let mut rows = self.lock()?;
+    let row = rows.entry(key.clone()).or_default();
+    row.bump(min_next_epoch)
+}
+```
+
+Keep the load beside the increment so the same operation can serve a schema
+rewrite. Use checked addition even when the caller supplied a minimum epoch.
+
+```rust
 impl Row {
-    fn bump(&mut self, minimum: u64) -> Stored<LoadedGrainRecord> {
-        self.epoch = next_epoch(self.epoch)?.max(minimum);
+    fn bump(&mut self, minimum: u64) -> Result<LoadedGrainRecord, StorageError> {
+        let next = self.epoch
+            .checked_add(1)
+            .ok_or_else(|| StorageError::CorruptData("epoch exhausted".into()))?;
+        self.epoch = next.max(minimum);
+
         Ok(LoadedGrainRecord {
             epoch: self.epoch,
             snapshot: self.snapshot.clone(),
@@ -108,375 +110,220 @@ impl Row {
             reminders: self.reminders.values().cloned().collect(),
         })
     }
-
-    fn check_snapshot(&self, epoch: u64, snap: &SnapshotRecord, prune: u64) -> Stored<()> {
-        if snap.epoch != epoch || prune > snap.last_turn_seq
-            || self.snapshot.as_ref().is_some_and(|old| old.last_turn_seq > snap.last_turn_seq)
-        {
-            return Err(StorageError::CorruptData("invalid snapshot epoch or sequence".into()));
-        }
-        Ok(())
-    }
-
-    fn save(&mut self, epoch: u64, snap: &SnapshotRecord, prune: u64) -> Stored<()> {
-        self.check_snapshot(epoch, snap, prune)?;
-        self.snapshot = Some(snap.clone());
-        self.journal.retain(|record| record.turn_seq() > prune);
-        Ok(())
-    }
-
-    fn tail(&self) -> Option<(u64, u32)> {
-        self.journal.last().map(|r| (r.turn_seq(), r.step_order()))
-            .or_else(|| self.snapshot.as_ref().map(|s| (s.last_turn_seq, u32::MAX)))
-    }
-}
-
-fn check_order(mut tail: Option<(u64, u32)>, records: &[JournalRecord]) -> Stored<()> {
-    for record in records {
-        if matches!(record, JournalRecord::EffectCompletion { effect_idx, .. } if *effect_idx >= u32::MAX - 1) {
-            return Err(StorageError::CorruptData("reserved journal position".into()));
-        }
-        let pos = (record.turn_seq(), record.step_order());
-        if let Some((last_seq, last_step)) = tail && pos <= (last_seq, last_step) {
-            return Err(StorageError::NonMonotonicJournal {
-                last_seq, last_step, attempted_seq: pos.0, attempted_step: pos.1,
-            });
-        }
-        tail = Some(pos);
-    }
-    Ok(())
-}
-
-impl GrainStorageAdapter for TrailStore {
-    fn store_id(&self) -> StoreId { self.id }
-
-    fn is_blocking_io(&self) -> bool { false }
-
-    fn current_epoch(&self, key: &GrainKey) -> Stored<u64> {
-        Ok(self.lock()?.get(key).map_or(0, |row| row.epoch))
-    }
-
-    fn claim_fence(&self, key: &GrainKey, epoch: u64) -> Stored<()> {
-        let mut rows = self.lock()?;
-        let current = rows.get(key).map_or(0, |row| row.epoch);
-        if epoch == 0 || epoch < current {
-            return Err(stale(epoch, current));
-        }
-        rows.entry(key.clone()).or_default().epoch = epoch;
-        Ok(())
-    }
-
-    fn fence_bump_and_load(&self, key: &GrainKey, minimum: u64) -> Stored<LoadedGrainRecord> {
-        self.lock()?.entry(key.clone()).or_default().bump(minimum)
-    }
-
-    fn fence_bump_and_load_if_rewrite_needed(
-        &self, key: &GrainKey, target: u32, minimum: u64,
-    ) -> Stored<RewriteLoadOutcome> {
-        let mut rows = self.lock()?;
-        let Some(row) = rows.get_mut(key) else { return Ok(RewriteLoadOutcome::UpToDate) };
-        let schemas = row.snapshot.iter().map(|s| s.schema).chain(
-            row.journal.iter().filter_map(|r| match r {
-                JournalRecord::TurnStart { schema, .. } => Some(*schema),
-                _ => None,
-            })
-        );
-        let mut oldest = target;
-        let mut newest = target;
-        for schema in schemas {
-            oldest = oldest.min(schema);
-            newest = newest.max(schema);
-        }
-        if newest > target {
-            Ok(RewriteLoadOutcome::NewerSchema { found_schema: newest })
-        } else if oldest < target {
-            Ok(RewriteLoadOutcome::FencedForRewrite(row.bump(minimum)?))
-        } else {
-            Ok(RewriteLoadOutcome::UpToDate)
-        }
-    }
-
-    fn fence_bump_and_snapshot_if_epoch(
-        &self, key: &GrainKey, expected: u64, new: u64, prune: u64, snap: &SnapshotRecord,
-    ) -> Stored<()> {
-        self.fenced(key, expected, |row| {
-            if next_epoch(expected)? != new {
-                return Err(StorageError::CorruptData("handoff must advance one epoch".into()));
-            }
-            row.save(new, snap, prune)?;
-            row.epoch = new;
-            Ok(())
-        })
-    }
-
-    fn put_snapshot(&self, key: &GrainKey, epoch: u64, snap: &SnapshotRecord, prune: u64)
-        -> Stored<()>
-    {
-        self.fenced(key, epoch, |row| row.save(epoch, snap, prune))
-    }
-
-    fn replace_snapshot_and_journal(
-        &self, key: &GrainKey, epoch: u64, snap: Option<&SnapshotRecord>, journal: &[JournalRecord],
-    ) -> Stored<()> {
-        self.fenced(key, epoch, |row| {
-            if let Some(s) = snap {
-                row.check_snapshot(epoch, s, s.last_turn_seq)?;
-            }
-            let base = snap.or(row.snapshot.as_ref()).map(|s| (s.last_turn_seq, u32::MAX));
-            check_order(base, journal)?;
-            if let Some(s) = snap {
-                row.snapshot = Some(s.clone());
-            }
-            row.journal = journal.to_vec();
-            Ok(())
-        })
-    }
-
-    fn append_journal(&self, key: &GrainKey, epoch: u64, records: &[JournalRecord]) -> Stored<()> {
-        self.fenced(key, epoch, |row| {
-            check_order(row.tail(), records)?;
-            row.journal.extend_from_slice(records);
-            Ok(())
-        })
-    }
-
-    fn put_reminder(&self, key: &GrainKey, epoch: u64, reminder: &ReminderRecord) -> Stored<()> {
-        self.fenced(key, epoch, |row| {
-            row.reminders.insert(reminder.reminder_id, reminder.clone());
-            Ok(())
-        })
-    }
-
-    fn ack_or_advance_reminder(
-        &self, key: &GrainKey, epoch: u64, id: ReminderId, due: u64, next: Option<u64>,
-    ) -> Stored<bool> {
-        self.fenced(key, epoch, |row| {
-            let Some(r) = row.reminders.get_mut(&id) else { return Ok(false) };
-            if r.schedule.next_due_epoch_ms() != due {
-                return Ok(false);
-            }
-            match (&mut r.schedule, next) {
-                (_, None) => { row.reminders.remove(&id); }
-                (ReminderSchedule::Repeating { next_due_epoch_ms, .. }, Some(t)) => {
-                    if t < due { return Ok(false); }
-                    *next_due_epoch_ms = t;
-                }
-                (_, Some(_)) => return Err(StorageError::CorruptData("one-shot reminder".into())),
-            }
-            Ok(true)
-        })
-    }
-
-    fn cancel_reminder(
-        &self, key: &GrainKey, epoch: u64, id: ReminderId, receipt: Option<&CancelReceipt<'_>>,
-    ) -> Stored<bool> {
-        self.fenced(key, epoch, |row| {
-            let exists = row.reminders.contains_key(&id);
-            if let Some(make_record) = receipt {
-                let record = make_record(exists);
-                check_order(row.tail(), std::slice::from_ref(&record))?;
-                row.journal.push(record);
-            }
-            row.reminders.remove(&id);
-            Ok(exists)
-        })
-    }
-
-    fn list_shard_reminders(&self, shard: usize, count: usize)
-        -> Stored<Vec<(GrainKey, ReminderRecord)>>
-    {
-        let mut found = Vec::new();
-        if shard < count {
-            for (key, row) in self.lock()?.iter() {
-                if key.shard_index(count) == shard {
-                    found.extend(row.reminders.values().map(|r| (key.clone(), r.clone())));
-                }
-            }
-        }
-        Ok(found)
-    }
-
-    fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Stored<()> {
-        if branch.branch_id != branch.meta.branch_id {
-            return Err(StorageError::CorruptData("branch provenance mismatch".into()));
-        }
-        let mut rows = self.lock()?;
-        let row = rows.entry(key.clone()).or_default();
-        if branch.origin_epoch < row.purged_at || row.sealed.contains(&branch.branch_id) {
-            return Err(StorageError::BranchSealed);
-        }
-        row.branches.insert(branch.branch_id, branch.clone());
-        Ok(())
-    }
-
-    fn list_branches(&self, key: &GrainKey) -> Stored<Vec<BranchRecord>> {
-        Ok(self.lock()?.get(key).into_iter().flat_map(|r| r.branches.values().cloned()).collect())
-    }
-
-    fn merge_branches(
-        &self, key: &GrainKey, epoch: u64, snap: Option<(&SnapshotRecord, u64)>,
-        merged: &[BranchRecord],
-    ) -> Stored<()> {
-        let mut rows = self.lock()?;
-        let Some(row) = rows.get_mut(key) else {
-            return match snap {
-                Some(_) => Err(stale(epoch, 0)),
-                None if merged.is_empty() => Ok(()),
-                None => Err(StorageError::BranchChanged),
-            };
-        };
-        if snap.is_some() && (epoch == 0 || epoch != row.epoch) {
-            return Err(stale(epoch, row.epoch));
-        }
-        if merged.iter().any(|b| row.branches.get(&b.branch_id) != Some(b)) {
-            return Err(StorageError::BranchChanged);
-        }
-        if let Some((snapshot, prune)) = snap {
-            row.save(epoch, snapshot, prune)?;
-        }
-        for b in merged {
-            row.branches.remove(&b.branch_id);
-            row.sealed.insert(b.branch_id);
-        }
-        Ok(())
-    }
-
-    fn has_state(&self, key: &GrainKey) -> Stored<bool> {
-        Ok(self.lock()?.get(key).is_some_and(|r| r.snapshot.is_some() || !r.journal.is_empty()))
-    }
-
-    fn purge_grain(&self, key: &GrainKey) -> Stored<bool> {
-        let mut rows = self.lock()?;
-        let Some(row) = rows.get_mut(key) else { return Ok(false) };
-        let epoch = next_epoch(row.epoch)?;
-        let mut sealed = std::mem::take(&mut row.sealed);
-        sealed.extend(row.branches.keys().copied());
-        *row = Row { epoch, purged_at: epoch, sealed, ..Row::default() };
-        Ok(true)
-    }
-
-    fn list_keys_by_type(&self, ty: &Atom, cursor: u64, limit: usize) -> Stored<ListKeysPage> {
-        let rows = self.lock()?;
-        let offset = usize::try_from(cursor).unwrap_or(usize::MAX);
-        let mut iter = rows.keys().filter(|k| &k.grain_type == ty).skip(offset).peekable();
-        let keys: Vec<_> = iter.by_ref().take(limit).cloned().collect();
-        let next_cursor = (!keys.is_empty() && iter.peek().is_some())
-            .then(|| cursor + keys.len() as u64);
-        Ok(ListKeysPage { keys, next_cursor })
-    }
 }
 ```
 
-There are two other places where checking and writing belong together.
-Cancelling a reminder records whether it existed in the same operation
-that removes it. Merging a branch checks the exact version the caller
-read before sealing its ID, so a late update can't recreate it.
+When the adapter returns `StorageError::StaleEpoch`, the grain caller receives
+`GrainError::StaleEpoch` carrying both the attempted and current epochs.
+Ordinary writes must match the current fence exactly, because only an ownership
+operation may advance it.
 
-## Race a handoff, then wake the counter
+## Refuse a newer schema and replace history atomically
 
-Add these tests at the end of the file. The first gives two threads
-different snapshots for the same successor epoch. The second registers
-the store with a live node and lets the grain host perform its own writes.
+During a rolling deploy, inspect the snapshot **and every retained turn
+start** before claiming a key for rewrite. A newer record anywhere in that
+history takes precedence over an older one.
 
 ```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{sync::{Arc, Barrier}, thread, time::Duration};
-    use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
-    use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
-    use dreamvm::grain::storage::{JournalTurnKind, SnapshotPayloadKind};
-
-    #[test]
-    fn only_one_handoff_commits() -> Stored<()> {
-        let store = TrailStore::default();
-        let key = GrainKey::from_static("trail", "ridge");
-        let old = store.fence_bump_and_load(&key, 1)?.epoch;
-        let new = old + 1;
-        let turn = |turn_seq| JournalRecord::TurnStart {
-            turn_seq, schema: 1, request_id: None, kind: JournalTurnKind::Call, payload: vec![1],
-        };
-        let end = JournalRecord::TurnCommit { turn_seq: 1, reply_bytes: vec![1] };
-        store.append_journal(&key, old, &[turn(1), end])?;
-        let start = Barrier::new(2);
-        let handoff = |byte: u8| {
-            let snap = SnapshotRecord {
-                epoch: new, last_turn_seq: 1, schema: 1,
-                payload_kind: SnapshotPayloadKind::OpaqueBytes,
-                bytes: vec![byte], dedup_entries: vec![],
-            };
-            start.wait();
-            store.fence_bump_and_snapshot_if_epoch(&key, old, new, 1, &snap)
-        };
-        let (a, b) = thread::scope(|s| {
-            let a = s.spawn(|| handoff(10));
-            let b = handoff(20);
-            (a.join().unwrap(), b)
-        });
-        let winner = match (a, b) {
-            (Ok(()), Err(e)) if e == stale(old, new) => 10,
-            (Err(e), Ok(())) if e == stale(old, new) => 20,
-            pair => panic!("unexpected handoff results: {pair:?}"),
-        };
-        assert_eq!(store.append_journal(&key, old, &[turn(2)]), Err(stale(old, new)));
-        let recovered = store.fence_bump_and_load(&key, new + 1)?;
-        assert_eq!(recovered.snapshot.unwrap().bytes, vec![winner]);
-        assert!(recovered.journal.is_empty());
-        Ok(())
+fn fence_bump_and_load_if_rewrite_needed(
+    &self, key: &GrainKey, target_schema: u32, min_next_epoch: u64,
+) -> Result<RewriteLoadOutcome, StorageError> {
+    let mut rows = self.lock()?;
+    let Some(row) = rows.get_mut(key) else {
+        return Ok(RewriteLoadOutcome::UpToDate);
+    };
+    let turns = row.journal.iter().filter_map(|record| match record {
+        JournalRecord::TurnStart { schema, .. } => Some(*schema),
+        _ => None,
+    });
+    let mut older = false;
+    let mut newest = target_schema;
+    for schema in row.snapshot.iter().map(|s| s.schema).chain(turns) {
+        older |= schema < target_schema;
+        newest = newest.max(schema);
     }
 
-    struct Trail;
-
-    impl GrainSpec for Trail {
-        const GRAIN_TYPE: &'static str = "trail";
-        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
-        type Key = String;
-        type State = u64;
-        type Call = ();
-        type Reply = u64;
-        type Cast = ();
-
-        fn initial_state(_: &String) -> u64 { 0 }
-
-        async fn handle_call(_: (), ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
-            Ok(ctx.update(|count| {
-                *count = count.saturating_add(1);
-                *count
-            }))
-        }
-    }
-
-    #[test]
-    fn another_worker_counts_the_next_hiker() -> Result<(), Box<dyn std::error::Error>> {
-        let vm = Vm::start_blocking(VmConfig::new())?;
-        let node = vm.node();
-        let store = Arc::new(TrailStore::default());
-        node.register_grain::<Trail>(store.clone())?;
-        let trail = node.grain::<Trail>("ridge");
-        let limit = Duration::from_secs(5);
-
-        assert_eq!(trail.call_blocking((), limit)?, 1);
-        let first = store.current_epoch(trail.key())?;
-        node.grain_host().passivate_grain_blocking(trail.key(), limit)?;
-        assert_eq!(node.grain_info().active_grains, 0);
-        assert!(store.has_state(trail.key())?);
-
-        assert_eq!(trail.call_blocking((), limit)?, 2);
-        assert!(store.current_epoch(trail.key())? > first);
-        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-        Ok(())
+    if newest > target_schema {
+        Ok(RewriteLoadOutcome::NewerSchema { found_schema: newest })
+    } else if older {
+        Ok(RewriteLoadOutcome::FencedForRewrite(row.bump(min_next_epoch)?))
+    } else {
+        Ok(RewriteLoadOutcome::UpToDate)
     }
 }
 ```
 
-Run `cargo test`. At the point where the node has zero active grains, the
-store still holds the first crossing. The same address answers with two
-because a new worker loaded that crossing under a higher epoch.
+When the host supplies the rewritten records, check the fence again. Validate
+the entire replacement before changing either field. Passing `None` keeps
+the existing snapshot and still replaces the entire journal.
 
-To take this test to disk, register an `FsWalGrainStore` opened on a
-temporary directory. Stop the VM, drop every handle to the store, then open
-that directory in a second VM before making the second call. That exercises
-restart durability as well as passivation. A database adapter needs the same
-atomic operations around its rows and a persistent `StoreId::Shared` for
-all nodes that see those records. The [grain storage reference](../../reference/rust-sdk/grains.md)
-describes the contract for those backends.
+```rust
+fn replace_snapshot_and_journal(
+    &self, key: &GrainKey, epoch: u64, snapshot: Option<&SnapshotRecord>,
+    journal: &[JournalRecord],
+) -> Result<(), StorageError> {
+    let mut rows = self.lock()?;
+    let row = rows.get_mut(key);
+    let current = row.as_ref().map_or(0, |r| r.epoch);
+    let Some(row) = row.filter(|r| epoch > 0 && epoch == r.epoch) else {
+        return Err(StaleEpoch { attempted_epoch: epoch, current_epoch: current }.into());
+    };
+    let saved_seq = row.snapshot.as_ref().map(|s| s.last_turn_seq);
+    if let Some(s) = snapshot
+        && (s.epoch != epoch || saved_seq.is_some_and(|seq| seq > s.last_turn_seq))
+    {
+        return Err(StorageError::CorruptData("invalid replacement snapshot".into()));
+    }
+
+    let base = snapshot.map(|s| s.last_turn_seq).or(saved_seq);
+    let mut tail = base.map(|seq| (seq, u32::MAX));
+    for record in journal {
+        if let JournalRecord::EffectCompletion { effect_idx, .. } = record
+            && *effect_idx >= u32::MAX - 1
+        {
+            return Err(StorageError::CorruptData("reserved journal position".into()));
+        }
+        let (seq, step) = (record.turn_seq(), record.step_order());
+        if let Some((last_seq, last_step)) = tail && (seq, step) <= (last_seq, last_step) {
+            return Err(StorageError::NonMonotonicJournal {
+                last_seq, last_step, attempted_seq: seq, attempted_step: step,
+            });
+        }
+        tail = Some((seq, step));
+    }
+
+    if let Some(s) = snapshot {
+        row.snapshot = Some(s.clone());
+    }
+    row.journal = journal.to_vec();
+    Ok(())
+}
+```
+
+In a database, commit those last two assignments in the same transaction.
+If the process crashes midway through a rewrite, the next reader must see
+one complete version of the history.
+
+## Page through keys and purge their state
+
+Start enumeration at zero and pass each returned cursor back to the same
+adapter. This sorted map includes fence-only and branch-only rows. A zero
+limit or an offset beyond the last key returns an empty final page.
+
+```rust
+fn list_keys_by_type(
+    &self, grain_type: &Atom, cursor: u64, limit: usize,
+) -> Result<ListKeysPage, StorageError> {
+    let rows = self.lock()?;
+    let offset = usize::try_from(cursor).unwrap_or(usize::MAX);
+    let mut remaining = rows.keys()
+        .filter(|key| &key.grain_type == grain_type)
+        .skip(offset)
+        .peekable();
+    let keys: Vec<_> = remaining.by_ref().take(limit).cloned().collect();
+    let next_cursor = if !keys.is_empty() && remaining.peek().is_some() {
+        cursor.checked_add(keys.len() as u64)
+    } else {
+        None
+    };
+    Ok(ListKeysPage { keys, next_cursor })
+}
+```
+
+Pause key creation for a complete traversal with offset cursors. Inserting a
+key earlier in sort order between pages can cause a repeat or a missed key.
+
+```rust
+fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
+    let mut rows = self.lock()?;
+    let Some(row) = rows.get_mut(key) else { return Ok(false) };
+    let next = row.epoch.checked_add(1)
+        .ok_or_else(|| StorageError::CorruptData("epoch exhausted".into()))?;
+    let mut sealed = std::mem::take(&mut row.sealed);
+    sealed.extend(row.branches.keys().copied());
+    *row = Row {
+        epoch: next,
+        purged_at: next,
+        sealed,
+        ..Row::default()
+    };
+    Ok(true)
+}
+```
+
+Purging twice leaves the payload empty both times. The tombstone still
+counts as a stored key, so another purge returns `true` and advances its
+fence again. In `put_branch`, reject a sealed ID or an origin epoch below
+`purged_at` so a late branch write cannot resurrect deleted state.
+
+## Register the store and verify passivation
+
+Test your finished adapter with a grain that changes state on every call.
+This counter journals each increment. Passivation stops its worker, so
+the next increment has to recover the previous total.
+
+```rust
+use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
+
+struct Counter;
+
+impl GrainSpec for Counter {
+    const GRAIN_TYPE: &'static str = "stored_counter";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+    type Key = String;
+    type State = u64;
+    type Call = ();
+    type Reply = u64;
+    type Cast = ();
+
+    fn initial_state(_: &String) -> u64 { 0 }
+
+    async fn handle_call(_: (), ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+        Ok(ctx.update(|value| {
+            *value += 1;
+            *value
+        }))
+    }
+}
+```
+
+Run this test against a fresh instance of your adapter. For a database-backed
+implementation, open a fresh test database when constructing the store.
+
+```rust
+use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
+use std::{sync::Arc, time::Duration};
+
+#[test]
+fn custom_store_recovers() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store {
+        id: dreamvm::grain::storage::StoreId::process_local(),
+        rows: Mutex::default(),
+    };
+    verify_store(Arc::new(store))
+}
+
+fn verify_store(store: Arc<dyn GrainStorageAdapter>) -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node();
+    node.register_grain::<Counter>(store.clone())?;
+    let counter = node.grain::<Counter>("ridge");
+    let limit = Duration::from_secs(5);
+
+    assert_eq!(counter.call_blocking((), limit)?, 1);
+    let epoch = store.current_epoch(counter.key())?;
+    node.grain_host().passivate_grain_blocking(counter.key(), limit)?;
+    assert_eq!(node.grain_info().active_grains, 0);
+    assert!(store.has_state(counter.key())?);
+
+    assert_eq!(counter.call_blocking((), limit)?, 2);
+    assert!(store.current_epoch(counter.key())? > epoch);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+The second call returns two under a higher epoch. To test restart durability
+as well, close the VM and store, reopen the same database in a new VM, and
+repeat the call. The [grain storage reference](../../reference/rust-sdk/grains.md)
+covers the remaining adapter methods.

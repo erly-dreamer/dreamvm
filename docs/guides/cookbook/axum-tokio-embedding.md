@@ -1,36 +1,44 @@
-# Call a DREAM service from Axum
+# Call a DREAM actor from Axum
 
-Suppose your HTTP server sells tickets. Let one DREAM process own the price,
-and give every Axum handler a reference to it. In Erlang or Elixir you'd
-send a `gen_server` call to its PID (process ID). Here the Rust request type
-also tells the caller what reply to expect.
+Use these recipes when a Tokio HTTP server needs a reply from a DREAM actor.
+Share one actor across handlers, give requests a deadline, and finish admitted calls during shutdown.
 
-Start with `cargo new ticket-desk`, then set the dependencies table in
-`ticket-desk/Cargo.toml` to the following.
+- [Share a node and actor in Axum state](#share-a-node-and-actor-in-axum-state)
+- [Map actor call failures to HTTP responses](#map-actor-call-failures-to-http-responses)
+- [Cap concurrent calls with a semaphore](#cap-concurrent-calls-with-a-semaphore)
+- [Drain actor calls on HTTP shutdown](#drain-actor-calls-on-http-shutdown)
 
-```toml
-[dependencies]
-dreamvm = "0.1"
-axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
-```
+## Share a node and actor in Axum state
 
-Put this in `src/main.rs`. The process holds the price in cents. Its callers
-get a `PriceDesk`, a small application type that exposes just the quote
-operation. Cloning it gives another handler access to the same process.
+Start the service once and put its handle in `axum::extract::State`. Cloning
+the handle gives each handler the same destination, much like sharing a PID
+(process ID) in Erlang or Elixir. Use `dreamvm = "0.1"`, `axum = "0.8"` and
+Tokio 1 with the `macros`, `rt-multi-thread`, `net`, `signal` and `sync` features.
 
 ```rust
-use std::{sync::Arc, time::Duration};
-
-use axum::{
-    Router,
-    extract::State,
-    http::StatusCode,
-    routing::{get, post},
-};
+use axum::{Router, extract::State, routing::get};
 use dreamvm::prelude::*;
-use tokio::{net::TcpListener, sync::Semaphore};
 
+#[derive(Clone)]
+struct App {
+    node: Node,
+    prices: ProcessHandle,
+}
+
+async fn node_name(State(app): State<App>) -> String {
+    app.node.name().to_string()
+}
+
+fn node_routes(app: App) -> Router {
+    Router::new().route("/node", get(node_name)).with_state(app)
+}
+```
+
+For a price service, this is the request and its receiver. Start it with
+`node.spawn_service(ServiceSpec::typed(|| Prices)).await?` and use the
+returned handle as `App::prices`. Keep the owning `Vm` in the server startup code.
+
+```rust
 #[derive(Encode, Decode, Request)]
 #[term(tuple)]
 #[reply(u64)]
@@ -38,9 +46,7 @@ struct Quote {
     tickets: u32,
 }
 
-struct Prices {
-    cents_each: u64,
-}
+struct Prices;
 
 impl TypedGenServer for Prices {
     type Calls = Quote;
@@ -50,97 +56,134 @@ impl TypedGenServer for Prices {
 
 impl HandleCall<Quote> for Prices {
     fn handle_call(&mut self, req: Quote, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
-        TypedCallReply::Reply(u64::from(req.tickets) * self.cents_each)
+        TypedCallReply::Reply(u64::from(req.tickets) * 14)
+    }
+}
+```
+
+## Map actor call failures to HTTP responses
+
+Give an HTTP client a 504 when its upstream actor misses the reply deadline.
+Use 503 when the actor or VM is unavailable, and keep unexpected errors visible as 500s.
+
+```rust
+use axum::http::StatusCode;
+use std::time::Duration;
+
+fn http_error(err: CallError) -> StatusCode {
+    match err {
+        CallError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        CallError::ServerDown(_) | CallError::VmStopped | CallError::WorkerUnavailable(_) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
-#[derive(Clone)]
-struct PriceDesk(ProcessHandle);
+async fn quote(prices: &ProcessHandle, tickets: u32) -> Result<String, StatusCode> {
+    let cents = prices.call(Quote { tickets }, Duration::from_millis(250))
+        .await.map_err(http_error)?;
+    Ok(format!("{cents}\n"))
+}
+```
 
-impl PriceDesk {
-    async fn quote(&self, tickets: u32) -> Result<u64, CallError> {
-        self.0.call(Quote { tickets }, Duration::from_millis(250)).await
-    }
+A 504 tells the client when you stopped waiting. The actor can still complete
+the request, which matters if you adapt a read-only quote into a purchase.
+
+## Cap concurrent calls with a semaphore
+
+Use a shared permit pool when a burst of connections could leave too many
+handlers waiting for replies. Attach it to the quote route and keep each
+permit alive across the call.
+
+```rust
+use axum::{Extension, routing::post};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+const QUOTE_LIMIT: u32 = 32;
+
+fn quote_routes(app: App, slots: Arc<Semaphore>) -> Router {
+    Router::new()
+        .route("/quote", post(limited_quote))
+        .layer(Extension(slots))
+        .with_state(app)
 }
 
-#[derive(Clone)]
-struct App {
-    node: Node,
-    desk: PriceDesk,
-    callers: Arc<Semaphore>,
+async fn limited_quote(
+    State(app): State<App>,
+    Extension(slots): Extension<Arc<Semaphore>>,
+    body: String,
+) -> Result<String, StatusCode> {
+    let tickets = body.trim().parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let _permit = slots.try_acquire().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    quote(&app.prices, tickets).await
 }
+```
 
-async fn quote(State(app): State<App>, body: String) -> Result<String, StatusCode> {
-    let count = body.trim().parse().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let _slot = app.callers.try_acquire().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    match app.desk.quote(count).await {
-        Ok(cents) => Ok(format!("{cents}\n")),
-        Err(
-            CallError::Timeout
-            | CallError::ServerDown(_)
-            | CallError::VmStopped
-            | CallError::WorkerUnavailable(_),
-        ) => Err(StatusCode::SERVICE_UNAVAILABLE),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
+With 32 outstanding calls, the next valid quote gets a 503 before it sends
+anything. The permit comes back on reply, timeout, or handler cancellation.
+For a limit on work held by the receiver, [bound the grain queue](backpressure-and-bounded-work.md#reject-excess-grain-calls).
 
-async fn node_name(State(app): State<App>) -> String {
-    app.node.name().to_string()
-}
+## Drain actor calls on HTTP shutdown
 
-async fn serve(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
-    let prices = node.spawn_service(ServiceSpec::typed(|| Prices { cents_each: 14 })).await?;
-    let router = Router::new()
-        .route("/quote", post(quote))
-        .route("/node", get(node_name))
-        .with_state(App {
-            node: node.clone(),
-            desk: PriceDesk(prices),
-            callers: Arc::new(Semaphore::new(32)),
-        });
-    let listener = TcpListener::bind("127.0.0.1:3000").await?;
+Use Axum's `with_graceful_shutdown` hook when the HTTP server owns the VM.
+On Ctrl-C, request the whole permit pool. Calls already holding a permit
+can finish against the live VM while new quote requests receive a 503.
+
+```rust
+use tokio::net::TcpListener;
+
+async fn serve(
+    listener: TcpListener,
+    vm: Vm,
+    prices: ProcessHandle,
+) -> std::io::Result<()> {
+    let app = App { node: vm.node().clone(), prices };
+    let slots = Arc::new(Semaphore::new(QUOTE_LIMIT as usize));
+    let router = node_routes(app.clone()).merge(quote_routes(app, slots.clone()));
+
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             if let Err(err) = tokio::signal::ctrl_c().await {
-                eprintln!("could not listen for Ctrl-C: {err}");
+                eprintln!("shutdown signal unavailable: {err}");
+            }
+            // Queuing for every permit gives outstanding calls time to finish.
+            let _all = slots.acquire_many(QUOTE_LIMIT).await;
+            slots.close();
+            match vm.stop().await {
+                Ok(ShutdownOutcome::Drained) => {}
+                Ok(other) => eprintln!("VM shutdown ended with {other:?}"),
+                Err(err) => eprintln!("VM shutdown failed: {err}"),
             }
         })
-        .await?;
-    Ok(())
+        .await
 }
+```
 
+Every route that calls this actor must use the same pool for the drain to
+cover it. Once the hook returns, Axum stops accepting connections and lets
+the remaining HTTP responses finish.
+
+To run the price endpoint, put the Rust snippets in `src/main.rs` with this
+entry point. Start it with `cargo run`, then send
+`curl -d 3 http://127.0.0.1:3000/quote` for a 42-cent quote.
+
+```rust
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:3000").await?;
     let vm = Vm::start(VmConfig::new()).await?;
-    let http = serve(vm.node()).await;
-    let stopped = vm.stop().await?;
-    if stopped != ShutdownOutcome::Drained {
-        return Err(format!("VM shutdown ended with {stopped:?}").into());
-    }
-    http
+    let prices = vm.node()
+        .spawn_service(ServiceSpec::typed(|| Prices))
+        .await?;
+
+    eprintln!(
+        "Serving {} on http://{}",
+        vm.node().name(),
+        listener.local_addr()?,
+    );
+    serve(listener, vm, prices).await?;
+    Ok(())
 }
 ```
-
-Run `cargo run` from the crate directory. In another terminal, ask for
-three tickets.
-
-```console
-$ curl -sS -d 3 http://127.0.0.1:3000/quote
-42
-```
-
-That price came back through the actor's mailbox. While the handler awaited
-the reply, Tokio could serve another connection. Try `GET /node` to see the
-name of the node that all those handlers share.
-
-Up to 32 HTTP handlers can wait for a quote at once. When all the permits
-are taken, the next request gets a 503 before it sends a message. A caller that
-waits 250 ms can also get a 503, even if the actor later finishes its quote.
-That distinction matters if you turn a price lookup into a purchase. The
-[bounded work recipe](backpressure-and-bounded-work.md) shows how to cap work
-at the receiver.
-
-Press Ctrl-C in the server terminal. Axum stops accepting connections and
-lets active requests finish. Only then does the owner stop the VM, so a
-handler already waiting for its quote can still receive it.

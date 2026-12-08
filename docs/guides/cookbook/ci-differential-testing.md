@@ -1,138 +1,307 @@
-# Compare with OTP and bring a failing schedule home
+# Test against OTP and replay CI failures
 
-A lease lets one worker publish a report. You can ask stock Erlang/OTP what a
-late writer should see, then ask DREAM to try different orders of delivery
-when two workers compete. The first check compares return values. The second
-can leave you a file that replays the moment both workers thought they owned
-the report.
+Use an OTP differential test when you need to check a return value against stock Erlang.
+Use a seeded simulation when the failure depends on timing or faults and you need to replay it locally.
 
-Use the [job lease project](../../../examples/12-deterministic-sim-and-chaos/README.md)
-as the layout for your application repository. The paths below start in
-the directory containing its `dreamvm.toml`, Erlang modules in `src/`, and
-Rust test crate in `rust/`. For a different project, choose its own module
-and zero-argument scenario entry.
+- [Pin the CI toolchain](#pin-the-ci-toolchain)
+- [Compare Erlang and Elixir functions with OTP](#compare-erlang-and-elixir-functions-with-otp)
+- [Sweep fault schedules and upload the first failure](#sweep-fault-schedules-and-upload-the-first-failure)
+- [Replay a counterexample before and after a fix](#replay-a-counterexample-before-and-after-a-fix)
 
-## Compare the same bytecode on both runtimes
+## Pin the CI toolchain
 
-Commit these tool pins in your project's `mise.toml`. OTP supplies the
-reference runtime and compiler, rebar3 builds the Erlang project for the
-simulator, and the Elixir build matches the same OTP major version.
+Start a GitHub Actions job with the same OTP compiler, Elixir, Gleam and
+Rust on every run. This example assumes a Rust crate at the repository root,
+test modules in `fixtures/`, and an Ubuntu runner with Rustup and the
+[matching DREAM CLI](../install.md) on its path.
 
-```toml
-[tools]
-erlang = "29.1.2"
-elixir = "1.20.5-otp-29"
-rebar = "3.25.1"
-rust = "1.100.0"
+```yaml
+name: BEAM checks
+on: [push, workflow_dispatch]
+jobs:
+  check:
+    runs-on: [self-hosted, linux, dreamvm-0.1]
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.1.2"
+          elixir-version: "1.20.5"
+          gleam-version: "1.19.2"
+          version-type: strict
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build BEAM fixtures
+        run: |
+          mkdir -p fixtures/ebin
+          erlc -o fixtures/ebin fixtures/*.erl
+          elixirc -o fixtures/ebin fixtures/*.ex
+      - run: cargo test --locked --test lease_oracle
 ```
 
-Add the test harness to `rust/Cargo.toml` and commit the resulting
-`rust/Cargo.lock` so CI uses the dependency versions you tested.
+Save the workflow in `.github/workflows/beam.yml`. Add
+`dreamvm-test = "0.1"` under `[dev-dependencies]` and commit `Cargo.lock`.
+The oracle needs stock OTP's `erl` on the test process's path.
 
-```toml
-[dev-dependencies]
-dreamvm-test = "0.1"
+## Compare Erlang and Elixir functions with OTP
+
+Check a writer's grant before accepting a value. These modules express the
+same rule in either language. Each keeps the latest grant alongside the
+value, so a client can see which grant it needs after a stale write.
+
+<table>
+<tr><th>Erlang: <code>fixtures/lease_gate.erl</code></th><th>Elixir: <code>fixtures/lease_gate.ex</code></th></tr>
+<tr><td valign="top">
+
+```erlang
+-module(lease_gate).
+-export([new/1, take/1, commit/3]).
+
+new(Value) ->
+    {0, Value}.
+
+take({Epoch, Value}) ->
+    {Epoch + 1, Value}.
+
+commit(Submitted, Value, {Current, _Old})
+  when Submitted =:= Current ->
+    {ok, {Current, Value}};
+commit(Submitted, _Value, {Current, Old}) ->
+    {{error, {stale_epoch, Submitted, Current}},
+     {Current, Old}}.
 ```
 
-Save this as `rust/tests/lease_oracle.rs`. The test attribute supplies a
-fresh DREAM test VM with the OTP libraries on its code path. The oracle
-itself is an independent stock Erlang process. Both receive the bytes
-compiled from the same file your application uses.
+</td><td valign="top">
+
+```elixir
+defmodule LeaseGate do
+  def new(value), do: {0, value}
+
+  def take({epoch, value}) do
+    {epoch + 1, value}
+  end
+
+  def commit(epoch, value, {epoch, _old}) do
+    {:ok, {epoch, value}}
+  end
+
+  def commit(submitted, _value, {current, old}) do
+    {{:error, {:stale_epoch, submitted, current}},
+     {current, old}}
+  end
+end
+```
+
+</td></tr>
+</table>
+
+Build the fixtures with the workflow commands, then put this test in
+`tests/lease_oracle.rs`. `OtpOracle` can compile Erlang source directly,
+whereas Elixir modules are loaded from the `.beam` bytes that `elixirc` wrote
+(keeping the `Elixir.` prefix in the module name). Use
+`#[dreamvm_test::test(elixir)]` whenever your test loads Elixir modules that
+call Elixir's standard library, or `#[dreamvm_test::test(otp)]` for
+Erlang-only suites.
 
 ```rust
 use dreamvm_test::{Atom, OtpOracle, OwnedTerm, TestVmError, Vm};
 
-#[dreamvm_test::test(otp)]
-fn late_writer_sees_the_current_epoch(vm: &mut Vm) -> Result<(), TestVmError> {
-    let lease = OtpOracle::compile_erl_fixture(include_str!("../../src/job_lease_fenced.erl"))?;
-    vm.load_beam(&lease.bytes)?;
-    let module = "job_lease_fenced";
-    let mut state = vm.assert_matches_otp(module, "new", &[OwnedTerm::from_i64(60)])?;
-    for (name, time) in [("west", 0), ("east", 61)] {
-        let args = [OwnedTerm::from_atom(Atom::known(name)), OwnedTerm::from_i64(time), state];
-        let grant = vm.assert_matches_otp(module, "acquire", &args)?;
-        let (_, updated): ((Atom, i64), OwnedTerm) = grant.decode()?;
-        state = updated;
-    }
+#[dreamvm_test::test(elixir)]
+fn stale_writer_keeps_the_old_value(vm: &mut Vm) -> Result<(), TestVmError> {
+    let erl = OtpOracle::compile_erl_fixture(include_str!("../fixtures/lease_gate.erl"))?;
+    vm.load_beam(&erl.bytes)?;
+    vm.load_beam(include_bytes!("../fixtures/ebin/Elixir.LeaseGate.beam"))?;
 
-    let late = [OwnedTerm::from_atom(Atom::known("west")), OwnedTerm::from_i64(1), state];
-    let result = vm.assert_matches_otp(module, "commit", &late)?;
-    let ((error, (reason, submitted, current)), _state): ((Atom, (Atom, i64, i64)), OwnedTerm) =
-        result.decode()?;
-    assert_eq!((error.as_str(), reason.as_str()), ("error", "stale_epoch"));
-    assert_eq!((submitted, current), (1, 2));
+    for module in ["lease_gate", "Elixir.LeaseGate"] {
+        let n = OwnedTerm::from_i64;
+        let initial = vm.assert_matches_otp(module, "new", &[n(14)])?;
+        let taken = vm.assert_matches_otp(module, "take", &[initial])?;
+        let result = vm.assert_matches_otp(module, "commit", &[n(0), n(99), taken])?;
+        let ((error, (reason, sent, current)), state): ((Atom, (Atom, i64, i64)), (i64, i64)) =
+            result.decode()?;
+        assert_eq!((error.as_str(), reason.as_str()), ("error", "stale_epoch"));
+        assert_eq!((sent, current, state), (0, 1, (1, 14)));
+    }
     Ok(())
 }
 ```
 
-Run `mise install` and then
-`mise exec -- cargo test --manifest-path rust/Cargo.toml --test lease_oracle`.
-The west worker held grant 1 until its lease expired. By the time it tries
-to commit, the east worker holds grant 2, so the reply contains
-`{error,{stale_epoch,1,2}}` along with the unchanged lease. If the two
-runtimes disagree anywhere in the returned term, the harness reports the
-difference before the Rust assertion runs. For a test that expects an
-exception, see [Test from Rust and BEAM](../testing-and-sim/01-testing-rust-and-beam.md).
+Run `cargo test --locked --test lease_oracle`. Each assertion calls the same
+compiled module on DREAM and stock OTP. Even if both runtimes agree, the
+last assertion will catch a stale writer that changed the value to 99.
 
-## Keep the first failing schedule
+## Sweep fault schedules and upload the first failure
 
-This GitHub Actions workflow uses a Linux runner labeled `dreamvm-0.1`
-with the matching [DREAM CLI installed](../install.md) and available on
-`PATH`. Use a fresh checkout for each job. Put the workflow in
-`.github/workflows/lease.yml` at the root of your application repository.
+Give the simulator a zero-argument entry that checks what happens when two
+clients retry with the same grant. First, the writer consults a filesystem
+fault hook and reports a full disk. After the fault clears, either client
+can win, but exactly one write must succeed.
+
+<table>
+<tr><th>Erlang: <code>fixtures/write_probe.erl</code></th><th>Elixir: <code>fixtures/write_probe.ex</code></th></tr>
+<tr><td valign="top">
+
+```erlang
+-module(write_probe).
+-export([run/0]).
+
+run() ->
+    Path = <<"/reports/daily">>,
+    State = lease_gate:take(lease_gate:new(14)),
+    Writer = spawn(fun() -> serve(Path, State) end),
+    ok = dreamvm_sim:inject_fs_fault(node(), Path, enospc),
+    Writer ! {self(), 42},
+    receive {error, enospc} -> ok end,
+    ok = dreamvm_sim:clear_fs_faults(),
+    Caller = self(),
+    spawn(fun() -> Writer ! {Caller, 42} end),
+    spawn(fun() -> Writer ! {Caller, 99} end),
+    A = receive ReplyA -> ReplyA end,
+    B = receive ReplyB -> ReplyB end,
+    Writer ! stop,
+    case {A, B} of
+        {ok, stale} -> ok;
+        {stale, ok} -> ok;
+        Other -> {error, {expected_one_commit, Other}}
+    end.
+
+serve(Path, State) ->
+    receive
+        {From, Value} ->
+            case dreamvm_sim:check_fs_fault(Path) of
+                ok ->
+                    case lease_gate:commit(1, Value, State) of
+                        {ok, Saved} ->
+                            From ! ok,
+                            serve(Path, lease_gate:take(Saved));
+                        {{error, _}, _} ->
+                            From ! stale, serve(Path, State)
+                    end;
+                Error -> From ! Error, serve(Path, State)
+            end;
+        stop -> ok
+    end.
+```
+
+</td><td valign="top">
+
+```elixir
+defmodule WriteProbe do
+  @compile {:no_warn_undefined, :dreamvm_sim}
+  def run do
+    path = "/reports/daily"
+    state = LeaseGate.take(LeaseGate.new(14))
+    writer = spawn(fn -> serve(path, state) end)
+    :ok = :dreamvm_sim.inject_fs_fault(node(), path, :enospc)
+    send(writer, {self(), 42})
+    receive do: ({:error, :enospc} -> :ok)
+    :ok = :dreamvm_sim.clear_fs_faults()
+    caller = self()
+    spawn(fn -> send(writer, {caller, 42}) end)
+    spawn(fn -> send(writer, {caller, 99}) end)
+    a = receive do: (reply -> reply)
+    b = receive do: (reply -> reply)
+    send(writer, :stop)
+
+    case {a, b} do
+      {:ok, :stale} -> :ok
+      {:stale, :ok} -> :ok
+      other -> {:error, {:expected_one_commit, other}}
+    end
+  end
+
+  defp serve(path, state) do
+    receive do
+      {from, value} ->
+        result = with :ok <- :dreamvm_sim.check_fs_fault(path),
+                      do: LeaseGate.commit(1, value, state)
+        case result do
+          {:ok, saved} ->
+            send(from, :ok)
+            serve(path, LeaseGate.take(saved))
+          {{:error, _}, _} ->
+            send(from, :stale)
+            serve(path, state)
+          error ->
+            send(from, error)
+            serve(path, state)
+        end
+      :stop -> :ok
+    end
+  end
+end
+```
+
+</td></tr>
+</table>
+
+Append these steps to the same job. The loop gives each entry 100 consecutive
+seeds. A failing entry stops the step and leaves its shrunk case for upload.
 
 ```yaml
-name: Lease checks
-on: [push, workflow_dispatch]
-
-jobs:
-  lease:
-    runs-on: [self-hosted, linux, dreamvm-0.1]
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
-      - name: Compare with stock OTP
-        run: mise exec -- cargo test --locked --manifest-path rust/Cargo.toml --test lease_oracle
-      - name: Exercise the lease across schedules
+      - name: Sweep simulated writes
         id: sweep
         run: |
           mkdir -p failures
-          mise exec -- dreamvm test --sim --module lease_sim_suite --function run_fenced_cluster \
-            --nodes 3 --schedulers 2 --seed 0x51A02026 --seeds 100 --chaos net,vfs \
-            --max-turns 50000 --out-reproducer failures/lease.sim.cbor
-      - name: Keep the counterexample
+          for entry in write_probe Elixir.WriteProbe; do
+            dreamvm test --sim --pa fixtures/ebin \
+              --module "$entry" --function run \
+              --nodes 1 --schedulers 2 \
+              --seed 0x51A02026 --seeds 100 --max-turns 50000 \
+              --out-reproducer "failures/$entry.sim.cbor" || exit 1
+          done
+      - name: Save failing schedule
         if: failure() && steps.sweep.outcome == 'failure' && hashFiles('failures/*.sim.cbor') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: lease-${{ github.sha }}
+          name: schedule-${{ github.sha }}
           path: failures/*.sim.cbor
-          if-no-files-found: error
 ```
 
-The simulator starts at the given seed and tries consecutive seeds. It
-varies network and virtual filesystem faults, stopping at the first failing
-seed to shrink and save it. A scenario failure keeps the job red after
-upload. A build or toolchain error can fail the job before there is a
-schedule to save.
+A toolchain or setup error can fail the job before it produces an artifact.
+Pass `--chaos net,vfs` on multi-node (`--nodes 2` or higher) sweeps when you
+also want random network partitions and `/sim/data` disk faults injected; for a
+scenario where a network partition changes who can write, use the
+[three-node job lease example](../../../examples/12-deterministic-sim-and-chaos/README.md).
 
-## Replay the CI artifact
+## Replay a counterexample before and after a fix
 
-Download the artifact from the failed run, extract `lease.sim.cbor` into
-the project directory, and check out the revision named on the artifact.
-Use the same CLI and tool pins as CI. The file carries the schedule and
-faults, while the project supplies the bytecode.
+Download and extract the artifact from the failed run, then check out the
+revision in its name with the same CLI and toolchain. The artifact records the
+entry point, schedule, faults, and trace digest, while your checkout supplies
+the compiled bytecode.
 
-```sh
-mise exec -- dreamvm test --sim --replay lease.sim.cbor --json
+Save this as `verify-replay.sh`. With Bash and `jq` installed, run
+`bash verify-replay.sh reproduced write_probe.sim.cbor` from the crate root,
+using the actual extracted filename.
+
+```bash
+set -eu
+expected=${1:?use reproduced or resolved}
+artifact=${2:?supply the extracted .sim.cbor path}
+
+mkdir -p fixtures/ebin
+erlc -o fixtures/ebin fixtures/*.erl
+elixirc -o fixtures/ebin fixtures/*.ex
+status=0
+result=$(dreamvm test --sim --pa fixtures/ebin --replay "$artifact" --json) || status=$?
+printf '%s\n' "$result"
+
+case "$expected" in
+  reproduced)
+    test "$status" -eq 1
+    jq -e '.outcome == "reproduced" and .bit_identical_digest == true' <<<"$result" ;;
+  resolved)
+    test "$status" -eq 0
+    jq -e '.outcome == "resolved"' <<<"$result" ;;
+  *) exit 2 ;;
+esac
 ```
 
-On the failing revision, look for `"outcome":"reproduced"` and
-`"bit_identical_digest":true`. Exit status 1 here means you can observe the
-original failure locally. After fixing the code, replay the same artifact
-and look for `"outcome":"resolved"` with status 0.
-
-To practice before you have a regression, change just the workflow's entry
-to `run_buggy_cluster` on a practice branch. You can follow the two grants
-through the [unfenced and fenced lease runs](../testing-and-sim/03-chaos-and-shrinking.md).
+A matching digest confirms that both replay runs followed the recorded trace.
+Once you fix the bug, re-run the script with `resolved` and the same artifact;
+when both replays pass, run the wider seed sweep to check schedules beyond that
+one failure.
