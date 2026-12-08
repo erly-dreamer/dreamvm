@@ -112,11 +112,9 @@ For a quick tour of every capability with runnable excerpts, start at the
   boot snapshots, and tree-shaking.
 - [Distributed clusters](distributed-clusters.md): node names, cookies, EPMD,
   `NamedVm`, `VmCluster`, `pg`, `global`, and Mnesia.
-- [Observability](observability.md): logging, `FlightRing`, `dreamvm top`,
-  `dreamvm inspect crashdump`, `#[derive(Inspect)]`, and health probes.
-- [Debugging across BEAM and Rust](debugging.md): preserved tail-call crash
-  history, unified multi-language stacktraces, per-process breakpoints,
-  time-travel replay (`dreamvm debug`), and live agent triage (`dreamvm mcp`).
+- Use [Observability and debugging](observability-and-debugging/README.md) to
+  inspect a running node, find where a request spends its time, or replay a
+  worker failure from a saved incident.
 - [Performance and scheduling](performance.md): adaptive BIF reductions,
   process-home trade-offs, message batching, and release benchmarking.
 

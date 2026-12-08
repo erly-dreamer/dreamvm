@@ -1,0 +1,134 @@
+# Metrics, logging, and top
+
+When requests start to queue, it helps to see the process that owns the work.
+On a running DREAM node, a Rust service has a process identifier (pid) and a
+mailbox just like an Erlang or Elixir server. You can find it with the same
+command and ask it how far it's got.
+
+## Find the worker
+
+If you have a distributed node, run this from a terminal on its host. Replace
+the node name and use the owner-only cookie file that matches the node.
+The cookie authenticates the connection over Erlang distribution.
+
+```sh
+dreamvm top --node ops_demo@127.0.0.1 --cookie-file "$HOME/.erlang.cookie" \
+  --sort mailbox --limit 10
+```
+
+Read down the `MBOX` column to find the process with the most unread messages.
+Run the command again during a burst. If the same pid's queue keeps growing,
+you've found a consumer that isn't keeping up. `EXEC_US` shows how much time
+that process has accumulated on a scheduler, so the change between samples
+helps you tell whether it's getting time to work.
+
+Add `--native` to see just the Rust processes, or sort by `memory` to rank
+processes by VM storage plus attributed Rust heap bytes. For a service built
+around grains (workers addressed by a key, such as a session ID), add
+`--grains` to the live query. Look at active grains and passivations alongside
+the mailbox depths of the busiest grains.
+
+Bare `dreamvm top` starts its own short-lived VM. To try the tool without a
+server, the [token-vault example](../../../examples/13-single-binary-and-ops/README.md)
+can give you a snapshot. From the root of a DREAM checkout, run the example
+and open its file.
+
+```sh
+cd examples/13-single-binary-and-ops
+dreamvm run
+dreamvm top --dump live_sample.dump.cbor --native
+```
+
+The example issues three tokens and saves the process rows while the vault is
+still running. By the time you read the file, the example has exited, yet you
+can still see the vault's VM and Rust memory side by side.
+
+## Read the counter and redact the key
+
+The vault exposes the parts of its state an operator needs. In Rust, the
+`Inspect` derive describes how to render a struct as a BEAM map. The vault
+marks its signing key for redaction where it declares the field.
+
+```rust
+use dreamvm::prelude::*;
+
+#[derive(Inspect)]
+struct TokenVault {
+    #[inspect(redact)]
+    signing_key: String,
+    tokens_issued: u64,
+    last_tenant: Option<String>,
+}
+```
+
+For your own typed service, pass its constructor to
+`ServiceSpec::typed_inspectable` to enable that view. The example uses
+`ServiceSpec::typed` and supplies the same view through its
+`TypedGenServer::inspect` method. Both let the caller use ordinary BEAM
+inspection while the Rust service owns its key.
+
+From an Elixir shell on a node running the vault, you can look it up by
+its registered name and match the fields you're interested in.
+
+```elixir
+pid = Process.whereis(:token_vault)
+{:ok, %{tokens_issued: count, signing_key: :"$redacted"}} =
+  DreamVM.Native.inspect_state(pid)
+```
+
+Now `count` tells you how many tokens the service issued, and the marker
+confirms the key was redacted in this view. In an Erlang shell,
+`sys:get_state(whereis(token_vault))` returns the state map directly.
+For a dashboard, the [tagged inspection result](../../reference/rust-sdk/observability.md)
+also lets you distinguish a busy service from one that has exited. Redaction
+applies to the state projection, so keep secrets out of application logs too.
+
+## Match the signal to the question
+
+**Can this node take traffic?** Enable the daemon's HTTP listener with
+`--healthz-addr 127.0.0.1:9090` or set `health_bind` in the
+`[observability]` table of `dreamvm.toml`. Query both endpoints from the
+same host while the application boots.
+
+```sh
+curl -i http://127.0.0.1:9090/healthz
+curl -i http://127.0.0.1:9090/readyz
+```
+
+A 200 from `/healthz` means the daemon's listener answers. Readiness can
+still be 503 while applications start. Once boot completes, `/readyz`
+returns 200, and it returns to 503 when shutdown begins.
+
+**Which requests are slow?** In an application using the BEAM `telemetry`
+library, emit an event when a token request completes. With a duration
+already measured in microseconds, call
+`:telemetry.execute([:vault, :issue, :stop], %{duration_us: elapsed_us}, %{})`
+in Elixir. Attach your application's metrics handler to that event to build a
+latency distribution. DREAM leaves export to the handler. For host pressure
+on Linux, start OTP's operating-system monitor with
+`application:ensure_all_started(os_mon)` in Erlang, then read
+`memsup:get_system_memory_data()` for host memory or `cpu_sup:avg1()` for the
+one-minute load average (divide by 256 to compare it with Unix `top`).
+
+**Are Rust handles accumulating?** Call `dreamvm_native:resource_info()` in
+Erlang or `DreamVM.Native.resource_info()` in Elixir. Each registered
+resource type has a `live` count and a `leaked_destructors` count across the
+host process. Compare the same type before the burst and after its requests
+finish. A handle stays live as long as someone still holds it.
+
+**What happened during the slow request?** DREAM sends its logs to stderr
+by default. If you suspect a native function is holding up a scheduler,
+the fairness log target lets you see which calls overrun their time slice.
+
+```sh
+DREAMVM_LOG_LEVEL=debug DREAMVM_LOG='info,dreamvm::fairness=debug' \
+  dreamvm daemon --config dreamvm.toml
+```
+
+The startup level lets debug events through the VM's primary filter.
+`DREAMVM_LOG` then selects what the host subscriber shows, taking precedence
+over `RUST_LOG`. You can correlate an overrun with the request that was slow
+without turning on debug output for every target.
+
+Try the same burst twice. If the vault's counter advances but latency keeps
+climbing, take its pid and the slow input into [Profiling and tuning](02-profiling-and-tuning.md).

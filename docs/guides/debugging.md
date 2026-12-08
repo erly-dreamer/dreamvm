@@ -40,8 +40,8 @@ inserts `{dreamvm_elided_gap, Dropped}` at the exact elision point.
 
 When a supervised worker crashes without `ShadowRing` armed, DREAM remembers
 its initial call MFA in a bounded `RecentlyCrashedSet`. If the supervisor
-restarts that worker within 60 seconds, the new incarnation arms `ShadowRing`
-automatically so the next crash captures the full trail.
+restarts that worker within 10 minutes, the new incarnation arms `ShadowRing`
+automatically so the next crash includes the retained trail.
 
 ## Read stitched four-language stacktraces
 
