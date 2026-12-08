@@ -13,8 +13,8 @@ interfaces for a request/reply server process. Both can call
 the Rust desk by its registered name, the atom `book_prices` (Elixir's
 `:book_prices`). An atom is an interned symbolic name. Run the calls on the
 node hosting that desk. For an existing BEAM application, follow the
-[Erlang integration guide](../polyglot/05-erlang-and-gleam-with-rust.md) or the
-[mixed Elixir and Rust example](../../../examples/06-rust-and-elixir-services/README.md).
+[Erlang integration guide](../polyglot/05-erlang-and-gleam-with-rust.md) or see how to
+[supervise a Rust service from Elixir](../polyglot/04-elixir-with-rust.md).
 Either client can set the unit price to 250 cents and ask for three books.
 
 ```erlang
@@ -59,6 +59,7 @@ struct Quote(u32);
 #[derive(Encode, Decode)]
 struct SetPrice(u32);
 
+#[derive(Inspect)]
 struct PriceDesk {
     cents: u32,
 }
@@ -69,6 +70,14 @@ requests that expect a reply, `Cast` describes fire-and-forget updates,
 and `Info` describes unwrapped messages such as a monitor notification
 when a watched process exits.
 This desk uses `NoMessage` for `Info` because it only handles prices.
+
+If clients need several kinds of reply, list the request types in `calls!`
+and implement `HandleCall` for each one. A plain named-field map struct with
+`#[derive(Request)]` rejects undeclared keys. A request for
+`quantity` won't consume one that also carries `currency`. To accept extra
+keys, opt in with `#[term(open_map)]` and put that request after more
+specific ones because the first matching decoder handles the call. For an
+Elixir struct, the module tag selects the request and extra keys are allowed.
 
 ```rust
 impl TypedGenServer for PriceDesk {
@@ -97,16 +106,21 @@ impl HandleCall<Quote> for PriceDesk {
 }
 ```
 
-`ServiceSpec::typed` takes a factory for the initial state. Callers can look
-up the registered name each time. A process identifier (pid) addresses one
-particular desk, even if a replacement later takes its name.
+Give `ServiceSpec::builder` a factory so each start gets a fresh desk. The
+builder exposes the fields selected by `Inspect` to diagnostic tools,
+sets a deadline for initialization, and registers the name callers use.
+A process identifier (pid) addresses one particular desk even if a
+replacement later takes its name.
 
 ```rust
 type Error = Box<dyn std::error::Error>;
 
 async fn quote_books(node: Node) -> Result<u64, Error> {
-    let desk = ServiceSpec::typed(|| PriceDesk { cents: 100 })
-        .named(atom("book_prices"));
+    let desk = ServiceSpec::builder(|| PriceDesk { cents: 100 })
+        .inspectable()
+        .init_timeout(Duration::from_secs(2))
+        .named("book_prices")
+        .build();
     node.spawn_service(desk).await?;
     node.cast("book_prices", SetPrice(250)).await?;
     Ok(node.call("book_prices", Quote(3), Duration::from_secs(2)).await?)
@@ -141,6 +155,50 @@ With Elixir installed, use `VmConfig::with_elixir()?` and the module name
 `"Elixir.GenServer"` for `GenServer.call/2`. Either version prints the same
 750 cents because the desk receives the same tagged request.
 
+## Start the desk from a BEAM application
+
+In a mixed application, put the original desk definition and handlers in
+the Rust crate linked into the BEAM application. Add this constructor so
+the caller can supply the opening price. `register_service!` decodes the
+BEAM argument into an owned Rust value, here a `u32`. The constructor moves
+that price into the factory so a later start can use it again.
+
+```rust
+fn open_desk(cents: u32) -> ServiceSpec {
+    ServiceSpec::builder(move || PriceDesk { cents })
+        .inspectable()
+        .build()
+}
+
+dreamvm::register_service!("price_desk", open_desk);
+```
+
+Start the service from either shell in the linked application. The first
+name selects the constructor and the last names this running desk.
+
+```erlang
+{ok, _Pid} = dreamvm_native:spawn_link(price_desk, 100, book_prices).
+100 = gen_server:call(book_prices, {quote, 1}).
+```
+
+```elixir
+{:ok, _pid} = DreamVM.Native.spawn_link(:price_desk, 100, :book_prices)
+100 = GenServer.call(:book_prices, {:quote, 1})
+```
+
+The reply comes from the Rust desk initialized with the price your shell
+supplied. Another desk can use the same constructor with a different name
+and opening price.
+
+If setup needs I/O, use `ServiceSpec::builder_async`. Its initializer takes
+an owned `ServiceInitContext` and can return an `async move` block directly.
+The future must be `Send + 'static`, so it can keep that context across an
+await without `Box::pin`. Calls through the context expire when startup
+finishes or its deadline passes. If your Rust
+host already owns a single initialized instance, pass it to
+`node.spawn_service_once_with(instance, OnceServiceOptions::named("book_prices")).await?`
+with `OnceServiceOptions` from `dreamvm::process`.
+
 ## Reply after the handler returns
 
 Suppose a quote now needs a price from a supplier over the network. A
@@ -148,13 +206,16 @@ callback can hand the caller's single-use return address (`ReplyTo`) to the
 task fetching the price. Returning `NoReply` frees the desk to take the next
 message while the supplier is still working.
 
-The synchronous handler runs on a VM scheduler. To launch the lookup on
+Return to the standalone `book-prices` project for this variation. The
+synchronous handler runs on a VM scheduler. To launch the lookup on
 your application's Tokio runtime, replace the original desk definition
 with one that holds a handle to that runtime.
 
 ```rust
+#[derive(Inspect)]
 struct PriceDesk {
     cents: u32,
+    #[inspect(skip)]
     tasks: tokio::runtime::Handle,
 }
 ```
@@ -164,11 +225,13 @@ lines so that each new desk gets a handle.
 
 ```rust
 let tasks = tokio::runtime::Handle::current();
-let desk = ServiceSpec::typed(move || PriceDesk {
+let desk = ServiceSpec::builder(move || PriceDesk {
     cents: 100,
     tasks: tasks.clone(),
 })
-.named(atom("book_prices"));
+.inspectable()
+.named("book_prices")
+.build();
 ```
 
 Replace the original `impl HandleCall<Quote> for PriceDesk` with this block

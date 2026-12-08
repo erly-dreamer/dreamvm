@@ -37,7 +37,7 @@ consistent grains. Give every member the same voter list, including its
 own name in this three-voter cluster.
 
 ```rust
-let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+let store = Arc::new(InMemoryGrainStore::new());
 for member in cluster.members() {
     member.node().register_grain::<QuotaWallet>(Arc::clone(&store))?;
     member.node().register_grain::<ApiHitCounter>(Arc::clone(&store))?;
@@ -107,7 +107,7 @@ from any connected member after `cluster.heal()` and lease renewal.
 ```rust
 let hits = alpha.node().grain::<ApiHitCounter>(&counter);
 let merged = alpha.node().grain_host().reconcile_branches(hits.key()).await?;
-let totals = hits.call(CounterCall::Totals).await?;
+let totals = hits.call(CounterCall::Totals, Duration::from_secs(5)).await?;
 assert_eq!(totals.get("alpha"), Some(&6));
 println!("{merged} branches merged by this request");
 ```
@@ -127,16 +127,17 @@ immediately after the first spend, **before migration**. On a multithreaded
 Tokio runtime, use `block_in_place` for the blocking test hook.
 
 ```rust
+let wait = Duration::from_secs(5);
 let wallet = beta.node().grain::<QuotaWallet>(&tenant);
 let departed = tokio::task::block_in_place(|| {
     beta.expire_grain_lease_now(Duration::from_secs(5))
 })?;
 assert!(departed.iter().any(|(key, _epoch)| key == wallet.key()));
-assert_eq!(wallet.call(WalletCall::Balance).await, Err(GrainError::LeaseExpired));
+assert_eq!(wallet.call(WalletCall::Balance, wait).await, Err(GrainError::LeaseExpired));
 
 beta.restore_grain_lease_heartbeats();
 wait_for_majority_lease(beta, true).await?;
-assert_eq!(wallet.call(WalletCall::Balance).await?, WalletReply::Balance(70));
+assert_eq!(wallet.call(WalletCall::Balance, wait).await?, WalletReply::Balance(70));
 ```
 
 The hook pauses lease renewal, forces expiry, and returns the local

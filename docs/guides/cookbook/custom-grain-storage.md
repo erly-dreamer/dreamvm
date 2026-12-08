@@ -273,6 +273,7 @@ the next increment has to recover the previous total.
 
 ```rust
 use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
+use dreamvm::process::NoMessage;
 
 struct Counter;
 
@@ -283,7 +284,7 @@ impl GrainSpec for Counter {
     type State = u64;
     type Call = ();
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_: &String) -> u64 { 0 }
 
@@ -296,38 +297,37 @@ impl GrainSpec for Counter {
 }
 ```
 
-Run this test against a fresh instance of your adapter. For a database-backed
-implementation, open a fresh test database when constructing the store.
+Run this test against a fresh instance of your adapter. Enable Tokio's
+`macros` and `rt-multi-thread` features for the test. Registration accepts an
+owned `Store` through `IntoGrainStore`. Here the test passes an `Arc<Store>`
+so it can inspect the same records after the worker stops.
 
 ```rust
 use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
 use std::{sync::Arc, time::Duration};
 
-#[test]
-fn custom_store_recovers() -> Result<(), Box<dyn std::error::Error>> {
-    let store = Store {
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_store_recovers() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(Store {
         id: dreamvm::grain::storage::StoreId::process_local(),
         rows: Mutex::default(),
-    };
-    verify_store(Arc::new(store))
-}
-
-fn verify_store(store: Arc<dyn GrainStorageAdapter>) -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(VmConfig::new())?;
+    });
+    let vm = Vm::start(VmConfig::new()).await?;
     let node = vm.node();
-    node.register_grain::<Counter>(store.clone())?;
+    let records = Arc::clone(&store);
+    node.register_grain::<Counter>(store)?;
     let counter = node.grain::<Counter>("ridge");
     let limit = Duration::from_secs(5);
 
-    assert_eq!(counter.call_blocking((), limit)?, 1);
-    let epoch = store.current_epoch(counter.key())?;
-    node.grain_host().passivate_grain_blocking(counter.key(), limit)?;
+    assert_eq!(counter.call((), limit).await?, 1);
+    let epoch = records.current_epoch(counter.key())?;
+    counter.passivate(limit).await?;
     assert_eq!(node.grain_info().active_grains, 0);
-    assert!(store.has_state(counter.key())?);
+    assert!(records.has_state(counter.key())?);
 
-    assert_eq!(counter.call_blocking((), limit)?, 2);
-    assert!(store.current_epoch(counter.key())? > epoch);
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(counter.call((), limit).await?, 2);
+    assert!(records.current_epoch(counter.key())? > epoch);
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
     Ok(())
 }
 ```

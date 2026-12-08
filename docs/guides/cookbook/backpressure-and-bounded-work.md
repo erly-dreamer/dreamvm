@@ -17,6 +17,7 @@ work the grain does to handle one message.
 
 ```rust
 use dreamvm::grain::{GrainCtx, GrainError, GrainOptions, GrainSpec};
+use dreamvm::process::NoMessage;
 
 struct Counter;
 
@@ -27,7 +28,7 @@ impl GrainSpec for Counter {
     type State = u64;
     type Call = u32;
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_: &String) -> u64 { 0 }
 
@@ -42,7 +43,7 @@ impl GrainSpec for Counter {
 
 Register it with `node.register_grain_in_memory::<Counter>()?`. A full
 activation returns `GrainError::ActivationQueueFull` before accepting the
-extra request. For [Erlang and Elixir grains](../durable-grains.md#write-grains-in-elixir-and-erlang),
+extra request. For [Erlang and Elixir grains](../grains/05-elixir-and-erlang-grains.md),
 the limit counts waiting requests and excludes the running turn.
 
 ## Give a grain call a deadline

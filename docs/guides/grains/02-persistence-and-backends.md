@@ -13,22 +13,23 @@ BEAM is the runtime model shared by Erlang and Elixir.
 ## Run the ridge counter twice
 
 To keep snapshots across runs, leave the counter in `DurabilityMode::Snapshot`
-and replace the `register_grain_in_memory` line in `main` with the code below.
-The store creates its directory on first use, and wrapping the open store in
-Rust's `Arc` lets the node share ownership of it.
+and replace the in-memory store import and setup with the following.
+Registration accepts an owned store through `IntoGrainStore`. If another
+node in the same process needs to share it, you can also pass an `Arc<S>`
+directly, where `S` is your store type.
 
 ```rust
 use dreamvm::grain::FsWalGrainStore;
-use std::sync::Arc;
-node.register_grain::<TrailCounter>(Arc::new(FsWalGrainStore::open("trail-data")?))?;
+
+let store = FsWalGrainStore::open("trail-data")?;
+node.register_grain::<TrailCounter>(store)?;
 ```
 
 Just after the third hiker's `println!`, before `vm.stop()`, add a second
 clean passivation so you know exactly which count was saved.
 
 ```rust
-node.grain_host()
-    .passivate_grain_blocking(ridge.key(), Duration::from_secs(5))?;
+ridge.passivate(wait).await?;
 ```
 
 Starting with a new `trail-data` directory, run `cargo run --quiet` twice
@@ -123,12 +124,19 @@ snapshot when the turn commits. If compaction hits a transient storage error,
 the committed turn keeps its reply and DREAM retries the snapshot on a later
 turn. The filesystem store can reclaim the superseded WAL bytes separately.
 
-To interrupt a shift, change just the *first* `passivate_grain_blocking` in
-`main` to `evict_without_passivate_blocking`, keeping its key and timeout.
+To interrupt a shift, replace the first `ridge.passivate(wait).await?;`
+in `main` with `ridge.evict_without_passivate(wait)?;`. This synchronous
+operation stops the worker and leaves its existing records in the store.
 With the original handler and a fresh directory, the third hiker gets `1`
 in snapshot mode because the worker stopped before saving. Run it again
 with the journal options above and another fresh directory, and the third
 hiker gets `3` because both earlier crossings were already committed.
+
+If you intend to delete the ridge's saved history, `ridge.purge_persistent(wait)?`
+evicts its worker and removes the persisted state, journal, and reminders.
+Both eviction and purge can block. The example uses multithreaded Tokio.
+On a single-threaded Tokio runtime, run either operation on
+`tokio::task::spawn_blocking`.
 
 Continue with [passivation, effects, and reminders](03-passivation-effects-and-reminders.md)
 to wake a sleeping grain for scheduled work. When sensor messages change

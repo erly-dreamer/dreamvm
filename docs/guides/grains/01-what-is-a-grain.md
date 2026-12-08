@@ -65,6 +65,7 @@ just after it.
 use std::time::Duration;
 
 use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
+use dreamvm::process::NoMessage;
 
 struct TrailCounter;
 
@@ -78,7 +79,7 @@ impl GrainSpec for TrailCounter {
     type State = u64;
     type Call = ();
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_trail: &String) -> u64 {
         0
@@ -108,34 +109,41 @@ After five idle minutes, the worker is eligible for passivation.
 Append this import and `main` to `src/main.rs`. Registering `TrailCounter`
 gives the node a handler and an in-memory store for its snapshots. You can
 ask for the ridge reference while the trail is still quiet. It's the first
-`ridge.call(())` that wakes the worker.
+`ridge.call((), wait)` that wakes the worker.
 
 ```rust
-use dreamvm::embed::{Vm, VmConfig};
+use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
+use dreamvm::grain::InMemoryGrainStore;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm = Vm::start(VmConfig::new()).await?;
     let node = vm.node();
-    node.register_grain_in_memory::<TrailCounter>()?;
+    let store = InMemoryGrainStore::new();
+    node.register_grain::<TrailCounter>(store)?;
+    let wait = Duration::from_secs(5);
     let ridge = node.grain::<TrailCounter>("ridge");
 
-    println!("First hiker: {}", ridge.call(()).await?);
-    println!("Second hiker: {}", ridge.call(()).await?);
+    println!("First hiker: {}", ridge.call((), wait).await?);
+    println!("Second hiker: {}", ridge.call((), wait).await?);
 
-    node.grain_host()
-        .passivate_grain_blocking(ridge.key(), Duration::from_secs(5))?;
+    ridge.passivate(wait).await?;
     println!("Active counters: {}", node.grain_info().active_grains);
 
-    println!("Third hiker: {}", ridge.call(()).await?);
-    vm.stop().await?;
+    println!("Third hiker: {}", ridge.call((), wait).await?);
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
     Ok(())
 }
 ```
 
-The blocking passivation call gives you a quiet night on demand. Five seconds
-is how long the caller will wait for the worker to finish saving. The
-multithreaded Tokio runtime lets the worker run while `main` waits.
+Each external call gives the worker up to five seconds to reply.
+`ridge.passivate(wait).await?` asks the current worker to save and stop,
+so you can watch a quiet night at the trailhead unfold between two calls.
+
+If a call returns `GrainError::UnregisteredGrainType`, check that the host
+registered the grain type before the call. A `GrainError::RegistrationKindMismatch`
+during registration means the same type name already belongs to a different
+kind of handler, such as a BEAM grain or a synchronous Rust grain.
 
 Run `cargo run --quiet` from the project directory.
 

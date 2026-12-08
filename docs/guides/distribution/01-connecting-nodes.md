@@ -8,7 +8,7 @@ the same network with [a named VM](#join-from-rust).
 
 ## Call DREAM from a stock shell
 
-You'll need [the DREAM executable](../install.md) and Erlang/OTP on your
+You'll need [the DREAM executable](../start/01-install.md) and Erlang/OTP on your
 path. For the Elixir version, you'll also need IEx, Elixir's interactive
 shell. Start a daemon in an empty working directory so it uses its defaults,
 and leave it running. The cookie is a shared secret that authenticates a

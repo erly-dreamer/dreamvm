@@ -24,14 +24,13 @@ const OPTIONS: GrainOptions = GrainOptions::single()
 ```
 
 You can exercise the same shutdown path without waiting five minutes.
-Replace the blocking passivation call in Chapter 1's `main` with this
+Replace the passivation call in Chapter 1's `main` with this
 block, between the second and third crossings. Run it with `cargo run`.
 
 ```rust
 use dreamvm::grain::PassivationOutcome;
 
-let wait = Duration::from_secs(5);
-let stopped = node.passivate_grain_barrier(ridge.key(), wait).await?;
+let stopped = ridge.passivate(wait).await?;
 assert!(matches!(stopped, PassivationOutcome::Passivated { .. }));
 assert_eq!(ridge.await_passivation(wait).await?, PassivationOutcome::AlreadyCold);
 ```
@@ -43,7 +42,7 @@ ridge was cold, and the third crossing can still use the same address.
 An **epoch** identifies a particular activation of a key. Both barriers
 attach to the epoch they observe, so even if a new hiker wakes the grain
 before your task resumes, the result still describes the original worker.
-Use `passivate_grain_barrier` to request departure, or `await_passivation`
+Use `passivate` to request departure, or `await_passivation`
 to observe departure when the idle policy or another caller initiates it.
 
 | `PassivationOutcome` | What happened to the observed activation |
@@ -86,9 +85,21 @@ returns the same report while blocking the calling thread.
 ## Keep the receipt when a transfer replays
 
 In the [runnable payment ledger](../../../examples/04-rust-durable-grains/README.md),
-Bob's account reports each incoming transfer to an audit service. The example
-uses an in-memory service that counts calls. Here is the part of its
-`receive_transfer` handler that obtains the receipt.
+Bob's account checks whether the sender qualifies for a fee waiver before it
+reports the incoming transfer. Inside the handler, the reference you get
+from `ctx.grain` carries the transfer's call chain and remaining deadline.
+
+```rust
+let waiver = ctx.grain::<LedgerGrain>(&sender).call(LedgerCall::FeeWaiver).await?;
+```
+
+Both accounts use `ReentrancyPolicy::CallChain`, so Alice can answer Bob
+while her own transfer is waiting on him. To give this lookup a shorter
+budget, use `.call_with_timeout(LedgerCall::FeeWaiver, Duration::from_millis(100))`
+on the same scoped reference. It can't extend the caller's deadline.
+
+Bob's `receive_transfer` handler then asks the audit service for a receipt.
+The example uses an in-memory service that counts how often it's called.
 
 ```rust
 let receipt = ctx

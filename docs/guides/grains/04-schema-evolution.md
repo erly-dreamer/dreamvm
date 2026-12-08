@@ -33,7 +33,8 @@ Every v1 crossing counted one person, so a busy trail's largest party was one
 and an empty trail has yet to see a party. We can make that decision once in
 the conversion and keep it out of the handler.
 
-Add `mod trail_v3;` to `src/main.rs`. Put the next block in `src/trail_v3.rs`.
+For this rehearsal, add `#[cfg(test)] mod trail_v3;` to `src/main.rs`.
+Put the next block in `src/trail_v3.rs`.
 Keep the grain type string and key encoding the same so the new registration
 will find the ridge's existing records. Here `SCHEMA_VERSION` is an ordinary
 constant we name in our application. Passing it to `GrainOptions::schema`
@@ -43,6 +44,7 @@ sets the version DREAM reads and writes for this type.
 use dreamvm::codec::{Decode, Encode};
 use dreamvm::grain::storage::{decode_grain_bytes, encode_grain_bytes};
 use dreamvm::grain::{DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec};
+use dreamvm::process::NoMessage;
 
 const SCHEMA_VERSION: u32 = 3;
 
@@ -64,7 +66,7 @@ impl GrainSpec for TrailCounterV3 {
     type State = TrailState;
     type Call = u64;
     type Reply = u64;
-    type Cast = ();
+    type Cast = NoMessage;
 
     fn initial_state(_trail: &String) -> TrailState {
         TrailState::default()
@@ -156,7 +158,7 @@ lets each release's grain definition see exactly the same history.
 mod tests {
     use super::*;
     use crate::TrailCounter;
-    use dreamvm::embed::{Vm, VmConfig};
+    use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
     use std::error::Error;
     use std::time::Duration;
 
@@ -178,34 +180,28 @@ mod tests {
         let old = Vm::start(VmConfig::new()).await?;
         let store = old.node().register_grain_in_memory::<TrailCounter>()?;
         let ridge = old.node().grain::<TrailCounter>("ridge");
-        assert_eq!(ridge.call(()).await?, 1);
-        old.node()
-            .grain_host()
-            .passivate_grain_blocking(ridge.key(), wait)?;
-        assert_eq!(ridge.call(()).await?, 2);
-        old.node()
-            .grain_host()
-            .evict_without_passivate_blocking(ridge.key(), wait)?;
-        old.stop().await?;
+        assert_eq!(ridge.call((), wait).await?, 1);
+        ridge.passivate(wait).await?;
+        assert_eq!(ridge.call((), wait).await?, 2);
+        ridge.evict_without_passivate(wait)?;
+        assert_eq!(old.stop().await?, ShutdownOutcome::Drained);
 
         let new = Vm::start(VmConfig::new()).await?;
         new.node().register_grain::<TrailCounterV3>(store.clone())?;
         let ridge = new.node().grain::<TrailCounterV3>("ridge");
-        assert_eq!(ridge.call(0_u64).await?, 2);
-        assert_eq!(ridge.call(4_u64).await?, 6);
-        new.node()
-            .grain_host()
-            .passivate_grain_blocking(ridge.key(), wait)?;
-        new.stop().await?;
+        assert_eq!(ridge.call(0_u64, wait).await?, 2);
+        assert_eq!(ridge.call(4_u64, wait).await?, 6);
+        ridge.passivate(wait).await?;
+        assert_eq!(new.stop().await?, ShutdownOutcome::Drained);
 
         let rollback = Vm::start(VmConfig::new()).await?;
         rollback.node().register_grain::<TrailCounter>(store)?;
         let ridge = rollback.node().grain::<TrailCounter>("ridge");
         assert_eq!(
-            ridge.call(()).await,
+            ridge.call((), wait).await,
             Err(GrainError::NewerSchema { stored: 3, code: 1 })
         );
-        rollback.stop().await?;
+        assert_eq!(rollback.stop().await?, ShutdownOutcome::Drained);
         Ok(())
     }
 }
@@ -223,6 +219,9 @@ that understand its schema. Plan for live callers too. This example changes
 the call from `()` to a number. If old sensors still report a click, have
 their gateway send `1` to the new grain before routing them to it.
 `upcast_entry` only translates stored messages during recovery or rewrite.
+If restoration returns `GrainError::StateDecode`, inspect its
+`schema_version` and `detail`. Check that the bytes produced by your
+state conversion decode into the state type for that version.
 
 Lazy upcasting lets untouched trails wait their turn without a store-wide
 migration. Once a v3 snapshot or replayable v3 turn exists, a v1 worker

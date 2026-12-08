@@ -1,9 +1,9 @@
 # DREAM cookbook
 
-The HTTP, backpressure, and storage recipes are for Rust hosts. For an
-Erlang/OTP, Elixir, or Phoenix application, start with
-[BEAM grains](../durable-grains.md#write-grains-in-elixir-and-erlang) or
-[run a CI simulation](ci-differential-testing.md#sweep-fault-schedules-and-upload-the-first-failure).
+Put a Rust actor behind an HTTP endpoint, bound its queue, or store grain
+state in your own database. For an Erlang or Elixir application, you can
+[write the grain in your language](../grains/05-elixir-and-erlang-grains.md)
+or [run a fault simulation in CI](ci-differential-testing.md#sweep-fault-schedules-and-upload-the-first-failure).
 
 - [I want to call an actor from HTTP](#i-want-to-call-an-actor-from-http)
 - [I want to keep a busy process responsive](#i-want-to-keep-a-busy-process-responsive)

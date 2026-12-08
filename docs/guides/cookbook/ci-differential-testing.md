@@ -13,7 +13,7 @@ code directly with Erlang/Elixir and the DREAM CLI. You can use them without Rus
 ## Pin the CI toolchain
 
 Keep test modules in `fixtures/` and use a Linux runner with the
-[matching DREAM CLI](../install.md) on its path. Only the oracle job also
+[matching DREAM CLI](../start/01-install.md) on its path. Only the oracle job also
 needs Rustup and a Rust crate at the repository root. For Erlang-only CI,
 keep the `.erl` fixtures and omit `elixir-version` in each setup step.
 
