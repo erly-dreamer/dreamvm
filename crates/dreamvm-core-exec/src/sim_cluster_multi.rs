@@ -4037,7 +4037,7 @@ fn parse_asymmetric_opt(heap: &RegionOwner, atoms: &AtomTable, w: RawWord) -> Op
                 _ => None,
             };
         }
-        Some(false)
+        None
     })
     .flatten()
 }

@@ -156,6 +156,12 @@ fn run_sim(args: &TestArgs) -> Result<ExitCode, TestError> {
     let mut pa = Vec::new();
     let mut scenarios = Vec::new();
     if let Some(project) = &project {
+        if !project.has_beam_code() && project.rust_manifest().is_some() {
+            eprintln!(
+                "warning: [rust] project has no BEAM code; \
+                 `--sim` exercises BEAM modules in a deterministic cluster"
+            );
+        }
         project.compile_beam("test", &project.child_env("test", None), None)?;
         if let Some(missing) = project.missing_code_paths().first() {
             return Err(format!(

@@ -308,6 +308,11 @@ fn execute_single_sim_run(
     cluster
         .load_beam_on_all_nodes(dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM)
         .map_err(|e| SimRunError::Setup(format!("failed loading the simulator module: {e}")))?;
+    for &(_, beam) in dreamvm_host_runtime::ELIXIR_SUPPORT_MODULES {
+        cluster.load_beam_on_all_nodes(beam).map_err(|e| {
+            SimRunError::Setup(format!("failed loading an Elixir support module: {e}"))
+        })?;
+    }
     for blob in spec.beam_blobs {
         cluster
             .load_beam_on_all_nodes(blob)

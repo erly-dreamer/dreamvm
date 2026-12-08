@@ -361,7 +361,8 @@ fn shadow_stack_set(
         let parsed = env
             .heap
             .with_turn_read(opts_w, |read, _| {
-                let h = match dreamvm_core_heap::term_cmp::map_get_general(
+                let size = dreamvm_core_heap::term_cmp::map_size(read, opts_w)?;
+                let head_found = dreamvm_core_heap::term_cmp::map_get_general(
                     read,
                     Some(atoms),
                     opts_w,
@@ -369,12 +370,8 @@ fn shadow_stack_set(
                     None,
                 )
                 .ok()
-                .flatten()
-                {
-                    Some(w) => w.as_small().filter(|&n| (1..=256).contains(&n))? as usize,
-                    None => SHADOW_HEAD_CAP,
-                };
-                let t = match dreamvm_core_heap::term_cmp::map_get_general(
+                .flatten();
+                let tail_found = dreamvm_core_heap::term_cmp::map_get_general(
                     read,
                     Some(atoms),
                     opts_w,
@@ -382,8 +379,16 @@ fn shadow_stack_set(
                     None,
                 )
                 .ok()
-                .flatten()
-                {
+                .flatten();
+                let known = head_found.is_some() as usize + tail_found.is_some() as usize;
+                if known != size {
+                    return None;
+                }
+                let h = match head_found {
+                    Some(w) => w.as_small().filter(|&n| (1..=256).contains(&n))? as usize,
+                    None => SHADOW_HEAD_CAP,
+                };
+                let t = match tail_found {
                     Some(w) => w.as_small().filter(|&n| (2..=512).contains(&n))? as usize,
                     None => SHADOW_TAIL_CAP,
                 };

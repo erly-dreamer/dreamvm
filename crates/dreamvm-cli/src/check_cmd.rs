@@ -320,6 +320,7 @@ pub(crate) fn runtime_library_code_path(
         code_path.add_paths(elixir.lib_ebin_dirs());
         code_path.add_embedded_archive(elixir.clone());
     }
+    dreamvm_host_runtime::add_elixir_support_path(&mut code_path);
     Ok(code_path)
 }
 
