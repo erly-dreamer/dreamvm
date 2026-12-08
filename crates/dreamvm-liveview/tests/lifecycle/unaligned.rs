@@ -14,7 +14,7 @@ mod probe {
 /// The static parts of `view`'s template.
 pub fn statics(vm: &Vm, view: &str) -> Vec<String> {
     vm.node()
-        .load_beam_bytes(include_bytes!(
+        .load_beam_bytes_blocking(include_bytes!(
             "../../fixtures/liveview_unaligned_name.beam"
         ))
         .unwrap();

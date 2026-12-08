@@ -172,7 +172,7 @@ fn single_scheduler_vm(otp: &OtpInstallation) -> Vm {
     )
     .expect("VM boots kernel");
     vm.node()
-        .load_beam_bytes(&compile_erl(otp, "dirty_io_probe", PROBE_ERL))
+        .load_beam_bytes_blocking(&compile_erl(otp, "dirty_io_probe", PROBE_ERL))
         .expect("probe loads");
     vm
 }

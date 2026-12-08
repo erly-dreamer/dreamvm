@@ -213,7 +213,7 @@ fn sendfile_takes_a_count_above_the_signed_range() {
     let host_path = scratch.path().join("asset.bin");
     std::fs::write(&host_path, asset()).unwrap();
     let (vm, immutable_path) = vm();
-    vm.node().load_beam_bytes(&probe.bytes).unwrap();
+    vm.node().load_beam_bytes_blocking(&probe.bytes).unwrap();
     for path in [immutable_path, host_path.to_str().unwrap().to_owned()] {
         let sent: Vec<String> = vm
             .node()

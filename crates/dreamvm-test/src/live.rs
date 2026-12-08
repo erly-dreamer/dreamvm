@@ -523,7 +523,7 @@ impl LiveVm {
     ///
     /// [`TestVmError::Eval`] when the image fails validation or the VM stopped.
     pub fn load_beam(&self, bytes: &[u8]) -> Result<Atom, TestVmError> {
-        let loaded = self.node.load_beam_bytes(bytes)?;
+        let loaded = self.node.load_beam_bytes_blocking(bytes)?;
         self.dynamic_code_mutated.store(true, Ordering::Release);
         Ok(loaded)
     }

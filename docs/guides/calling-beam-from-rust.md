@@ -80,7 +80,7 @@ stdlib, use `VmConfig::with_embedded_otp()`, `VmConfig::with_embedded_elixir()`,
 a `RuntimeBundle`, or `dreamvm build`.
 
 You can also load individual `.beam` bytes (`VmConfig::with_beam_bytes` at
-boot, `Node::load_beam_bytes` at runtime) or compile Erlang source inside the
+boot, `Node::load_beam_bytes_blocking` at runtime) or compile Erlang source inside the
 VM (requires OTP `stdlib` and `compiler` on the code path):
 
 ```rust,no_run
@@ -97,8 +97,8 @@ assert_eq!(module.as_str(), "greet");
 # Ok(()) }
 ```
 
-`Node::load_beam_bytes` blocks its thread until the module is ready to call. In
-async code, await `Node::load_beam_bytes_async` instead. Both wait at most five
+`Node::load_beam_bytes_blocking` blocks its thread until the module is ready to call. In
+async code, await `Node::load_beam_bytes` instead. Both wait at most five
 seconds, and both run the module's `-on_load` function if it has one. A refused
 load is `EvalError::Raised` with one of these reasons:
 

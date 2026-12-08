@@ -11119,7 +11119,7 @@ impl Node {
     ///
     /// The module is current when this returns `Ok`, after its `on_load`
     /// function, if it has one, returned `ok`. It blocks the calling thread;
-    /// async code uses [`Self::load_beam_bytes_async`].
+    /// async code uses [`Self::load_beam_bytes`].
     ///
     /// # Errors
     ///
@@ -11134,22 +11134,22 @@ impl Node {
     /// - [`EvalError::VmStopped`] if the VM stops first.
     /// - [`EvalError::Unavailable`] without BEAM execution.
     #[cfg(feature = "beam-core")]
-    pub fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
+    pub fn load_beam_bytes_blocking(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
         let (watch, wait) = dreamvm_core_code::CodeOpWait::new();
         let load = self.start_load(bytes, watch)?;
         load.finish(wait.wait(BEAM_LOAD_TIMEOUT))
     }
 
-    /// Async twin of [`Self::load_beam_bytes`], for any async executor.
+    /// Async twin of [`Self::load_beam_bytes_blocking`], for any async executor.
     ///
     /// Dropping the future stops the wait without blocking. A load it already
     /// started still finishes.
     ///
     /// # Errors
     ///
-    /// As [`Self::load_beam_bytes`].
+    /// As [`Self::load_beam_bytes_blocking`].
     #[cfg(feature = "beam-core")]
-    pub async fn load_beam_bytes_async(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
+    pub async fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
         #[cfg(feature = "tokio")]
         {
             let (tx, rx) = tokio::sync::oneshot::channel();

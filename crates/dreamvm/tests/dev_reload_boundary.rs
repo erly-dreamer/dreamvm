@@ -209,7 +209,7 @@ check() ->
             .start_application("kernel"),
     )
     .expect("VM boots");
-    vm.node().load_beam_bytes(&probe).expect("probe loads");
+    vm.node().load_beam_bytes_blocking(&probe).expect("probe loads");
     let answer: erly_symbols::Atom = vm
         .node()
         .eval_blocking(

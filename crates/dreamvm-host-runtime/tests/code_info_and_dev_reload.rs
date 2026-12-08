@@ -207,7 +207,7 @@ check_module(Mod, ExpectedPid) ->
         )
         .expect("start bare loop");
 
-    node.load_beam_bytes(&v2_beam).expect("hot-load v2");
+    node.load_beam_bytes_blocking(&v2_beam).expect("hot-load v2");
     let v2: i64 = node
         .eval_blocking(
             "dev_lingering_probe",
@@ -218,7 +218,7 @@ check_module(Mod, ExpectedPid) ->
         .expect("version 2");
     assert_eq!(v2, 2);
 
-    node.load_beam_bytes(&peer_v2_beam)
+    node.load_beam_bytes_blocking(&peer_v2_beam)
         .expect("hot-load peer v2");
     let peer_v2: i64 = node
         .eval_blocking(

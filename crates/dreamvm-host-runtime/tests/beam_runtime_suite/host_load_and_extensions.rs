@@ -1,4 +1,4 @@
-//! `Node::load_beam_bytes` and its async twin answer every way a load can end, and a VM's
+//! `Node::load_beam_bytes_blocking` and its async twin answer every way a load can end, and a VM's
 //! extensions live exactly as long as the VM.
 //!
 //! `load_gate`'s `on_load` function reports its pid through the VM's [`Gate`] extension and
@@ -130,17 +130,17 @@ fn assert_raised<T: std::fmt::Debug>(result: &Result<T, EvalError>, expected: &'
 }
 
 #[test]
-fn load_beam_bytes_async_needs_no_tokio_runtime_of_its_own() {
+fn load_beam_bytes_needs_no_tokio_runtime_of_its_own() {
     let (vm, gate) = gated_vm();
     let node = vm.node();
     {
-        let mut load = pin!(node.load_beam_bytes_async(&GATED));
+        let mut load = pin!(node.load_beam_bytes(&GATED));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(load.as_mut().poll(&mut cx).is_pending());
         gate.recv_timeout(TIMEOUT).expect("on_load starts");
 
         // A second image is refused while the first one's `on_load` function runs.
-        assert_raised(&node.load_beam_bytes(&GATED), "pending_on_load");
+        assert_raised(&node.load_beam_bytes_blocking(&GATED), "pending_on_load");
 
         release_on_load(&vm);
         assert_gate_loads(&vm);
@@ -152,15 +152,15 @@ fn load_beam_bytes_async_needs_no_tokio_runtime_of_its_own() {
         .expect("runtime");
     assert_eq!(
         runtime
-            .block_on(node.load_beam_bytes_async(&HELD))
+            .block_on(node.load_beam_bytes(&HELD))
             .expect("the module loads"),
         atom("load_held")
     );
     assert_raised(
-        &runtime.block_on(node.load_beam_bytes_async(b"no beam")),
+        &runtime.block_on(node.load_beam_bytes(b"no beam")),
         "badfile",
     );
-    assert_raised(&node.load_beam_bytes(b"no beam"), "badfile");
+    assert_raised(&node.load_beam_bytes_blocking(b"no beam"), "badfile");
     let _ = vm.stop_blocking();
 }
 
@@ -168,12 +168,12 @@ fn load_beam_bytes_async_needs_no_tokio_runtime_of_its_own() {
 fn load_beam_bytes_reports_old_code_in_use() {
     let (vm, _gate) = gated_vm();
     let node = vm.node();
-    node.load_beam_bytes(&HELD).expect("first load");
+    node.load_beam_bytes_blocking(&HELD).expect("first load");
     let _holder: Pid = node
         .eval_blocking::<OwnedTerm, _>("load_held", "hold", &[], TIMEOUT)
         .expect("a process holds the first generation");
-    node.load_beam_bytes(&HELD).expect("second load");
-    assert_raised(&node.load_beam_bytes(&HELD), "not_purged");
+    node.load_beam_bytes_blocking(&HELD).expect("second load");
+    assert_raised(&node.load_beam_bytes_blocking(&HELD), "not_purged");
     let _ = vm.stop_blocking();
 }
 
@@ -181,7 +181,7 @@ fn load_beam_bytes_reports_old_code_in_use() {
 fn load_beam_future_dropped_mid_load_still_loads() {
     let (vm, gate) = gated_vm();
     let node = vm.node();
-    let mut load = Box::pin(node.load_beam_bytes_async(&GATED));
+    let mut load = Box::pin(node.load_beam_bytes(&GATED));
     let polled = load.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(matches!(polled, Poll::Pending));
     gate.recv_timeout(TIMEOUT).expect("on_load starts");
@@ -201,15 +201,15 @@ fn load_beam_bytes_reports_a_vm_that_stops_mid_load() {
         .expect("runtime");
     let blocked = {
         let node = node.clone();
-        std::thread::spawn(move || node.load_beam_bytes(&GATED))
+        std::thread::spawn(move || node.load_beam_bytes_blocking(&GATED))
     };
     gate.recv_timeout(TIMEOUT).expect("on_load starts");
     let _ = vm.stop_blocking();
     let loaded = blocked.join().expect("loading thread");
     assert!(matches!(loaded, Err(EvalError::VmStopped)), "{loaded:?}");
-    let loaded = node.load_beam_bytes(&GATED);
+    let loaded = node.load_beam_bytes_blocking(&GATED);
     assert!(matches!(loaded, Err(EvalError::VmStopped)), "{loaded:?}");
-    let loaded = runtime.block_on(node.load_beam_bytes_async(&GATED));
+    let loaded = runtime.block_on(node.load_beam_bytes(&GATED));
     assert!(matches!(loaded, Err(EvalError::VmStopped)), "{loaded:?}");
 }
 

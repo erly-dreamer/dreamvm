@@ -223,7 +223,7 @@ async fn standalone_vm_agrees_on_is_alive_export_and_callability() {
 
     plain
         .node()
-        .load_beam_bytes(include_bytes!("../fixtures/sdk_is_alive_probe.beam"))
+        .load_beam_bytes_blocking(include_bytes!("../fixtures/sdk_is_alive_probe.beam"))
         .expect("load committed sdk_is_alive_probe fixture");
     let beam_probe: (bool, bool, bool) = plain
         .node()

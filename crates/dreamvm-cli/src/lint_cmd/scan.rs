@@ -937,6 +937,7 @@ const BLOCKING_TWINS: &[&str] = &[
     "process_summary_blocking",
     "send_blocking",
     "cast_blocking",
+    "load_beam_bytes_blocking",
     "summary_blocking",
     "multi_call_blocking",
 ];

@@ -2142,7 +2142,7 @@ fn publish_dep_ebin(
     for (loaded, beam) in beam_paths.iter().enumerate() {
         let bytes =
             std::fs::read(beam).map_err(|err| format!("cannot read {}: {err}", beam.display()))?;
-        node.load_beam_bytes(&bytes).map_err(|err| {
+        node.load_beam_bytes_blocking(&bytes).map_err(|err| {
             format!(
                 "cannot load {}: {err} ({loaded} of {} modules loaded; the code path is unchanged)",
                 beam.display(),
@@ -4407,7 +4407,7 @@ fn beam_outer_watch_loop(
                                                 if ep.extension().is_some_and(|e| e == "beam")
                                                     && let Ok(bytes) = std::fs::read(&ep)
                                                 {
-                                                    let _ = live.node.load_beam_bytes(&bytes);
+                                                    let _ = live.node.load_beam_bytes_blocking(&bytes);
                                                 }
                                             }
                                         }
@@ -4547,7 +4547,7 @@ fn beam_outer_watch_loop(
                         .map_err(|err| err.to_string())
                         .and_then(|bytes| {
                             live.node
-                                .load_beam_bytes(&bytes)
+                                .load_beam_bytes_blocking(&bytes)
                                 .map_err(|err| err.to_string())
                         });
                     match loaded {

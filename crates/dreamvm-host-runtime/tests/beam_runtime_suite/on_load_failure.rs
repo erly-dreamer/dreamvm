@@ -50,7 +50,7 @@ fn host_load_reports_a_refused_on_load() {
         Vm::start_blocking(VmConfig::new().library_dir(otp.root().join("lib"))).expect("VM boots");
     let node = vm.node();
 
-    let loaded = node.load_beam_bytes(include_bytes!("../../fixtures/on_load_refused.beam"));
+    let loaded = node.load_beam_bytes_blocking(include_bytes!("../../fixtures/on_load_refused.beam"));
     assert!(
         matches!(
             &loaded,
@@ -74,7 +74,7 @@ fn host_load_reports_a_load_that_meets_a_running_on_load() {
     let node = vm.node().clone();
 
     // The first load waits about a second for its `on_load` to accept it.
-    let first = std::thread::spawn(move || node.load_beam_bytes(SLOW));
+    let first = std::thread::spawn(move || node.load_beam_bytes_blocking(SLOW));
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while vm.node().whereis("on_load_slow_running").is_none() {
         assert!(
@@ -84,7 +84,7 @@ fn host_load_reports_a_load_that_meets_a_running_on_load() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let started = std::time::Instant::now();
-    let second = vm.node().load_beam_bytes(SLOW);
+    let second = vm.node().load_beam_bytes_blocking(SLOW);
     assert!(
         matches!(
             &second,

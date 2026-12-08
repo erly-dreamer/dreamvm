@@ -1041,7 +1041,7 @@ async fn review_regressions_stacktrace_process_info_purge_drop_and_external_recv
             );
             assert!(erlc_out.status.success(), "erlc tmp_tail_mod failed");
             let beam_bytes = std::fs::read(tmp_dir.path().join("tmp_tail_mod.beam")).unwrap();
-            proc.node().load_beam_bytes(&beam_bytes).unwrap();
+            proc.node().load_beam_bytes_blocking(&beam_bytes).unwrap();
 
             let (t_tx, t_rx) = tokio::sync::oneshot::channel::<()>();
             let t_rx_slot = Arc::new(std::sync::Mutex::new(Some(t_rx)));
@@ -1083,7 +1083,7 @@ async fn review_regressions_stacktrace_process_info_purge_drop_and_external_recv
                 other => panic!("expected tail_parked, got {other:?}"),
             };
             // Reload `tmp_tail_mod` so v1 moves to `Old` generation:
-            proc.node().load_beam_bytes(&beam_bytes).unwrap();
+            proc.node().load_beam_bytes_blocking(&beam_bytes).unwrap();
             let holds_old: bool = proc
                 .apply(
                     "erlang",

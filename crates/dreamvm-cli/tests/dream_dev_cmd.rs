@@ -1381,7 +1381,7 @@ config_change(Changed, New, Removed) ->
     // Load the OTP-compiled probe beams explicitly on the running DREAM VM.
     for mod_file in ["application.beam", "partial_cb.beam"] {
         let bytes = std::fs::read(probe_ebin.join(mod_file)).unwrap();
-        node.load_beam_bytes(&bytes).expect("load probe beam");
+        node.load_beam_bytes_blocking(&bytes).expect("load probe beam");
     }
 
     // 0. Unknown application inventory (`loaded_applications/0` failure) must return Err,
@@ -1755,7 +1755,7 @@ get_file(Path) ->
         "erl_prim_loader.beam",
     ] {
         let bytes = std::fs::read(probe_ebin.join(mod_file)).unwrap();
-        probe_node.load_beam_bytes(&bytes).expect("load probe beam");
+        probe_node.load_beam_bytes_blocking(&bytes).expect("load probe beam");
     }
 
     // 4a. `file:consult/1` returns `{error, enotdir}` while `erl_prim_loader:get_file/1` succeeds.

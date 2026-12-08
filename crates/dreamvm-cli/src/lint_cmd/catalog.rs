@@ -214,12 +214,14 @@ cannot select the async twin automatically because the same facade handles are\n
 also valid on ordinary OS threads.\n\
 \n\
 Flagged: `call_blocking`, `compile_and_load_blocking`, `eval_blocking`,\n\
-`send_blocking`, `cast_blocking`, `multi_call_blocking`,\n\
+`load_beam_bytes_blocking`, `send_blocking`, `cast_blocking`,\n\
+`multi_call_blocking`,\n\
 and typed introspection's `_blocking` twins called inside an `async fn` or a `#[bif]` fn.\n\
 \n\
-Blessed: use the async twin (`call`, `compile_and_load`, `eval`, `send`,\n\
-`cast`) from an async process or a `#[bif(..., reentrant)]` callback\n\
-that can suspend. A plain synchronous BIF cannot await. `reply` is already\n\
+Blessed: use the async twin (`call`, `compile_and_load`, `eval`,\n\
+`load_beam_bytes`, `send`, `cast`) from an async process or a\n\
+`#[bif(..., reentrant)]` callback that can suspend. A plain synchronous BIF\n\
+cannot await. `reply` is already\n\
 synchronous and safe in async contexts. Use `spawn_blocking` when async\n\
 code must compose a synchronous API. The runtime boundary is the backstop; this\n\
 lint catches the common shapes before they ship.",

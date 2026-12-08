@@ -429,7 +429,7 @@ fn load_beam(
     what: &str,
     bytes: &[u8],
 ) -> Result<(), (u8, String)> {
-    node.load_beam_bytes(bytes)
+    node.load_beam_bytes_blocking(bytes)
         .map(drop)
         .map_err(|e| (EXIT_EXCEPTION, format!("cannot load {what}: {e}")))
 }

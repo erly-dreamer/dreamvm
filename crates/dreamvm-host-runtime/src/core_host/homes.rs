@@ -13860,7 +13860,7 @@ mod custody_unit_tests {
             .expect("run erlc");
         assert!(status.success());
         let beam = std::fs::read(src_dir.path().join("thread_apply_mail_probe.beam")).unwrap();
-        node.load_beam_bytes(&beam).unwrap();
+        node.load_beam_bytes_blocking(&beam).unwrap();
 
         // Spawn a BEAM target on the single scheduler so it sends the reply and
         // exits in the same turn, deterministically enqueueing the private DOWN
@@ -14996,7 +14996,7 @@ backlog(PortBin) ->
                 .start_application("kernel"),
         )
         .expect("VM boots kernel");
-        vm.node().load_beam_bytes(&probe()).expect("probe loads");
+        vm.node().load_beam_bytes_blocking(&probe()).expect("probe loads");
         let answer: erly_symbols::Atom = vm
             .node()
             .eval_blocking(
@@ -15054,7 +15054,7 @@ backlog(PortBin) ->
         )
         .expect("VM boots kernel");
         let node = vm.node();
-        node.load_beam_bytes(&probe()).expect("probe loads");
+        node.load_beam_bytes_blocking(&probe()).expect("probe loads");
         let timeout = Duration::from_secs(30);
         let none: [OwnedTerm; 0] = [];
         let answer: erly_symbols::Atom = node

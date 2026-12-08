@@ -499,8 +499,8 @@ fn shipped_adapter_beam_modules_load_and_export_use_macro_and_mount_view() {
     assert!(ADAPTER_EX.contains("defmodule DreamVM.LiveView.Adapter do"));
 
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
-    let lv_mod = vm.node().load_beam_bytes(LIVEVIEW_BEAM).unwrap();
-    let adapter_mod = vm.node().load_beam_bytes(ADAPTER_BEAM).unwrap();
+    let lv_mod = vm.node().load_beam_bytes_blocking(LIVEVIEW_BEAM).unwrap();
+    let adapter_mod = vm.node().load_beam_bytes_blocking(ADAPTER_BEAM).unwrap();
     assert_eq!(lv_mod, atom(dreamvm_liveview::adapter::LIVEVIEW_MODULE));
     assert_eq!(adapter_mod, atom(dreamvm_liveview::adapter::ADAPTER_MODULE));
 

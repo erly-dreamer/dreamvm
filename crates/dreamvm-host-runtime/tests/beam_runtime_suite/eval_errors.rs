@@ -319,7 +319,7 @@ fn fiber_and_eval_attribute_body_undef_after_self_delete_as_caught() {
                         body: Box<
         dyn FnOnce(&mut dreamvm_host_runtime::Fiber<'_>) -> bool + Send + 'static,
     >| {
-        node.load_beam_bytes(beam).expect("reload probe module");
+        node.load_beam_bytes_blocking(beam).expect("reload probe module");
         let (tx, rx) = mpsc::channel();
         node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             let _ = tx.send(body(fiber));

@@ -654,13 +654,13 @@ fn live_vm_compile_erl_invalidates_cache_on_direct_node_code_path_and_load_mutat
         20
     );
 
-    // 2. Direct `live.node().load_beam_bytes(...)` loading a new module must
+    // 2. Direct `live.node().load_beam_bytes_blocking(...)` loading a new module must
     // bypass the warm cache and compile against the newly loaded helper.
     let live_load_mut =
         LiveVm::start(make_staged_vm()).expect("start live VM for direct load_beam_bytes mutation");
     live_load_mut
         .node()
-        .load_beam_bytes(&helper_v20.bytes)
+        .load_beam_bytes_blocking(&helper_v20.bytes)
         .expect("load helper directly on node");
     let compiled_after_load = live_load_mut
         .compile_erl(target_src, Duration::from_secs(30))
@@ -679,13 +679,13 @@ fn live_vm_compile_erl_invalidates_cache_on_direct_node_code_path_and_load_mutat
         20
     );
 
-    // 3. Direct `live.node().load_beam_bytes(...)` replacing an already-staged
+    // 3. Direct `live.node().load_beam_bytes_blocking(...)` replacing an already-staged
     // module must also bypass the warm cache.
     let live_replace_mut =
         LiveVm::start(make_staged_vm()).expect("start live VM for staged module replacement");
     live_replace_mut
         .node()
-        .load_beam_bytes(&pt_v30.bytes)
+        .load_beam_bytes_blocking(&pt_v30.bytes)
         .expect("replace staged parse transform directly on node");
     let compiled_after_replace = live_replace_mut
         .compile_erl(target_src, Duration::from_secs(30))
