@@ -1,76 +1,44 @@
 # OTP parity gaps and deferrals
 
-This is the authoritative register of every known way DREAM's behaviour differs
-from pinned OTP 29.1.2: what diverges, why, and how each live gap is tracked.
-The per-module coverage snapshot lives in
-[`beam-compat-matrix.md`](beam-compat-matrix.md).
+Use this register when the same compiled BEAM code behaves differently on
+DREAM and **OTP 29.1.2**. An `ADDRESS` entry describes a known implementation
+gap. A `VERIFY` entry marks behaviour that still needs a comparison against OTP.
 
-DREAM targets full OTP parity. A deviation is treated as a bug unless it is
-documented here as additive, intentional, or out-of-domain, or in
-[`otp-implementation-differences.md`](otp-implementation-differences.md) as an
-unspecified implementation-defined detail (such as 61-bit small integers, map
-and atom iteration order, physical heap word counts, or reduction scaling).
-Completed or rejected findings leave the live register; durable proof belongs in
-the compatibility matrix and the relevant crate's current-capability
-documentation.
+- [Known gaps](#address-parity-gaps-to-close) and [behaviour awaiting verification](#verify-behavior-still-to-prove)
+- [Optional capabilities](#feature-flag-explicit-optional-capabilities) and [externally constrained features](#deferred-genuine-external-constraints)
+- [Intentional safety and behaviour differences](#intentional-deviations)
+- [Permanent scope boundaries](#out-of-domain-durable-boundaries)
 
-OTP pin: **29.1.2**.
-
-> **Crash avoidance and memory safety.** The [intentional deviations](#intentional-deviations)
-> include four cases where pinned OTP can terminate the emulator and two where
-> native code can read uninitialized memory.
->
-> - For a flag map that `socket:ioctl(S, sifflags, Name, Flags)` cannot encode,
->   DREAM returns `{error, {invalid, {ioctl_flag, _}}}`.
-> - For a valid OTP-small `bs_init_writable` hint above DREAM's binary limit,
->   DREAM raises `error:system_limit` before allocating.
-> - At the atom-table cap, the creating process gets `error:system_limit`, a
->   module load fails, or an incoming distribution connection closes, according
->   to which operation needed the atom.
-> - If a message match specification removes the last trace flag during a send
->   or receive, DREAM skips that session's trace event and completes the operation.
-> - For custom native tracers, DREAM calls the enable probe with three arguments
->   and the trace callback with five, so each receives the arguments it declares.
-> - For an incomplete frame header, `zstd:get_frame_header/1` returns
->   `{error, <<"Src size is incorrect">>}` before exposing any header fields.
+For coverage by module, consult the [BEAM compatibility matrix](beam-compat-matrix.md).
+For quantities OTP leaves unspecified, such as map iteration order or exact
+reduction counts, consult [OTP implementation differences](otp-implementation-differences.md).
 
 ## Taxonomy
 
-Each deviation is classified as one of:
-
-- **ADDRESS**: a real parity gap to close.
-- **VERIFY**: expected to work but unproven; proved (or converted to ADDRESS)
-  by a differential test against live OTP.
-- **FEATURE-FLAG**: a heavy or host-dependent optional that ships
-  present-but-off, enabled deliberately.
-- **DEFERRED**: a genuine external constraint (an upstream library cannot
-  express it, or matching OTP would compromise the safe-Rust posture).
-- **OUT-OF-DOMAIN**: a durable ownership boundary (external client libraries,
-  arbitrary C-NIF loading, hostile-tenant isolation, C-BEAM internals).
+Read the classification alongside the observed behaviour. `ADDRESS` and
+`VERIFY` track open parity work. `FEATURE-FLAG` covers optional or
+host-dependent capabilities, and `DEFERRED` records a constraint that limits
+what DREAM can provide today. `OUT-OF-DOMAIN` identifies a lasting scope
+boundary. An intentional deviation documents the result DREAM deliberately
+returns and the reason for that choice.
 
 ## Parity principle
 
-A deviation is only acceptable when it falls under DEFERRED, OUT-OF-DOMAIN, a
-trivial detail no realistic OTP build can observe, or a FEATURE-FLAG opt-in.
+Erlang, Elixir, and Gleam libraries can depend on exact return values,
+exceptions, and message order. A difference in specified behaviour is a bug
+unless the register documents why DREAM deliberately handles it differently.
+An operation can be missing even if no current application exercises it.
 
-**"No consumer yet", "later", or "when a workload needs it" is not a valid
-reason to defer parity.** DREAM is a general-purpose BEAM runtime: a user who
-hits a missing OTP feature should not silently encounter broken behavior.
-Consumer, workload, and measurement triggers apply to optimization work, not to
-skipping documented OTP semantics.
-
-The stock `dreamvm` CLI retains jemalloc, Cranelift JIT native execution,
-and the embedded OTP/Elixir bundle. Regular expressions (`re`) run natively in
-every BEAM profile through DREAM's safe pure-Rust `erly-pcre2` engine with no C
-toolchain requirement. The curated C crypto backend is different: `c-openssl`
-is a default-off optional Cargo feature, forwarded by the CLI as `c-openssl`,
-still default-off. That keeps the C-only crypto tail reachable by opt-in while
-the ordinary build stays free of a host OpenSSL dependency. Enabling it is not
-"full parity": the DEFERRED and OUT-OF-DOMAIN rows below are untouched by it.
+The stock `dreamvm` CLI uses jemalloc, the Cranelift JIT, and an embedded
+OTP/Elixir bundle. All BEAM profiles run regular expressions (`re`) with
+the safe Rust `erly-pcre2` engine. The optional `c-openssl` Cargo feature
+adds crypto algorithms that require a host OpenSSL installation. The CLI
+leaves it off by default.
 
 ## Detailed register
 
-Every known live deviation follows, grouped by classification.
+The open work below records what a caller can observe and, where available,
+the differential test that compares it with pinned OTP.
 
 ### ADDRESS: parity gaps to close
 
@@ -109,8 +77,8 @@ Every known live deviation follows, grouped by classification.
 - **`list_to_pid/1` serials stop at 24 bits.** OTP accepts any 32-bit serial, so
   `list_to_pid("<0.1.16777216>")` answers a pid there. A DREAM local pid word
   holds a serial below 2^24 beside its scheduler home and generation, so the
-  same text is `badarg`. Closing the gap is a change to the local pid layout in
-  `dreamvm-core-word` and to the routing that reads it, not to the parser.
+  same text is `badarg`. Closing the gap requires changes to the local pid representation and
+  the routing code that reads its serial.
 
 - **`process_info(Pid, parent)` is always `undefined`.** OTP reports the pid of
   the process that spawned `Pid` (`init` for the processes boot starts); only
@@ -324,6 +292,8 @@ of each surface matches pinned OTP:
 
 No open rows.
 
+## Optional capabilities and external constraints
+
 ### FEATURE-FLAG: explicit optional capabilities
 
 The optional C crypto backend (`c-openssl`) is default-off in both the library
@@ -374,9 +344,31 @@ a blocker (many teams use `observer_cli`, a pure-Erlang TUI that auto-loads).
 | Exact numeric value of large-map `erts_internal:map_next/3` paths | `maps` / `erts_internal` | Large-map paths decode packed child indices against DREAM's canonical routing-hash trie. Negative Small paths use their unsigned immediate payload; negative boxed paths raise `badarg`. OTP's private hash bits and raw numeric path sequence are not portable between VM implementations. Public `maps` iterators round-trip their own paths; hand-authored paths can select different associations or fail against different trie geometry. See [OTP implementation differences](otp-implementation-differences.md) for map iteration guarantees. |
 | Backward (N-1) OTP stdlib selection | Release policy | Post-1.0, and about running against older OTP, not a current-pinned-parity gap. |
 
+## Intentional differences and scope boundaries
+
+Some OTP failure paths can terminate the emulator or read uninitialized
+memory. DREAM handles the following cases explicitly. The
+[intentional deviations](#intentional-deviations) give the full conditions
+and source citations.
+
+- For a flag map that `socket:ioctl(S, sifflags, Name, Flags)` cannot encode,
+  DREAM returns `{error, {invalid, {ioctl_flag, _}}}`.
+- For a valid OTP-small `bs_init_writable` hint above DREAM's binary limit,
+  DREAM raises `error:system_limit` before allocating.
+- At the atom-table cap, the creating process gets `error:system_limit`, a
+  module load fails, or an incoming distribution connection closes, according
+  to which operation needed the atom.
+- If a message match specification removes the last trace flag during a send
+  or receive, DREAM skips that session's trace event and completes the operation.
+- For custom native tracers, DREAM calls the enable probe with three arguments
+  and the trace callback with five, so each receives the arguments it declares.
+- For an incomplete frame header, `zstd:get_frame_header/1` returns
+  `{error, <<"Src size is incorrect">>}` before exposing any header fields.
+
 ### OUT-OF-DOMAIN: durable boundaries
 
-Not parity gaps, but durable ownership boundaries:
+These entries describe work that belongs to the host, external clients, or a
+specific emulator implementation.
 
 - `erl_interface` / `jinterface`: C/Java client libs for external programs,
   never loaded in-VM.
@@ -671,7 +663,7 @@ result OTP actually returns.
   incomplete headers (`code > 0`) with `{error, <<"Src size is incorrect">>}`
   and leaves valid complete headers matching OTP.
 
-### Open work and follow-ons
+## Open work and follow-ons
 
 The detailed rows above are authoritative for what each deviation is. Any newly
 discovered `ADDRESS` or `VERIFY` gap against pinned OTP is treated as a bug to

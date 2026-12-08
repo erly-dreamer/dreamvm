@@ -1,45 +1,36 @@
 # Concepts
 
-These pages explain why DREAM works the way it does: what the objects are, who
-owns what, and where each guarantee stops. You do not need them to get started
-(the [features overview](../features.md) and [guides](../guides/README.md) are
-the better first stop), but they answer the questions the guides assume.
-
-Unfamiliar terms are defined in the [glossary](../reference/glossary.md).
+A Rust service and an Erlang process can send each other messages inside the
+same VM. These pages explain what they share, who owns their state, and what
+happens when one waits, fails, or stops.
 
 ## Read in order
 
-Each page stands alone, and together they build the full mental model:
-
-1. [The process model](process-model.md): isolation, let-it-crash, and why
-   supervision makes recovery a property of structure rather than of code.
-2. [Ownership and lifetime](ownership-and-lifetime.md): who owns the VM, what
-   a handle is, and what cancelling an operation commits.
-3. [Where the two type systems meet](type-systems.md): why a codec exists,
-   what it checks, and where static typing stops.
-4. [Scheduling and fairness](scheduling.md): reductions, adaptive native BIF
-   fairness, and why Rust processes have three homes.
-5. [What BEAM compatibility means](beam-compatibility.md): the promise, why
-   differential testing is the mechanism, and what to do when behaviour
-   differs.
-6. [Trust and isolation boundaries](trust-and-isolation.md): which kind of
-   isolation each boundary provides, and which it does not.
-7. [Virtual actors (grains)](virtual-actors.md): keyed stateful actors
-   activated on demand and unloaded when idle, plus epoch fencing, call-chain
-   reentrancy, and journal replay.
+1. [The process model](process-model.md) explains how mailboxes keep state
+   private and how a supervisor helps a failed process start again.
+2. [Ownership and lifetime](ownership-and-lifetime.md) follows the VM, a
+   process, and the handle you use to reach it through shutdown.
+3. [Where the two type systems meet](type-systems.md) shows which Elixir
+   pattern matches a Rust value and what arrives when a message has another shape.
+4. [Scheduling and fairness](scheduling.md) explains how BEAM processes take
+   turns and where to put Rust code that needs to block.
+5. [What BEAM compatibility means](beam-compatibility.md) shows how to compare
+   the same compiled program on DREAM and Erlang/OTP.
+6. [Trust and isolation boundaries](trust-and-isolation.md) distinguishes a
+   process crash, a script quota, and an operating system security boundary.
+7. [Virtual actors (grains)](virtual-actors.md) explains how a caller can keep
+   using the same key after the worker that served it has gone idle.
 
 ## Coming from one side or the other
 
-- [Coming from Rust](../guides/coming-from-rust.md): vocabulary bridge and
-  reading path in Rust terms.
-- [Coming from Erlang, Elixir, or Gleam](../guides/coming-from-beam.md): the
-  same ground in BEAM terms.
+Start with [Coming from Rust](../guides/coming-from-rust.md) if processes and
+supervision are new to you, or [Coming from BEAM](../guides/coming-from-beam.md)
+if you're bringing an Erlang, Elixir, or Gleam application. You can look up
+terms from either ecosystem in the [glossary](../reference/glossary.md).
 
 ## Deeper reading
 
-- [Features overview](../features.md): capability tour with runnable excerpts
-  and starting links.
-- [Rust SDK reference](../reference/rust-sdk/README.md): exact error enums,
-  cancellation rules, and per-subsystem contracts.
-- [OTP implementation differences](../reference/otp-implementation-differences.md):
-  intentional internal choices where OTP leaves behaviour unspecified.
+Explore the [features overview](../features.md) for examples or pick a task
+from the [guides](../guides/README.md). For an exact contract, use the
+[Rust SDK reference](../reference/rust-sdk/README.md) or check the
+[OTP implementation differences](../reference/otp-implementation-differences.md).

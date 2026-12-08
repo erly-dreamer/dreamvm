@@ -1,13 +1,19 @@
 # Embed DREAM in a Rust application
 
-This page specifies the exact Rust SDK contracts for `Vm`, `VmConfig`,
-`BootError`, `RuntimeBundle`, `BeamEnvironment`, `ChildCommandPolicy`,
-`NamedVm`, `VmCluster`, resource ceilings, OS signals, and bounded shutdown.
+Add `dreamvm = "0.1"` to your host's Cargo dependencies to start a BEAM VM
+from Rust. Your application owns the `Vm` value and decides which code to
+load, which host facilities to share, and when to shut down.
 
-For a task-oriented guide to host-owned VMs and listener handoff, read
-[Embedding DREAM](../../guides/embedding.md) and
-[Ownership and lifetime](../../concepts/ownership-and-lifetime.md). For
-runnable multi-file projects, see [Examples](../../../examples/README.md).
+- [Construct a VM](#vm-lifecycle-and-vmconfig-constructors) or [diagnose a startup error](#startup-errors-booterror).
+- [Load application code](#development-code-paths-inline-erlang-compilation-and-application-boot) or [boot from an archive](#immutable-runtimebundle-archives).
+- [Set the child environment and command policy](#isolated-beamenvironment-and-childcommandpolicy) or [restrict scripts](#sandboxed-scripts-and-vmisolate).
+- [Lend a Tokio runtime](#lending-a-tokio-runtime-and-running-multiple-local-vms) or [join a distributed cluster](#run-as-a-distributed-node).
+- [Set resource limits and OS signals](#resource-ceilings-slice-budgets-arguments-and-os-signals), [share Rust values](#share-rust-values-inside-one-vm), or [stop the VM](#explicit-shutdown-vmstop-and-shutdownerror).
+
+For a working host, follow the [embedding guide](../../guides/embedding.md) or
+try the [examples](../../../examples/README.md). The
+[ownership and lifetime concept](../../concepts/ownership-and-lifetime.md)
+explains which handles can outlive a process.
 
 ## `Vm` lifecycle and `VmConfig` constructors
 
@@ -21,8 +27,7 @@ VM alive, and operations on a stopped VM return `VmStopped`.
 - `Vm::stop(self).await` / `Vm::stop_blocking(self)`: stop Rust supervision
   trees, drain bounded scheduler work within `drain_timeout`, and join
   scheduler threads (`ShutdownOutcome::{Drained, TimedOut, Halted { status }}`).
-  Dropping `Vm` without calling `stop` tears down immediately without waiting
-  for the cooperative drain.
+  Dropping `Vm` skips the cooperative drain and proceeds to teardown.
 - `Vm::run(config, f).await` / `Vm::run_blocking(config, f)`: scope a VM to one
   closure and guarantee bounded `stop` on both `Ok` and `Err` returns. The
   async `run` returns the closure's result with the stop's
@@ -559,11 +564,11 @@ assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 `stop` returns `Err(ShutdownError)` only when the background shutdown task
 fails: `HostTaskCancelled` or `HostTaskPanicked` (each carrying the Tokio join
 error) with the `tokio` feature, or `JoinFailed` without it.
-`ShutdownOutcome::Drained` confirms bounded scheduler work and hosted state
-retired within the budget; `TimedOut` reports that the deadline elapsed before
-all destructors or blocked callbacks finished. Because `stop` joins scheduler
-threads cooperatively, use a separate OS process when shutdown needs a hard
-kill bound against untrusted blocking code.
+`ShutdownOutcome::Drained` means the cooperative drain finished within its
+budget. At the deadline the VM terminates the remaining processes and reports
+`TimedOut`. Stop hooks, resource cleanup, and scheduler and process-thread
+joins still run, so a blocked thread process can delay the return from
+`stop`. Use a separate OS process when you need an enforceable kill deadline.
 
 ## Sandboxed scripts and `VmIsolate`
 

@@ -1,98 +1,71 @@
 # Scheduling and fairness
 
-The BEAM runs millions of processes on a handful of OS threads and still
-answers a request that arrived a moment ago. That is a consequence of the VM
-being able to take a thread back.
+A BEAM process can wait for a message while another process uses the same
+operating system (OS) thread. In Erlang and Elixir the VM manages that handoff.
+When you bring a Rust function into the VM, how it waits determines whether
+other processes on that scheduler can keep running.
 
 ## Preemption without cooperation
 
-Most concurrency runtimes are cooperative: a task runs until it yields, and a
-task that never yields owns its thread until it finishes. Under load, one
-expensive operation delays everything sharing that thread.
+The VM accounts for bytecode work in units called *reductions*. When a
+runnable process uses its budget, the scheduler can give another process a
+turn. An Erlang loop therefore doesn't need an explicit yield. The budget
+measures work, so it doesn't promise a turn will finish in a fixed number of
+milliseconds.
 
-The BEAM charges each process *reductions* for the work it performs and
-suspends it when the budget runs out. Nothing in the process asked to yield;
-the VM took the thread back. Latency therefore stays bounded by the budget
-rather than by the worst-behaved piece of code in the system.
-
-`erlang:system_info(context_reductions)` reports the VM's current budget
-for one scheduler turn. The default is 4,000 reductions. If you set
-`vm.slice_reductions` to 800, BEAM code reads back 800. Changing the budget
-on a running VM with `Node::set_slice_reductions` also updates that query.
-
-Isolation stops a failure from spreading, and preemption stops a *slow* process
-from starving its neighbours. For exact `erlang:suspend_process/1` and
-`receive ... after` parked-receive deadline details, see the
-[BEAM compatibility matrix](../reference/beam-compat-matrix.md),
-[OTP implementation differences](../reference/otp-implementation-differences.md),
-and [OTP parity gaps](../reference/otp-parity-gaps.md).
+DREAM defaults to 4,000 reductions per turn. Set `vm.slice_reductions` to
+800 and Erlang's `erlang:system_info(context_reductions)` reports 800.
+Adjusting the budget on a running VM with Rust's `Node::set_slice_reductions`
+also changes what Erlang sees.
 
 ## Native code and adaptive fairness
 
-Reduction accounting works because the VM executes BEAM bytecode and native JIT
-code at checked loop and call boundaries. Natively compiled Rust BIFs are
-opaque until they return, so DREAM monitors them at the boundary:
+DREAM can check the budget while running BEAM code. A normal Rust built-in
+function (BIF) keeps the scheduler thread until it returns, so even a process
+that has used its budget can hold up the next turn.
 
-- A `#[bif]` charges 1 reduction by default and calibrates live scheduler
-  reduction costs automatically from observed thread CPU time and input size.
-- A BIF whose internal work scales beyond its input can charge explicitly with
-  `ctx.charge_bytes`, `ctx.charge_items`, or `ctx.charge_work`.
-- A turn that runs past `2 ms` is recorded as a slice-overrun event, without
-  billing extra reductions; native calls routinely exceeding `1 ms` emit a
-  fairness warning. Fairness comes from calibration: a call that measures slow
-  bills a correspondingly larger cost, up to a whole slice, so its process
-  yields sooner.
-- Work that blocks or exceeds sub-millisecond latency belongs on a dirty
-  scheduler, an async process, or a dedicated thread process.
-- For deterministic simulation (`dreamvm test --sim`), DREAM uses cooperative
-  virtual-clock scheduling (`SimCluster` and fixed reduction rules) without
-  reading host wall clocks, and shrinks multi-node failure schedules via delta
-  debugging. Separate in-process `VmIsolate` instances enforce hard reduction
-  caps through fuel budgets.
+A function declared with `#[bif]` starts with a default charge of one
+reduction. DREAM uses observed thread CPU time and input size to calibrate
+the charge. A function can also report work with `ctx.charge_bytes`,
+`ctx.charge_items`, or `ctx.charge_work`. Charging more brings the next
+yield closer once the call returns.
+
+DREAM records a slice overrun when a turn runs past 2 ms. Repeated slow
+native calls can trigger a fairness warning around 1 ms of CPU time. Move
+expensive or blocking calls to a separate worker pool (a dirty scheduler).
+In deterministic simulation, fixed reduction rules and a virtual clock let
+the scheduler replay a run without relying on host timing.
 
 ## Three homes because Rust suspends three ways
 
-The BEAM has one execution model, so an Erlang process needs no choice about
-where it runs. Rust arrives with three ways to wait, and DREAM gives each a
-matching process home while keeping one uniform `Pid` and mailbox model:
+A Rust process has a pid and a mailbox whichever *home* runs its body. A
+sender can use the same protocol with all three. Choose the home by looking
+at the operation that makes the receiver wait.
 
-| Process home | How it waits | Scheduler placement | Best fit |
-| --- | --- | --- | --- |
-| **Async** (`ProcessSpec::async_task`) | `.await` futures | Polled on a DREAM scheduler; Tokio's context (owned or borrowed runtime) supplies timers and I/O | Network I/O, HTTP, database clients, timers |
-| **Thread** (`ProcessSpec::thread`) | Blocking syscalls or FFI | Admission-bounded OS thread pool (`thread_ceiling`) | Blocking C libraries, synchronous disk or CPU work |
-| **Fiber** (`ProcessSpec::fiber`, `fiber` feature) | Sequential mailbox `recv` | VM scheduler coroutine stack | Sequential protocols and direct BEAM calls |
-
-```rust,ignore
-// All three homes expose the same ProcessHandle, Pid, links, and monitors:
-let io_worker = node.spawn_process(ProcessSpec::async_task(run_http_client)).await?;
-let pdf_worker = node.spawn_process(ProcessSpec::thread(run_blocking_pdf)).await?;
-let seq_worker = node.spawn_process(ProcessSpec::fiber(run_state_machine)).await?;
-```
-
-An async process yields only where an `.await` actually waits: blocking inside
-a poll step stalls the DREAM scheduler thread, and an `.await` on a future that
-is already ready continues without yielding. A fiber gives you a sequential
-*style*, not permission to block; a thread
-process makes blocking safe by giving it a private OS thread bounded by
-`thread_ceiling`. Dirty schedulers serve the same purpose for BIFs: a separate
-pool where work that would monopolize a normal scheduler thread can run without
-stalling other processes.
+- **Async** (`ProcessSpec::async_task`) suits an HTTP client or timer. DREAM
+  polls the future on a scheduler thread, and Tokio supplies I/O and timers.
+  An `.await` that returns pending frees the scheduler. An already-ready
+  future continues in the same poll.
+- **Thread** (`ProcessSpec::thread`) suits a synchronous library that blocks
+  the calling thread. The process gets a dedicated OS thread, and
+  `thread_ceiling` limits how many can run at once.
+- **Fiber** (`ProcessSpec::fiber`, with the `fiber` feature) suits a sequential
+  protocol. A mailbox receive can park the Rust stack and let another process
+  run until a message arrives.
 
 ## Why blocking is expensive on a scheduler thread
 
-Blocking a thread in a thread-per-request server delays one request. Blocking a
-scheduler thread delays every process assigned to that scheduler, none of which
-is related to the work being done.
+If a fiber calls a blocking database client, even a process with its reply
+already queued can end up waiting for the database. A fiber receive hands the
+thread back to the scheduler. A blocking system call keeps it occupied.
 
-The cost lands on unrelated callers as tail latency far from the code that
-caused it. Moving blocking work to `ProcessSpec::thread` or `schedule = "dirty_io"`
-keeps normal schedulers responsive.
+For a blocking client with a mailbox, use a thread process. For a bounded
+blocking I/O operation called directly from BEAM, a dirty I/O BIF can run the
+work on a separate pool. The [process homes contract](../reference/rust-sdk/process-homes.md)
+spells out which operations can park each kind of caller.
 
 ## Related
 
-- [Process homes](../guides/process-homes.md) covers choosing a home and what
-  counts as a yield point in each home.
-- [Process homes contract](../reference/rust-sdk/process-homes.md) defines the
-  exact waiting and suspension rules.
-- [Performance and scheduling](../guides/performance.md) covers measurement and
-  message-shape costs.
+- [Process homes](../guides/process-homes.md) walks through choosing a home for a Rust worker.
+- [Performance and scheduling](../guides/performance.md) covers measuring scheduler and message costs.
+- The [BEAM compatibility matrix](../reference/beam-compat-matrix.md) covers explicit process suspension and receive timeouts.

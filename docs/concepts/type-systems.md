@@ -1,97 +1,81 @@
 # Where the two type systems meet
 
-Rust checks types when it compiles. The BEAM checks them when it runs, if at
-all: any process may send any term to any mailbox, and finding out whether it
-was the term you expected is your problem.
-
-DREAM puts both in one runtime, so there is a line where one set of guarantees
-stops and the other begins. Knowing where that line is explains the codec's
-design.
+A Rust sender can name the type of reply it expects. An Elixir receiver can
+match the same request as a tuple or a map. The two sides agree on the shape
+of a BEAM value, so neither needs a second message format.
 
 ## Terms are the shared currency
 
-Everything crossing between Rust and BEAM code is a BEAM term: an atom, an
-integer, a binary, a list, a tuple, a map, or a pid. Rather than serialising
-into a private wire format, `Encode` and `Decode` map Rust structs and enums
-directly onto shapes BEAM code already pattern-matches.
+A *term* is a BEAM value, such as a number, a binary, a tuple, or a map.
+DREAM's `Encode` and `Decode` traits translate between terms and Rust values.
+Here two Rust declarations choose shapes an Elixir process can match directly.
 
-```rust,ignore
-#[derive(Encode, Decode)]               // Default: BEAM map %{sku: "book", qty: 2}
-struct OrderLine { sku: String, qty: u32 }
+```rust
+use dreamvm::prelude::*;
 
 #[derive(Encode, Decode)]
-#[term(tuple)]                          // Tuple: {:check_quota, 3}
-struct CheckQuota { cost: u32 }
+struct OrderLine {
+    sku: String,
+    qty: u32,
+}
+
+#[derive(Encode, Decode)]
+#[term(tuple)]
+struct CheckQuota {
+    cost: u32,
+}
 ```
 
 ```elixir
-# Elixir matches the exact shapes directly:
 %{sku: "book", qty: qty} = order_line
 {:check_quota, cost} = request
 ```
 
-The derives let you choose a representation explicitly because `#[term(tuple)]`
-and the default map shape determine whether BEAM code matches your data
-positionally or by key.
+The first pattern reads a quantity by its key. The second reads the value
+after the `:check_quota` tag, which the Rust derive takes from the type name.
 
 ## The map-or-tuple choice is a real tradeoff
 
-The two representations carry the tradeoff BEAM developers already make.
+Use a tagged tuple when both sides agree on a fixed record. The decoder
+checks the tag and the number of fields before reading them in order.
 
-A tuple is compact and matches positionally, which is precise and breaks the
-moment the shape changes. A map tolerates extra keys and missing optional
-fields, which survives schema growth and matches loosely.
-
-Choose per message based on whether the protocol is a fixed record (such as a
-Gleam record or Erlang tagged tuple) or an evolving interface.
+A map gives each field a name and leaves room to add another one. The derived
+Rust decoder ignores extra keys. A field declared as `Option<T>` can be
+absent, so an older sender can still talk to a receiver that has added an
+optional field.
 
 ## Static typing holds inside your process
 
-Within a Rust process, the compiler does its usual work. A `Request` type
-declares its reply with `#[reply(T)]`, so a call site knows its own return type
-and a protocol change breaks the build rather than a production request.
-
-The pairing is checked once, where the types are defined, rather than at every
-call site.
+A Rust request that derives `Request` declares its reply with `#[reply(T)]`.
+The compiler then knows which type a successful call returns. If the reply
+type changes, call sites that use the old type get a compile-time error.
 
 ## And stops at the mailbox
 
-A mailbox accepts anything. Your process declared a protocol; the sender may
-never have heard of it.
-
-`Delivery::Foreign` is where DREAM makes that boundary explicit. A message that
-matches neither an OTP envelope nor your protocol arrives whole, as the
-original term, and your code decides what to do. Dropping it silently would
-lose data, and failing the receive would turn a routine event into a crash.
-
-Treat `Foreign` as a normal branch to write, not an error path: typed inside,
-dynamic at the edge.
+A mailbox can also receive a term from a sender that knows nothing about the
+Rust declaration. In a typed receive loop DREAM recognizes standard process
+messages and tries to decode application messages. If a term matches neither,
+`Delivery::Foreign` gives you the whole term, including the envelope of an
+unrecognized call. You can inspect it, log it, or handle another protocol.
 
 ## Atoms are restricted by construction
 
-`atom()` accepts only string literals. Atoms are interned and never garbage
-collected, so creating them from untrusted input exhausts the atom table and
-can take a VM down. Restricting the convenient constructor to literals makes
-dynamic creation explicit: `Node::intern_atom` exists, returns a `Result`, and
-puts the atom-limit failure somewhere you can handle it.
-
-The same pattern recurs across the SDK: the convenient path is the safe one,
-and operations with resource limits expose their failure mode directly.
+A BEAM atom is a name such as `:check_quota`. Once interned in a VM, it stays
+in the atom table for that VM's lifetime. Rust's `atom()` takes a string with
+a static lifetime, such as a literal. For a name you obtain at runtime,
+`Node::intern_atom` returns a result so you can handle a full table. Use a
+string or binary for open-ended values such as customer names.
 
 ## What this buys and what it costs
 
-You get compile-time checking of your own protocols, decode errors as typed
-values rather than panics, and Rust types that read like Rust rather than raw
-term manipulation.
-
-You do not get end-to-end static typing across the boundary, because the BEAM
-side is dynamic. DREAM gives a precise account of where static checking stops
-so your code handles the dynamic edge cleanly.
+You can change a Rust request and let the compiler find affected Rust
+callers. On the BEAM side, the tuple tag, arity (number of elements), or map
+keys are the contract. To check a change across languages, send the new value
+through the existing receiver and check that its pattern still matches and
+its reply still decodes.
 
 ## Related
 
-- [Messages and terms](../guides/messages-and-terms.md): the mapping in
-  practice.
-- [Messaging](../guides/messaging.md): `Delivery` and the receive loop.
-- [Calling BEAM from Rust](../guides/calling-beam-from-rust.md): the same codec
-  applied to calls into BEAM code.
+- [Messages and terms](../guides/messages-and-terms.md) walks through the codec.
+- [Messaging](../guides/messaging.md) shows how to handle each delivery in a receive loop.
+- [Calling BEAM from Rust](../guides/calling-beam-from-rust.md) uses the same codec for function arguments and results.

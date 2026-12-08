@@ -1,14 +1,17 @@
 # Choose where native Rust runs
 
-Every native DREAM process has a `Pid`, mailbox, links, monitors, optional
-registered name, and exit reason matching standard BEAM semantics. Its *process
-home* determines where the Rust body executes and how it yields without
-blocking VM schedulers.
+A Rust process has a BEAM process identifier (pid), a mailbox, and an exit
+reason. Its *home* determines which thread runs the Rust code and what happens
+to that thread while the process waits.
 
-For task-oriented walkthroughs, read the
-[process homes guide](../../guides/process-homes.md),
-[Getting started](../../guides/getting-started.md)
-([`01-rust-rate-limiter`](../../../examples/01-rust-rate-limiter/)), and the
+- [Compare the waiting mechanisms](#process-homes-and-waiting-mechanisms) or [implement a typed service](#typed-services-typedgenserver-and-asynchandlecall).
+- [Await I/O](#async-receive-loops-processspecasync_task), [run blocking code](#bounded-os-threads-processspecthread), or [park a fiber](#cooperative-scheduler-fibers-processspecfiber).
+- [Borrow a mailbox on the caller's task](#borrow-a-process-on-the-callers-task-nodewith_process).
+- [Work inside a BEAM call](#native-functions-bif-and-call-scoped-values) or [suspend and resume on the caller's pid](#same-pid-reentrant-bif-homes-bifasyncctx-biffiberctx-bifthreadctx).
+- [Handle exit, shutdown, and supervision](#shared-lifecycle-scheduler-safety-and-supervision).
+
+Follow the [process homes guide](../../guides/process-homes.md) to choose a
+home for your service, or compare the implementations in the
 [Rust process homes example](../../../examples/03-rust-process-homes/).
 
 ## Process homes and waiting mechanisms
@@ -17,7 +20,7 @@ For task-oriented walkthroughs, read the
 | --- | --- | --- | --- | --- |
 | `#[bif(typed)]` / `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
 | Reentrant `#[bif(typed)]` (`BifAsyncCtx`, `BifFiberCtx`, `BifThreadCtx`) | Calling `Pid`'s scheduler shard (`Async` / `Fiber`) or bounded OS thread (`Thread`) | `.await` / `sleep` / `apply` / `call` on `Bif*Ctx` | Yes | Shares caller `Pid`, pdict, and `64`-frame stack; no `recv` or `try_recv` |
-| `TypedGenServer` | Scheduler-owned `RustService` process (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
+| `TypedGenServer` | Service process on a DREAM scheduler (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
 | `ProcessSpec::async_task` | Future polled on a DREAM scheduler thread; Tokio supplies only the timer and I/O context | `.await` (`AsyncCtx` and Tokio I/O); an `.await` that waits frees the scheduler thread, while an already-ready one continues without yielding | Yes | Never block inside a poll step (it stalls the DREAM scheduler); do not call `*_blocking` `Node` methods directly |
 | `ProcessSpec::thread` | Dedicated OS thread | Blocking `ThreadCtx`, `Node::*_blocking`, and OS/FFI calls | Yes | Consumes one `VmConfig::thread_ceiling` permit |
 | `ProcessSpec::fiber` | Coroutine stack on a VM scheduler (`fiber` feature) | `Fiber` methods (`recv`, `call`, `sleep`, `apply`) | Yes | Only `Fiber` methods park; OS blocking stalls the scheduler |
@@ -412,7 +415,7 @@ with `'static`, and they share the same capability surface (`pid()`,
   process. `recv()` and `try_recv()` are intentionally absent so unread mailbox
   messages and any active BEAM `receive` scan cursor remain untouched across
   `apply`, `call`, and `sleep`.
-- **`CallWait` (`$gen_call`) deadline and reply behavior:** `cx.call(dest, req,
+- **Request deadlines and replies (`$gen_call`):** `cx.call(dest, req,
   timeout)` uses an alias-tagged `$gen_call` (`[alias | Ref]` and `{Ref,
   Reply}`) with post-timeout drain, leaving unrelated mailbox messages intact.
   `Duration::MAX` waits without a timer; finite durations round up to
@@ -431,7 +434,7 @@ with `'static`, and they share the same capability surface (`pid()`,
   BifCallError>` preserves caught BEAM exceptions (`BeamRaised`) with their
   original `(class, reason, stacktrace)` so `?` runs Rust destructors and
   re-raises verbatim into the outer BEAM caller.
-- **Depth limit (`MAX_ACTIVATION_DEPTH = 64`):** Nested `BEAM -> reentrant BIF
+- **Depth limit:** Nested `BEAM -> reentrant BIF
   -> BEAM` calls on a single `Pid` are bounded at `64` active frames. A 65th
   nested entry is rejected before argument decoding with `error:system_limit`.
 - **Thread pool saturation:** `schedule = "thread"` reserves a permit from

@@ -1,123 +1,97 @@
 # Ownership and lifetime
 
-Erlang has one VM per OS process, started by the runtime before your code runs.
-DREAM does not: a Rust application creates a VM as a value, holds it, and stops
-or drops it. That single difference explains most of the SDK's shape.
+When you start an Erlang application, the VM is already running. In an
+embedded Rust application, your code starts the VM and holds it as a value.
+That gives the host a place to decide when every process in that VM should
+shut down together.
 
 ## One owner, many routes
 
-Three types reach a running VM, and only one of them owns it.
+`Vm` owns the running VM. Its `Node` handle lets you spawn processes, send
+messages, and make calls. A `ProcessHandle` addresses one process, much as an
+Erlang pid (process identifier) does.
 
-- **`Vm`** owns the VM. Its lifetime is the VM's lifetime.
-- **`Node`** is a handle for spawning processes, sending messages, and making
-  calls. Cheap to clone, and clones are equal peers.
-- **`ProcessHandle`** routes to one process.
+```rust
+use dreamvm::prelude::*;
 
-```rust,ignore
-let vm = Vm::start_blocking(VmConfig::new())?; // Unique owner of threads and shutdown
-let node = vm.node();                          // Cheap, cloneable client handle
-let worker = node.spawn_service_blocking(ServiceSpec::typed(|| {
-    RateLimiter::new(5, Duration::from_secs(10))
-}))?;
-
-drop(node);    // Leaves the VM and worker running
-drop(worker);  // Leaves the worker running inside the VM
-
-// Graceful drain stops supervisors and waits up to each child's shutdown budget:
-assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let client = vm.node().clone();
+    drop(client);
+    let outcome = vm.stop_blocking();
+    match outcome {
+        ShutdownOutcome::Drained => Ok(()),
+        _ => Err("VM did not drain".into()),
+    }
+}
 ```
 
-`Node` and `ProcessHandle` are routes, not shares. Dropping either leaves the
-process and the VM running; cloning a `Node` a hundred times keeps nothing
-alive. Only the `Vm` value decides when the VM stops.
-
-This is the ordinary Rust distinction between an owner and a handle, applied to
-a runtime. A pid does not keep an Erlang process alive either, and in DREAM the
-`Vm` value gives your host application explicit control over when the entire
-runtime drains.
+Dropping the client gives up one route into the VM. The owner can still use
+`vm.node()` or, as here, stop the VM and inspect the outcome. Likewise, a
+worker keeps running if you drop the handle you used to address it.
 
 ## Stopping and dropping differ
 
-`Vm::stop` performs a graceful, bounded drain: supervisors stop their children,
-processes get their configured shutdown budget, and the call reports a
-`ShutdownOutcome`. Dropping the `Vm` instead tears the VM down immediately.
+When a service receives its shutdown signal, `Vm::stop` gives supervisors,
+applications, and processes a shared budget to finish. `ShutdownOutcome::Drained`
+means the drain completed. At the deadline the VM terminates the remaining
+processes and reports `TimedOut`. Cleanup and thread joins can still take time
+if a Rust worker is inside a blocking call.
 
-Both are legitimate. `stop` is what a service does on `SIGTERM`; drop is what a
-test does when it no longer cares. Because they carry different guarantees, a
-program that needs work to finish calls `stop` and inspects its outcome rather
-than letting `Vm` fall out of scope.
+Dropping the owning `Vm` skips the cooperative drain. Call `stop` explicitly
+when your application needs to observe shutdown.
 
 ## Handles remember their VM
 
-Several VMs can run in one OS process with independent state. That makes pid
-collisions across VMs possible, so a `ProcessHandle` carries which VM created
-it and refuses to route anywhere else. `pid()` preserves that provenance;
-`beam_pid()` is the explicit projection to a canonical pid, for protocol and
-diagnostic boundaries that need one.
+Two VMs embedded in the same Rust program can allocate the same local pid
+number. A `ProcessHandle` remembers its VM, so passing it to the other VM
+can't accidentally address a different worker. Its `pid()` keeps that
+provenance. Use `beam_pid()` when a protocol or diagnostic needs the BEAM
+identifier by itself.
 
-Independent VM state is not isolation. VMs in one process share an allocator,
-native code, and process-wide host facilities, so a segfault or an exhausted
-address space takes all of them. See
-[trust and isolation boundaries](trust-and-isolation.md) for what that means in
-practice.
+The VMs have separate registries and lifetimes, but they share an OS address
+space. The [trust and isolation boundaries](trust-and-isolation.md) explain
+what happens when native code fails in that shared space.
 
 ## The Tokio runtime is owned or borrowed
 
-By default a VM creates and owns a Tokio runtime. An application that already
-runs Tokio can lend its own with `VmConfig::tokio_handle`.
+Tokio provides timers and asynchronous I/O for Rust code. By default DREAM
+creates its own Tokio runtime. If the host already uses Tokio, it can lend a
+runtime handle through `VmConfig::tokio_handle` and keep that runtime alive
+until the VM stops. The host can then continue using its timers and I/O.
 
-Borrowed means borrowed: the runtime must outlive the VM, and DREAM never shuts
-it down. Stopping the VM leaves your runtime running when DREAM is a component
-inside a larger Rust program rather than the program itself.
-
-The SDK does not re-export Tokio. A host that lends a runtime declares its own
-Tokio dependency, so the version is the host's choice rather than something the
-SDK pins on its behalf.
+Declare Tokio as a dependency in the host when you use it directly.
 
 ## Cancellation commits at a defined point
 
-Rust futures can be dropped at any await point, so every async operation needs
-an answer to "what happened if I stop waiting?" DREAM's answer is that an
-operation cleans up whatever it owns, and nothing else.
+In Rust, dropping a future means the caller has stopped waiting. What happens
+inside the VM depends on what that caller owned.
 
-Three patterns cover most of it:
+- A request timeout retires the caller's reply alias and monitor. If the
+  server already received the request, it can still finish the work. Once
+  the VM accepts a send, the sender can't recall the message.
+- Inside an async Rust process, `ctx.link` and `ctx.monitor` queue their
+  signals before returning. A later `.await` doesn't undo them. Use
+  `ctx.unlink` or `ctx.demonitor` to remove them explicitly.
+- With `Node::with_process`, the future owns a temporary process as well as
+  its mailbox. Dropping it early terminates that process. Cancelling an
+  already dispatched process-owned BEAM `apply` also ends its caller.
 
-- **Request waits own reply tracking.** Cancelling a host-side `Node::call` or
-  an admitted process-owned request unregisters its reply alias and monitor
-  without stopping the target server or caller. Dispatched process-owned apply
-  and generated process imports retain their process-terminal cancellation
-  policy. `Node::with_process` also owns its caller's lifetime.
-- **Some operations commit on first poll, others on success.** `link`,
-  `monitor`, and timer creation publish nothing until the poll that returns
-  success, so an abandoned future leaves no link and no live timer. Removals
-  such as `unlink` and `demonitor` commit their scheduler work on first poll,
-  so dropping them abandons the result rather than the effect.
-- **Delivery is irrevocable once accepted.** Dropping a send before the VM
-  accepts it sends nothing. After it returns `Ok(())`, the message is queued
-  and cannot be recalled.
-
-Process bodies are cancelled cooperatively. Async and thread homes see their
-mailbox `recv` return `None` and must return promptly; a fiber is dropped on
-its scheduler thread and unwinds normally. DREAM cannot interrupt an arbitrary
-blocking call, so a thread body stuck inside FFI runs until that call returns.
-
-The exact commit boundary for each operation family is listed per operation in
-[Lifecycle and cancellation](../reference/rust-sdk/lifecycle.md).
+When a process exits, async and thread receive loops see `recv` return
+`None`. A fiber unwinds on its scheduler thread. A thread blocked in a
+foreign library can return only when that library lets it, so give the worker
+a way to finish. The [lifecycle reference](../reference/rust-sdk/lifecycle.md)
+covers the outcome for each kind of operation.
 
 ## Practical defaults
 
-- Hold the `Vm` where the application's lifetime is decided, usually `main` or
-  a top-level struct, and pass `Node` clones everywhere else.
-- Call `stop` and check for `Drained` when work must finish.
-- Prefer the async operations inside async code. The `_blocking` variants park
-  a real thread, and calling one from a scheduler slot, a fiber, or a
-  current-thread runtime panics rather than deadlocking quietly.
+Keep the `Vm` in `main` or the service that controls application shutdown,
+and pass `Node` clones to components that need to contact workers. Use async
+methods from async code. The `_blocking` methods park an OS thread and panic
+if called from a DREAM scheduler, a fiber, or a current-thread Tokio runtime.
 
 ## Related
 
-- [Embedding DREAM](../guides/embedding.md) walks through a host that owns
-  `main()` and lends its runtime.
-- [Errors and process lifecycle](../guides/errors-and-lifecycle.md) covers exit
-  reasons and shutdown outcomes.
-- [The process model](process-model.md) explains what the processes being owned
-  actually are.
+- [Embedding DREAM](../guides/embedding.md) walks through a host that owns its VM.
+- [Errors and process lifecycle](../guides/errors-and-lifecycle.md) explains exit reasons and shutdown outcomes.
+- [The process model](process-model.md) shows how a supervisor takes responsibility for a worker.

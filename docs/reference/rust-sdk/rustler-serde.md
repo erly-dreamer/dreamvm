@@ -1,8 +1,17 @@
 # Use Serde values in a Rustler-compatible NIF
 
-Rust types that already implement Serde can cross DREAM's Rustler boundary
-without a second hand-written `Encoder` and `Decoder`. Enable Rustler's
-`serde` feature and wrap the argument or result in `SerdeTerm`:
+A native implemented function (NIF) lets BEAM code call Rust. If your Rust
+type already implements Serde's traits, Rustler can translate it to and from
+the terms your Erlang or Elixir caller receives.
+
+- [Look up the BEAM shape of a Rust value](#shape-mapping).
+- [Match an Elixir struct's module and field names](#name-structs-the-way-elixir-names-them).
+- [Borrow text and bytes for one call](#borrow-incoming-text-and-bytes-inside-the-call).
+- [Handle conversion failures](#error-surface).
+- [Check the execution context](#execution-contexts) or [use the serializer and deserializer directly](#serializer-and-deserializer-types).
+
+Enable Rustler's `serde` feature in your native crate, then wrap the
+argument or result in `SerdeTerm`.
 
 ```toml
 [dependencies]
@@ -167,17 +176,14 @@ non-finite encode does not by itself veto a callback that returns `true`.
 Serde conversion is supported in ordinary, dirty, and initialization
 Rustler-compatible `Env`s:
 
-- **Dirty NIFs** detach argv and run conversion in a worker-local term arena, so
-  strings, numbers, binaries, atom-bearing structs and enums, and containers
-  work normally. Atom creation and existing lookup borrow a call-bounded
-  capability for the calling VM without exposing a general VM or process table
-  to the worker.
+- **Dirty NIFs** run on a worker thread. Their arguments and results follow
+  the same shape mapping as an ordinary NIF, including structs and enums
+  whose names use atoms from the calling VM.
 - **Module-load callbacks** can call `from_term` and `to_term` on the
   initialization `Env` passed to `init!(..., load = callback)`, including shapes
   whose Serde representation contains atoms such as `Result`, named structs, and
-  enums. OTP binds this callback to the real process that called `load_nif/2`;
-  DREAM gives the private initialization arena a narrow view of that caller and
-  VM. As in any NIF context, creating atoms is permanent VM state, so keep
+  enums. The callback runs with the identity of the process that called
+  `load_nif/2`. As in any NIF context, creating atoms is permanent VM state, so keep
   unbounded or untrusted names out of Serde field and variant vocabulary.
 
 ## Serializer and deserializer types
