@@ -622,6 +622,13 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
         }
     };
 
+    if beam_blobs.is_empty() && args.replay.is_none() {
+        eprintln!(
+            "dreamvm test --sim: warning: no .beam files loaded; \
+             pass --pa <dir> to load modules for the entry function"
+        );
+    }
+
     let elixir_map = crate::check_cmd::runtime_library_code_path(None, None)
         .map_err(|error| error.to_string())
         .and_then(|path| {

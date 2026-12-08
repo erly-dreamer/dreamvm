@@ -3709,13 +3709,17 @@ fn resolve_rust_target(requested: Option<&str>) -> Result<String, u8> {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             eprintln!(
-                "dreamvm build: `cargo -vV` failed with {}; pass --target explicitly",
+                "dreamvm build: `cargo -vV` failed with {}; pass --target explicitly\n\
+                 hint: install the Rust toolchain from https://rustup.rs and ensure `cargo` is on PATH",
                 output.status
             );
             return Err(EXIT_BUILD_FAILED);
         }
         Err(error) => {
-            eprintln!("dreamvm build: cannot run `cargo -vV` to select the host target: {error}");
+            eprintln!(
+                "dreamvm build: cannot run `cargo -vV` to select the host target: {error}\n\
+                 hint: install the Rust toolchain from https://rustup.rs and ensure `cargo` is on PATH"
+            );
             return Err(EXIT_BUILD_FAILED);
         }
     };

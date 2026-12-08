@@ -405,7 +405,7 @@ fn spawn_producer(command: &ProducerCommand) -> Result<SpawnedProducer, BuildErr
 
     let child = process.spawn().map_err(|error| {
         let hint = if error.kind() == std::io::ErrorKind::NotFound {
-            "; install the producer tool or set this [[beam_projects]] entry's `tool` to an executable"
+            "; install the producer tool or set this [[project.beam_projects]] entry's `tool` to an executable"
         } else {
             ""
         };

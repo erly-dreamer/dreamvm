@@ -301,7 +301,7 @@ fn corrupted_cached_tool_fails_with_an_offline_recovery_hint() {
         .to_string();
     assert!(error.contains("cached entry is unusable"), "{error}");
     assert!(error.contains("SHA-256"), "{error}");
-    assert!(error.contains("mise install"), "{error}");
+    assert!(error.contains("Install the pinned version"), "{error}");
 }
 
 #[cfg(unix)]
@@ -925,7 +925,7 @@ fn missing_producer_tool_error_points_to_the_manifest_override() {
     .unwrap_err();
     let error = error.to_string();
     assert!(error.contains("cannot run"), "{error}");
-    assert!(error.contains("[[beam_projects]]"), "{error}");
+    assert!(error.contains("[[project.beam_projects]]"), "{error}");
     assert!(error.contains("`tool`"), "{error}");
 }
 

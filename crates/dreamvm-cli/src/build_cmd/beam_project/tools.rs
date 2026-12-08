@@ -208,7 +208,7 @@ pub(super) fn resolve_pinned_tool(
                     .map(|problem| format!(" The cached entry is unusable: {problem}."))
                     .unwrap_or_default();
                 BuildError::BadProducer(format!(
-                    "cannot acquire the pinned {} {version}.{cache_detail} {remote_error}. Set this [[beam_projects]] entry's `tool` to use a local executable",
+                    "cannot acquire the pinned {} {version}.{cache_detail} {remote_error}. Set this [[project.beam_projects]] entry's `tool` to use a local executable",
                     tool.label
                 ))
             });
@@ -217,7 +217,7 @@ pub(super) fn resolve_pinned_tool(
             .map(|problem| format!(" The cached entry is unusable: {problem}."))
             .unwrap_or_default();
         return Err(BuildError::BadProducer(format!(
-            "the pinned {} {version} is not available in {} and `{}` was not found on the build-host PATH.{cache_detail} Run `mise install` and rebuild once to seed the cache, set {PRODUCER_TOOL_CACHE_ENV}=DIR to use another cache, or set this [[beam_projects]] entry's `tool` explicitly",
+            "the pinned {} {version} is not available in {} and `{}` was not found on the build-host PATH.{cache_detail} Install the pinned version (e.g. via asdf, mise, kerl, or your system package manager) and rebuild once to seed the cache, set {PRODUCER_TOOL_CACHE_ENV}=DIR to use another cache, or set this [[project.beam_projects]] entry's `tool` explicitly",
             tool.label,
             cache_root.display(),
             tool.name,
@@ -230,7 +230,7 @@ pub(super) fn resolve_pinned_tool(
             return acquire_remote_tool(cache_root, tool, &version, &reference, producer_path)
                 .map_err(|remote_error| {
                     BuildError::BadProducer(format!(
-                        "cannot acquire the pinned {} {version}: the build-host executable is unusable ({error}); {remote_error}. Set this [[beam_projects]] entry's `tool` to use a local executable",
+                        "cannot acquire the pinned {} {version}: the build-host executable is unusable ({error}); {remote_error}. Set this [[project.beam_projects]] entry's `tool` to use a local executable",
                         tool.label
                     ))
                 });
@@ -248,7 +248,7 @@ pub(super) fn resolve_pinned_tool(
         )
         .map_err(|remote_error| {
             BuildError::BadProducer(format!(
-                "cannot acquire the pinned {} {version}: the build-host executable is unusable ({candidate_error}); {remote_error}. Set this [[beam_projects]] entry's `tool` to use a local executable",
+                "cannot acquire the pinned {} {version}: the build-host executable is unusable ({candidate_error}); {remote_error}. Set this [[project.beam_projects]] entry's `tool` to use a local executable",
                 tool.label
             ))
         }),
@@ -704,7 +704,7 @@ fn verify_tool_version(
     });
     if !output.status.success() || !reports_expected_version {
         return Err(BuildError::BadProducer(format!(
-            "{} candidate {} does not report the pinned version {version}; got {:?}. Run `mise install`, fix PATH, or set this [[beam_projects]] entry's `tool` explicitly",
+            "{} candidate {} does not report the pinned version {version}; got {:?}. Install the pinned version (e.g. via asdf, mise, kerl, or your system package manager), fix PATH, or set this [[project.beam_projects]] entry's `tool` explicitly",
             tool.label,
             candidate.display(),
             rendered.trim()

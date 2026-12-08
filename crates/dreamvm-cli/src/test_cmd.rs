@@ -47,43 +47,48 @@ pub(crate) struct TestArgs {
     #[arg(long, conflicts_with = "rust")]
     beam: bool,
     /// Run the single-OS-thread deterministic multi-node simulation engine.
-    #[arg(long)]
+    #[arg(long, help_heading = "Simulation Options")]
     sim: bool,
     /// Number of deterministic seeds to explore (default 1).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     seeds: Option<usize>,
     /// Starting 64-bit seed, decimal or `0x...` hex (default `0x51A02026`).
-    #[arg(long, requires = "sim", value_parser = crate::test_sim_cmd::parse_seed_str)]
+    #[arg(long, requires = "sim", value_parser = crate::test_sim_cmd::parse_seed_str, help_heading = "Simulation Options")]
     seed: Option<u64>,
     /// Number of simulated nodes, `1..=16` (default 3).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     nodes: Option<usize>,
     /// Scheduler shards per simulated node (default 2).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     schedulers: Option<usize>,
     /// Comma-separated chaos fault families (`net`, `vfs`, or `net,vfs`).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     chaos: Option<String>,
     /// Write a failing seed's `.sim.cbor` reproducer to this path.
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     out_reproducer: Option<PathBuf>,
     /// Replay a `.sim.cbor` counterexample and verify bit-identical reproduction.
-    #[arg(long, visible_alias = "scenario", requires = "sim")]
+    #[arg(
+        long,
+        visible_alias = "scenario",
+        requires = "sim",
+        help_heading = "Simulation Options"
+    )]
     replay: Option<PathBuf>,
     /// Additional `.beam` files or directories loaded onto every simulated node.
-    #[arg(long = "pa", requires = "sim")]
+    #[arg(long = "pa", requires = "sim", help_heading = "Simulation Options")]
     pa: Vec<PathBuf>,
     /// BEAM module run on node 0 (overrides `[[test.sim]]`).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     module: Option<String>,
     /// Entry function of `--module`, arity 0; a run fails when it raises or returns a tuple headed by `error` (default `sim_entry`).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     function: Option<String>,
     /// Maximum turns per simulated seed (default 5000).
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     max_turns: Option<usize>,
     /// Emit a JSON simulation summary on stdout.
-    #[arg(long, requires = "sim")]
+    #[arg(long, requires = "sim", help_heading = "Simulation Options")]
     json: bool,
     /// Test name filters passed to the test runner.
     #[arg(value_name = "FILTER")]

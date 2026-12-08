@@ -203,6 +203,9 @@ pub fn run(args: TopArgs) -> ExitCode {
             }
         }
     } else {
+        eprintln!(
+            "dreamvm top: no --node or --dump; starting an ephemeral local VM for self-inspection"
+        );
         match report_from_local_vm(&args) {
             Ok(r) => r,
             Err((code, msg)) => {
@@ -496,13 +499,16 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for TopRp
     }
 }
 
-/// The distribution cookie from `--cookie-file`, or else `--cookie`.
+/// The distribution cookie from `--cookie-file`, `--cookie`, or `~/.erlang.cookie`.
 ///
 /// Validates `--cookie-file` with OTP's `.erlang.cookie` rules via
 /// `erly_epmd::cookie::read_from_path` (regular file, owner-only Unix
 /// permissions, printable ASCII body, trailing `\r`/`\n`/space padding after
 /// the first line ending stripped).
-fn cookie_for(args: &TopArgs) -> Result<String, (u8, String)> {
+fn cookie_for(
+    args: &TopArgs,
+    home_cookie: Option<&std::path::Path>,
+) -> Result<String, (u8, String)> {
     match &args.cookie_file {
         Some(path) => {
             let cookie = erly_epmd::cookie::read_from_path(path).map_err(|e| {
@@ -513,8 +519,34 @@ fn cookie_for(args: &TopArgs) -> Result<String, (u8, String)> {
             })?;
             Ok(cookie.as_atom().as_str().to_owned())
         }
-        None => Ok(args.cookie.clone()),
+        None if !args.cookie.is_empty() => Ok(args.cookie.clone()),
+        None => {
+            if let Some(path) = home_cookie {
+                let cookie = erly_epmd::cookie::read_from_path(path).map_err(|e| {
+                    (
+                        EXIT_USAGE,
+                        format!(
+                            "can't read ~/.erlang.cookie: {e}\n\
+                             hint: pass --cookie or --cookie-file explicitly"
+                        ),
+                    )
+                })?;
+                return Ok(cookie.as_atom().as_str().to_owned());
+            }
+            Err((
+                EXIT_USAGE,
+                "no distribution cookie: pass --cookie, --cookie-file, \
+                 or create ~/.erlang.cookie"
+                    .into(),
+            ))
+        }
     }
+}
+
+fn home_erlang_cookie() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let path = PathBuf::from(home).join(".erlang.cookie");
+    path.is_file().then_some(path)
 }
 
 fn report_from_node(peer: &str, args: &TopArgs) -> Result<TopReport, (u8, String)> {
@@ -531,7 +563,9 @@ fn report_from_node(peer: &str, args: &TopArgs) -> Result<TopReport, (u8, String
         .map_err(|e| (EXIT_USAGE, format!("invalid --name {:?}: {e}", args.name)))?;
     let peer_name =
         NodeName::parse(peer).map_err(|e| (EXIT_USAGE, format!("invalid --node {peer:?}: {e}")))?;
-    let cookie = cookie_for(args)?;
+    let uses_home_cookie = args.cookie_file.is_none() && args.cookie.is_empty();
+    let home_cookie = uses_home_cookie.then(home_erlang_cookie).flatten();
+    let cookie = cookie_for(args, home_cookie.as_deref())?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -550,7 +584,33 @@ fn report_from_node(peer: &str, args: &TopArgs) -> Result<TopReport, (u8, String
         };
         let conn = erly_dist::tokio::connect(&identity, &peer_name, &cookie, &opts)
             .await
-            .map_err(|e| (EXIT_EXCEPTION, format!("could not connect to {peer}: {e}")))?;
+            .map_err(|error| {
+                use erly_dist::tokio::DistTokioError;
+
+                let mut message = format!("could not connect to {peer}: {error}");
+                if uses_home_cookie
+                    && (matches!(
+                        error,
+                        DistTokioError::AuthFailed { .. }
+                            | DistTokioError::ClosedDuringHandshake { .. }
+                            | DistTokioError::PeerStatusNotAllowed
+                    ) || matches!(
+                        error,
+                        DistTokioError::Read(ref source) | DistTokioError::Write(ref source)
+                            if matches!(
+                                source.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::BrokenPipe
+                            )
+                    ))
+                {
+                    message.push_str(
+                        "\nhint: override ~/.erlang.cookie with --cookie or --cookie-file",
+                    );
+                }
+                (EXIT_EXCEPTION, message)
+            })?;
         let creation = conn.local_creation();
         let caller = LocalCaller::try_from_raw(conn.local_node_name().clone(), creation)
             .or_else(|| LocalCaller::try_from_raw(conn.local_node_name().clone(), 1))
@@ -995,19 +1055,21 @@ mod tests {
 
         write_private(b"secret-cookie\r\n");
         let args = parse(&["--cookie-file", path_str]).expect("parse");
-        assert_eq!(cookie_for(&args).expect("cookie"), "secret-cookie");
+        assert_eq!(cookie_for(&args, None).expect("cookie"), "secret-cookie");
 
         // OTP accepts spaces after the first line ending as trailing padding.
         write_private(b"secret-cookie\n   \r\n");
-        assert_eq!(cookie_for(&args).expect("cookie"), "secret-cookie");
+        assert_eq!(cookie_for(&args, None).expect("cookie"), "secret-cookie");
 
         write_private(b" leading-kept \n");
-        assert_eq!(cookie_for(&args).expect("cookie"), " leading-kept ");
+        assert_eq!(cookie_for(&args, None).expect("cookie"), " leading-kept ");
 
         for empty in [b"".as_slice(), b"\n", b"\r\n"] {
             write_private(empty);
             assert_eq!(
-                cookie_for(&args).expect_err("empty cookie rejected").0,
+                cookie_for(&args, None)
+                    .expect_err("empty cookie rejected")
+                    .0,
                 EXIT_USAGE
             );
         }
@@ -1019,7 +1081,7 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod 0644");
             assert_eq!(
-                cookie_for(&args)
+                cookie_for(&args, None)
                     .expect_err("group/other-readable cookie rejected")
                     .0,
                 EXIT_USAGE
@@ -1030,21 +1092,45 @@ mod tests {
         let dir_args =
             parse(&["--cookie-file", dir.path().to_str().expect("utf-8 dir")]).expect("parse");
         assert_eq!(
-            cookie_for(&dir_args).expect_err("directory rejected").0,
+            cookie_for(&dir_args, None)
+                .expect_err("directory rejected")
+                .0,
             EXIT_USAGE
         );
 
         assert_eq!(
-            cookie_for(&parse(&["--cookie", "c"]).expect("parse")).expect("cookie"),
+            cookie_for(&parse(&["--cookie", "c"]).expect("parse"), Some(&path)).expect("cookie"),
             "c"
         );
         assert!(parse(&["--cookie", "c", "--cookie-file", "f"]).is_err());
 
         let missing = parse(&["--cookie-file", "/nonexistent/vm.cookie"]).expect("parse");
         assert_eq!(
-            cookie_for(&missing).expect_err("missing file").0,
+            cookie_for(&missing, Some(&path))
+                .expect_err("missing file")
+                .0,
             EXIT_USAGE
         );
+    }
+
+    #[test]
+    fn home_cookie_is_used_only_as_a_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".erlang.cookie");
+        std::fs::write(&path, "home-cookie\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let args = parse(&[]).unwrap();
+        assert_eq!(cookie_for(&args, Some(&path)).unwrap(), "home-cookie");
+        assert_eq!(cookie_for(&args, None).unwrap_err().0, EXIT_USAGE);
+
+        std::fs::write(&path, "").unwrap();
+        let (code, message) = cookie_for(&args, Some(&path)).unwrap_err();
+        assert_eq!(code, EXIT_USAGE);
+        assert!(message.contains("--cookie or --cookie-file"), "{message}");
     }
 
     fn atom(name: &str) -> Term {

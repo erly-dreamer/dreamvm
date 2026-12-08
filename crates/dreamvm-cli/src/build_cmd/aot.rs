@@ -168,8 +168,13 @@ pub(super) fn emit_aot_artifacts(
         BuildCodegen::Jit => unreachable!(),
     };
 
-    let mut exclude_modules: BTreeSet<String> =
-        manifest.rust.companion_modules.iter().cloned().collect();
+    let mut exclude_modules: BTreeSet<String> = manifest
+        .rust
+        .companion_modules
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
     exclude_modules.extend(extra_exclude_modules.iter().cloned());
     let aot_options = AotCompileOptions {
         target_features: Some(super::generated_runner_features(manifest)),

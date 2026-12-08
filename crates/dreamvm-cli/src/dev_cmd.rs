@@ -3373,7 +3373,11 @@ fn spawn_nonblocking_shortcut_reader() -> ShortcutReader {
             }
         });
     let thread = match spawned {
-        Ok(handle) => Some(handle),
+        Ok(handle) => {
+            #[cfg(unix)]
+            eprintln!("{}", shortcut_status_bar());
+            Some(handle)
+        }
         Err(err) => {
             eprintln!(
                 "[dreamvm dev] keyboard shortcuts are unavailable: cannot start their reader ({err})"
@@ -3472,8 +3476,6 @@ pub fn run(mut args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
             ov.local_addr()
         );
     }
-    eprintln!("{}", shortcut_status_bar());
-
     match topology {
         DevTopology::BeamOuter { root, tool } => {
             run_beam_outer(&root, tool, &args, bundle, overlay)
