@@ -48,6 +48,8 @@ For a quick tour of every capability with runnable excerpts, start at the
 
 ## Build processes, protocols, and grains
 
+- [Actors](actors/README.md) follows a typed request through messaging,
+  supervision, process homes, and shared state in Rust, Erlang, and Elixir.
 - [Messages and terms](messages-and-terms.md): map Rust structs and enums onto
   BEAM maps, tuples, binaries (`Bytes`), and atoms with `Encode`, `Decode`, and
   `Request`.
