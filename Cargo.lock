@@ -1212,6 +1212,7 @@ dependencies = [
  "dreamvm-core-word",
  "dreamvm-test",
  "dreamvm-test-support",
+ "erly-beam",
  "erly-dist",
  "erly-epmd",
  "erly-etf",

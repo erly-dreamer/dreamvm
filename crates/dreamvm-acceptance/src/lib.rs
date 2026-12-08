@@ -29,3 +29,10 @@ pub mod port;
 pub mod prerequisite;
 pub mod ws;
 pub mod ws_load;
+
+/// Runs guides whose Rust examples use multiple workspace crates.
+#[cfg(doctest)]
+mod doc_pages {
+    #[doc = include_str!("../../../docs/guides/standalone-erly-crates.md")]
+    pub struct StandaloneErlyCrates;
+}
