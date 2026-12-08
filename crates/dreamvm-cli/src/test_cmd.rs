@@ -517,6 +517,13 @@ mod tests {
     #[test]
     fn sim_warns_about_rust_crates_even_in_mixed_projects() {
         let dir = tempfile::tempdir().expect("project directory");
+        let native_dir = dir.path().join("native");
+        std::fs::create_dir_all(&native_dir).expect("create native dir");
+        std::fs::write(
+            native_dir.join("Cargo.toml"),
+            "[package]\nname = \"sim_probe_native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write native manifest");
         let manifest = dir.path().join("dreamvm.toml");
         for (project, rust, has_beam, should_warn) in [
             ("", "", false, false),
