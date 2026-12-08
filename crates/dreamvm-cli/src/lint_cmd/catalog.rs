@@ -72,23 +72,20 @@ pub const CATALOG: &[LintDef] = &[
         tier: Tier::A,
         default: DefaultLevel::Warn,
         title: "known-blocking call inside a fiber body",
-        blessed: "env.offload (I/O, CPU) or env.sleep -- never a raw std blocking call",
+        blessed: "ProcessSpec::thread for blocking work or Fiber::sleep for a timed wait",
         doc: "process-homes.md",
         explain: "\
 A carrier thread runs many fibers. A blocking std/tokio call inside a\n\
 `ProcessSpec::fiber` closure freezes that carrier -- and every\n\
-other fiber it hosts -- for the duration. This is the Loom lesson: invisible\n\
-carrier-blocking, made visible.\n\
+other fiber it hosts -- for the duration.\n\
 \n\
 Flagged: std::fs::*, std::net::*, std::thread::sleep, reqwest::blocking, and\n\
 `block_on` calls that appear lexically inside a fiber closure.\n\
 \n\
-Blessed: hand the work to `env.offload(..)` (a dirty-scheduler / blocking-pool\n\
-hop that suspends the fiber, not the carrier) for I/O and CPU, or `env.sleep`\n\
-for a timed wait.\n\
-\n\
-Tier A sees the lexical call. A future Tier-B pass adds call-graph depth (a\n\
-blocking call one helper deeper).",
+Blessed: move blocking work to a `ProcessSpec::thread` process. In async\n\
+Tokio code use `tokio::task::spawn_blocking`. A BIF can use\n\
+`#[bif(..., schedule = \"dirty_io\")]` or `#[bif(..., schedule = \"dirty_cpu\")]`,\n\
+as appropriate. Use `Fiber::sleep` for a timed wait.",
     },
     LintDef {
         id: "DVM-L002",
@@ -96,7 +93,7 @@ blocking call one helper deeper).",
         tier: Tier::A,
         default: DefaultLevel::Warn,
         title: "thread_local! access inside a fiber body",
-        blessed: "keep per-process state in locals + the Env, not a thread_local!",
+        blessed: "keep per-process state in locals or in the closure state",
         doc: "process-homes.md",
         explain: "\
 A fiber does not own its carrier thread: a mobile fiber can resume on a\n\
@@ -108,20 +105,18 @@ Flagged: an unqualified reference by name to a `thread_local!` (or\n\
 `std::thread_local!`) static declared in the same file, from inside a fiber closure. A local variable with\n\
 the same name is not told apart.\n\
 \n\
-Blessed: hold per-process state in locals and the `Env`. Pinning makes this\n\
-safe-but-pointless today; keeping the discipline is what keeps the mobility\n\
-contract sound.",
+Blessed: keep per-process state in locals or in the closure state.",
     },
     LintDef {
         id: "DVM-L003",
         slug: "checkpoint-free-hot-loop",
         tier: Tier::B,
         default: DefaultLevel::Advisory,
-        title: "long fiber loop with no suspend/checkpoint on any path",
-        blessed: "insert env.checkpoint / should_yield on the hot path",
+        title: "long fiber loop with no suspension point",
+        blessed: "use Fiber::sleep, Fiber::recv, or Fiber::call where the process waits",
         doc: "process-homes.md",
         explain: "\
-A tight loop in a fiber body that never suspends, checkpoints, or yields\n\
+A tight loop in a fiber body that never suspends or yields\n\
 starves its carrier's other fibers and defeats preemption.\n\
 \n\
 This lint is heuristic by nature (any path reaching a suspend clears it), so\n\
@@ -130,8 +125,9 @@ strictness. The Tier-A scanner does NOT emit it -- deciding \"no suspend on any\
 path\" soundly needs control-flow reasoning the syntactic scan cannot do\n\
 without crying wolf.\n\
 \n\
-Blessed: put an `env.checkpoint` (or a `should_yield`-gated yield) on the hot\n\
-path.",
+Blessed: let the fiber suspend at a natural wait using `Fiber::sleep`,\n\
+`Fiber::recv`, or `Fiber::call`. In async Tokio code, split long work into\n\
+chunks and use `tokio::task::yield_now().await` between chunks.",
     },
     // -- Lifecycle / panics (05) -------------------------------------------
     LintDef {
@@ -161,7 +157,7 @@ error; do not unwrap it.",
         tier: Tier::A,
         default: DefaultLevel::Warn,
         title: "std::process::exit/abort in a native crate",
-        blessed: "return an ExitReason; let the process die, not the node",
+        blessed: "return Result<(), ProcessExit> from the process closure",
         doc: "lifecycle.md",
         explain: "\
 `std::process::exit` / `abort` (and `libc::exit`/`_exit`) end the OS process --\n\
@@ -176,8 +172,8 @@ a `ProcessSpec::fiber` / `ProcessSpec::thread` closure or a `#[bif]` fn. The\n\
 same call in ordinary host code is not flagged, and Tier A does not follow calls\n\
 into other functions, so an exit reached through a helper needs review.\n\
 \n\
-Blessed: return an `ExitReason` from the process. The supervisor decides what\n\
-happens next -- restart, escalate, or stop -- and the node lives.",
+Blessed: return `Ok(())` for a normal exit or `Err(ProcessExit::stop(reason))`\n\
+from the process closure. The supervisor decides whether to restart it.",
     },
     LintDef {
         id: "DVM-L012",
@@ -185,7 +181,7 @@ happens next -- restart, escalate, or stop -- and the node lives.",
         tier: Tier::A,
         default: DefaultLevel::Warn,
         title: "bare thread::spawn / runtime creation in process code",
-        blessed: "ProcessSpec::thread (a supervised pid) or env.offload",
+        blessed: "ProcessSpec::thread for supervised blocking work",
         doc: "lifecycle.md",
         explain: "\
 A bare `std::thread::spawn` or a hand-rolled tokio `Runtime`/`Builder` inside\n\
@@ -196,8 +192,9 @@ the process model.\n\
 Flagged: thread::spawn, tokio Runtime::new, and Builder::new_multi_thread /\n\
 new_current_thread.\n\
 \n\
-Blessed: `ProcessSpec::thread` gives the work a pid under a supervisor; a\n\
-one-shot escapes to a pool via `env.offload`. Both are visible to the VM.",
+Blessed: `ProcessSpec::thread` gives the work a pid under a supervisor.\n\
+For a one-off blocking library call from async Tokio code, use\n\
+`tokio::task::spawn_blocking` and await the result.",
     },
     // -- Context misuse (03, 06) -------------------------------------------
     LintDef {
@@ -206,7 +203,7 @@ one-shot escapes to a pool via `env.offload`. Both are visible to the VM.",
         tier: Tier::A,
         default: DefaultLevel::Warn,
         title: "blocking facade method in an async or in-scheduler body",
-        blessed: "use the async counterpart in these tiers",
+        blessed: "use the async counterpart from an async process or a reentrant BIF",
         doc: "process-homes.md, imports.md, embedding.md",
         explain: "\
 The `*_blocking` twins park the calling THREAD until the reply lands. That is\n\
@@ -221,7 +218,8 @@ Flagged: `call_blocking`, `compile_and_load_blocking`, `eval_blocking`,\n\
 and typed introspection's `_blocking` twins called inside an `async fn` or a `#[bif]` fn.\n\
 \n\
 Blessed: use the async twin (`call`, `compile_and_load`, `eval`, `send`,\n\
-`call_nb`, `cast`) so the task or process can suspend. `reply_blocking` has no\n\
+`cast`) from an async process or a `#[bif(..., reentrant)]` callback\n\
+that can suspend. A plain synchronous BIF cannot await. `reply_blocking` has no\n\
 async twin: call `reply`, which is already synchronous and safe here. Use `spawn_blocking` when async\n\
 code must compose a synchronous API. The runtime boundary is the backstop; this\n\
 lint catches the common shapes before they ship.",
@@ -232,7 +230,7 @@ lint catches the common shapes before they ship.",
         tier: Tier::A,
         default: DefaultLevel::Warn,
         title: "Instant::now / SystemTime::now in process code",
-        blessed: "env.monotonic_time / env.system_time",
+        blessed: "dreamvm::time::monotonic_ns / dreamvm::time::system_time_ns",
         doc: "process-homes.md",
         explain: "\
 `Instant::now` / `SystemTime::now` read the ambient OS clock, which is invisible\n\
@@ -243,8 +241,9 @@ a time-warp event.\n\
 Flagged inside a fiber body or a `#[bif]` fn: `Instant::now` and\n\
 `SystemTime::now`.\n\
 \n\
-Blessed: `env.monotonic_time` / `env.system_time`. They honor time-warp and\n\
-are mockable, so a test can freeze or advance time under the process.",
+Blessed: `dreamvm::time::monotonic_ns` / `dreamvm::time::system_time_ns`. They honor\n\
+time-warp and are mockable, so a test can freeze or advance time under the\n\
+process.",
     },
     // -- Terms / codec / stores (02) ---------------------------------------
     LintDef {
@@ -319,43 +318,40 @@ the calling process).",
         slug: "resource-lock-across-suspend",
         tier: Tier::B,
         default: DefaultLevel::Warn,
-        title: "Resource<T> guard held across a suspend verb or into an offload",
+        title: "Resource<T> guard held across a wait or moved into a blocking task",
         blessed: "clone-inner / extract-then-compute; do not hold the guard across a hop",
         doc: "terms-and-codec.md",
         explain: "\
-Holding a `Resource<T>` lock guard across a suspend verb (or into an `offload`\n\
-closure) keeps the resource locked while the process is parked -- a lock held\n\
-for an unbounded, scheduler-decided duration, inviting deadlock and priority\n\
+Holding a `Resource<T>` lock guard across a wait or moving it into a blocking\n\
+task keeps the resource locked while the process is parked, possibly for an\n\
+unbounded duration, inviting deadlock and priority\n\
 inversion.\n\
 \n\
 Detecting a guard's live range across a suspend needs borrow/lifetime\n\
 reasoning, so it is Tier-B. The Tier-A scanner does not emit it.\n\
 \n\
-Blessed: the E2.3 discipline -- clone the inner value out (or\n\
-extract-then-compute) so the guard drops BEFORE the suspend, and the resource\n\
-is free while the process waits.",
+Blessed: clone the inner value out (or extract-then-compute) so the guard drops\n\
+BEFORE the suspend, and the resource is free while the process waits.",
     },
     LintDef {
         id: "DVM-L041",
         slug: "env-from-drop",
         tier: Tier::A,
         default: DefaultLevel::Warn,
-        title: "Env capability reached from a Drop impl",
+        title: "runtime operation reached from a Drop impl",
         blessed: "Drop is memory-only; effects belong to on_owner_down",
         doc: "lifecycle.md",
         explain: "\
 `Drop` runs at a memory-management moment the runtime does not choose -- mid\n\
-GC, mid unwind, on any thread. Reaching an `Env` capability from there\n\
-(offloading, evaluating, calling out) fires a runtime effect at an undefined\n\
-time against a process that may already be gone.\n\
+GC, mid unwind, on any thread. VM calls and process clock reads from there\n\
+may run after the process context is gone.\n\
 \n\
-Flagged inside a `Drop` impl: distinctive Env-effect verbs -- offload,\n\
-call_blocking, compile_and_load_blocking, eval_blocking, send_blocking,\n\
-call_nb, monotonic_time, system_time, checkpoint.\n\
+Flagged inside a `Drop` impl: call_blocking, compile_and_load_blocking,\n\
+eval_blocking, send_blocking, monotonic_ns, and system_time_ns.\n\
 \n\
 Blessed: Drop is memory only. Effects that must run when an owner dies belong\n\
 in `on_owner_down`, which the runtime calls at a defined point with a live\n\
-`Env`.",
+process context.",
     },
     LintDef {
         id: "DVM-L042",
@@ -385,7 +381,7 @@ who is listening.",
         tier: Tier::B,
         default: DefaultLevel::Warn,
         title: "awaiting an outbound call while holding an un-replied ReplyTo",
-        blessed: "call_nb + stash the ReplyTo (the defer discipline)",
+        blessed: "defer the reply and keep handling messages",
         doc: "messaging.md",
         explain: "\
 Awaiting a blocking outbound `call` inside a callback/receive arm that still\n\
@@ -398,9 +394,10 @@ Deciding \"un-replied\" soundly needs reply-state flow analysis (was the\n\
 approximation would false-positive on the correct reply-then-await shape, so\n\
 this is scoped to Tier-B. The Tier-A scanner does not emit it.\n\
 \n\
-Blessed: the defer discipline -- issue the outbound as\n\
-`call_nb`, STASH the `ReplyTo`, return, and reply when the non-blocking answer\n\
-arrives.",
+Blessed: keep serving your mailbox while the request is in flight. Either\n\
+have another process make the outbound `call` and send back its result, or\n\
+`send` a request carrying an explicit reply address and correlation tag.\n\
+Keep the original `ReplyTo` and answer it when the tagged result arrives.",
     },
     // -- Codec (02, container coverage B2) ---------------------------------
     LintDef {
@@ -412,11 +409,11 @@ arrives.",
         blessed: "Bytes for an owned byte buffer, &[u8] for a borrowed one",
         doc: "terms-and-codec.md",
         explain: "\
-The B2 wire convention is frozen: `Vec<T>` -- INCLUDING `Vec<u8>` -- encodes as\n\
-a proper Erlang list, one cons cell per element. So a `Vec<u8>` fed to `Encode`\n\
-becomes a list of integers, NOT a binary: a valid-but-bloated term (a cons cell\n\
-per byte) that fails quietly-badly -- a wrong-shaped term, not a compile or\n\
-runtime error. That silent-wrong profile is exactly what a lint exists to catch.\n\
+`Vec<T>` -- including `Vec<u8>` -- encodes as a proper Erlang list, one cons\n\
+cell per element. So a `Vec<u8>` fed to `Encode` becomes a list of integers,\n\
+NOT a binary: a valid-but-bloated term (a cons cell per byte) that fails\n\
+quietly-badly -- a wrong-shaped term, not a compile or runtime error. That\n\
+silent-wrong profile is exactly what a lint exists to catch.\n\
 \n\
 Reliably telling \"this Vec<u8> was meant as a binary\" from \"this Vec<u8> is a\n\
 genuine list of small integers\" needs type flow into the `Encode` call, so\n\
@@ -475,7 +472,7 @@ pub fn render_explain(def: &LintDef) -> String {
          Blessed pattern:\n\
          \x20   {blessed}\n\
          \n\
-         Suppress at an item with `#[allow(dreamvm::{tok})]`.\n",
+         Suppress with a comment `// dreamvm-allow({tok})` on the flagged line.\n",
         id = def.id,
         slug = def.slug,
         underline = "-".repeat(def.id.len() + 2 + def.slug.len()),
@@ -555,7 +552,7 @@ mod tests {
         assert!(page.contains("DVM-L010"));
         assert!(page.contains("tier:"));
         assert!(page.contains("default: warn"));
-        assert!(page.contains("#[allow(dreamvm::l010)]"));
+        assert!(page.contains("// dreamvm-allow(l010)"));
         assert!(page.contains("lifecycle.md"));
     }
 

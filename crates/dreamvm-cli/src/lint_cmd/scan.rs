@@ -57,10 +57,81 @@ fn scan_source(
     // Pass 2: the findings walk.
     let mut scanner = Scanner::new(path, names, file_module);
     scanner.visit_file(&file);
+
+    if !scanner.findings.is_empty() && src.contains("dreamvm-allow(") {
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+        let src = file.shebang.as_ref().map_or(src, |line| &src[line.len()..]);
+        let suppressions = comment_suppressions(src);
+        scanner.findings.retain(|f| {
+            !suppressions.get(&f.line).is_some_and(|token| {
+                *token == "all" || *token == super::catalog::suppress_token(f.lint_id)
+            })
+        });
+    }
+
     scanner
         .findings
         .sort_by(|a, b| (a.line, a.col, a.lint_id).cmp(&(b.line, b.col, b.lint_id)));
     Ok(scanner.findings)
+}
+
+/// Skip Rust literals, including raw and multiline strings in macro arguments.
+fn literal_ranges(tokens: proc_macro2::TokenStream, ranges: &mut Vec<std::ops::Range<usize>>) {
+    for token in tokens {
+        match token {
+            TokenTree::Group(group) => literal_ranges(group.stream(), ranges),
+            TokenTree::Literal(literal) => ranges.push(literal.span().byte_range()),
+            _ => {}
+        }
+    }
+}
+
+fn comment_suppressions(src: &str) -> HashMap<usize, String> {
+    let mut ranges = Vec::new();
+    if let Ok(tokens) = src.parse() {
+        literal_ranges(tokens, &mut ranges);
+    }
+    let mut literals = ranges.into_iter().peekable();
+    let mut suppressions = HashMap::new();
+    let mut block_depth = 0;
+    let mut line_start = 0;
+    for (line_index, line) in src.split_inclusive('\n').enumerate() {
+        let mut offset = 0;
+        while offset < line.len() {
+            let position = line_start + offset;
+            while literals.peek().is_some_and(|range| range.end <= position) {
+                literals.next();
+            }
+            if let Some(range) = literals.peek().filter(|range| range.contains(&position)) {
+                offset = range.end - line_start;
+                continue;
+            }
+
+            match line.as_bytes()[offset..] {
+                [b'/', b'*', ..] => {
+                    block_depth += 1;
+                    offset += 2;
+                }
+                [b'*', b'/', ..] if block_depth > 0 => {
+                    block_depth -= 1;
+                    offset += 2;
+                }
+                [b'/', b'/', ..] if block_depth == 0 => {
+                    if let Some((token, _)) = line[offset + 2..]
+                        .trim_start()
+                        .strip_prefix("dreamvm-allow(")
+                        .and_then(|rest| rest.split_once(')'))
+                    {
+                        suppressions.insert(line_index + 1, token.trim().to_ascii_lowercase());
+                    }
+                    break;
+                }
+                _ => offset += 1,
+            }
+        }
+        line_start += line.len();
+    }
+    suppressions
 }
 
 /// The module path a source file has inside its crate (`crate/src/worker.rs` is `worker`,
@@ -654,8 +725,8 @@ impl<'ast> Visit<'ast> for Scanner {
         {
             self.emit("DVM-L020", span, method.clone());
         }
-        // L041: an Env-effect verb from a Drop impl.
-        if self.in_drop_impl > 0 && ENV_EFFECT_VERBS.contains(&method.as_str()) {
+        // L041: a runtime-effect method from a Drop impl.
+        if self.in_drop_impl > 0 && DROP_EFFECT_METHODS.contains(&method.as_str()) {
             self.emit("DVM-L041", span, method.clone());
         }
         // L010: unwrap/expect in a Drop impl.
@@ -844,20 +915,17 @@ fn resolve_item_path(current_module: &[String], segs: &[&str]) -> Option<Vec<Str
 // Symbol tables + path helpers
 // ---------------------------------------------------------------------------
 
-/// Distinctive Env-effect verbs whose appearance in a `Drop` impl is the
+/// Distinctive runtime-effect methods whose appearance in a `Drop` impl is the
 /// L041 smell. Deliberately excludes generic verbs (`send`, `call`, `cast`,
 /// `eval`, `sleep`) that collide with std/third-party method names -- those
 /// stay a Tier-B (typed) concern.
-const ENV_EFFECT_VERBS: &[&str] = &[
-    "offload",
+const DROP_EFFECT_METHODS: &[&str] = &[
     "call_blocking",
     "compile_and_load_blocking",
     "eval_blocking",
     "send_blocking",
-    "call_nb",
-    "monotonic_time",
-    "system_time",
-    "checkpoint",
+    "monotonic_ns",
+    "system_time_ns",
 ];
 
 /// The blocking twins (L020). DREAM-distinctive, so name-matching is safe.
@@ -1171,20 +1239,20 @@ mod tests {
 
     #[test]
     fn l041_env_from_drop() {
-        let pos = r#"struct R{env:E} impl Drop for R { fn drop(&mut self) { self.env.offload(|| {}); } }"#;
-        assert!(fires(pos, "DVM-L041"), "offload from Drop must fire");
+        let pos = r#"struct R{ctx:BifCtx} impl Drop for R { fn drop(&mut self) { self.ctx.monotonic_ns(); } }"#;
+        assert!(fires(pos, "DVM-L041"), "clock read from Drop must fire");
         // Negative: a generic verb (`send`) is deliberately NOT flagged (Tier-B).
         let neg_generic =
-            r#"struct R{env:E} impl Drop for R { fn drop(&mut self) { self.env.send(m); } }"#;
+            r#"struct R{ctx:BifCtx} impl Drop for R { fn drop(&mut self) { self.env.send(m); } }"#;
         assert!(
             !fires(neg_generic, "DVM-L041"),
             "generic send from Drop stays Tier-B"
         );
-        // Negative: offload outside a Drop impl.
-        let neg = r#"fn f(env: E) { env.offload(|| {}); }"#;
+        // Negative: clock read outside a Drop impl.
+        let neg = r#"fn f(ctx: BifCtx) { ctx.monotonic_ns(); }"#;
         assert!(
             !fires(neg, "DVM-L041"),
-            "offload outside Drop must not fire"
+            "clock read outside Drop must not fire"
         );
     }
 
@@ -1370,7 +1438,7 @@ mod tests {
 
     #[test]
     fn destructor_scope_requires_the_standard_drop_trait() {
-        let drop_body = "fn drop(&mut self) { panic!(); self.env.offload(|| {}); }";
+        let drop_body = "fn drop(&mut self) { panic!(); self.ctx.monotonic_ns(); }";
         let src = |trait_path: &str, prelude: &str| {
             format!("{prelude} struct R {{ env: E }} impl {trait_path} for R {{ {drop_body} }}")
         };
@@ -1694,5 +1762,60 @@ mod tests {
         std::fs::write(tmp.path().join("Cargo.toml"), "").unwrap();
         assert_eq!(file_module_path(&src.join("worker.rs")), ["worker"]);
         assert!(file_module_path(&tmp.path().join("build.rs")).is_empty());
+    }
+
+    #[test]
+    fn comment_suppression_works_on_stable_rust() {
+        let suppressed = r#"
+            fn go() {
+                ProcessSpec::fiber(|env| { std::fs::read("x"); }); // dreamvm-allow(l001)
+            }
+        "#;
+        assert!(
+            !fires(suppressed, "DVM-L001"),
+            "dreamvm-allow comment must suppress the finding"
+        );
+        let suppressed_all = r#"
+            fn go() {
+                ProcessSpec::fiber(|env| { std::fs::read("x"); }); // dreamvm-allow(all)
+            }
+        "#;
+        assert!(
+            !fires(suppressed_all, "DVM-L001"),
+            "dreamvm-allow(all) must suppress findings"
+        );
+        let not_suppressed = r#"
+            fn go() {
+                ProcessSpec::fiber(|env| { std::fs::read("x"); }); // dreamvm-allow(l002)
+            }
+        "#;
+        assert!(
+            fires(not_suppressed, "DVM-L001"),
+            "wrong token must not suppress"
+        );
+    }
+
+    #[test]
+    fn only_line_comments_suppress_findings() {
+        for tail in [
+            r#"let _ = "// dreamvm-allow(l010)";"#,
+            r##"let _ = r#"// dreamvm-allow(l010)"#;"##,
+            "/* outer /* nested */ // dreamvm-allow(l010) */",
+        ] {
+            let source =
+                format!("impl Drop for Guard {{ fn drop(&mut self) {{ panic!(); {tail} }} }}");
+            assert!(fires(&source, "DVM-L010"), "{tail}");
+        }
+
+        for marker in [
+            "//dreamvm-allow(l010)",
+            "//  dreamvm-allow(l010)",
+            "//\t dreamvm-allow(l010)",
+        ] {
+            let source = format!(
+                "impl Drop for Guard {{ fn drop(&mut self) {{ let _ = '/'; panic!(); {marker}\n}} }}"
+            );
+            assert!(!fires(&source, "DVM-L010"), "{marker}");
+        }
     }
 }

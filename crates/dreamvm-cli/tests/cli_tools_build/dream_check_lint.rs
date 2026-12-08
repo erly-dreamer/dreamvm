@@ -21,7 +21,7 @@ fn explain_renders_the_page_for_a_known_lint() {
         .stdout(predicate::str::contains("DVM-L010"))
         .stdout(predicate::str::contains("panic-in-drop"))
         .stdout(predicate::str::contains("lifecycle.md"))
-        .stdout(predicate::str::contains("#[allow(dreamvm::l010)]"));
+        .stdout(predicate::str::contains("// dreamvm-allow(l010)"));
 }
 
 #[test]
