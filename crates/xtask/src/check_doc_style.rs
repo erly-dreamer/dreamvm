@@ -237,7 +237,15 @@ fn read_baseline(root: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn is_generated_conformance(rel: &str) -> bool {
-    rel.starts_with("docs/reference/conformance/") && rel.ends_with(".md")
+    let Some(page) = rel.strip_prefix("docs/reference/conformance/") else {
+        return false;
+    };
+    if let Some((corpus, detail)) = page.split_once('/') {
+        return matches!(corpus, "otp" | "elixir")
+            && !detail.contains('/')
+            && detail.ends_with(".md");
+    }
+    page.ends_with(".md")
 }
 
 fn is_contributing_doc_guide(rel: &str) -> bool {
@@ -422,7 +430,7 @@ pub fn scan_bytes_for_file(rel: &str, bytes: &[u8]) -> Vec<Violation> {
     let chars: Vec<Vec<char>> = lines.iter().map(|l| l.chars().collect()).collect();
     let masks = build_masks(&lines, &chars);
 
-    // Generated conformance reports (`docs/reference/conformance/{otp,elixir,phoenix}.md`)
+    // Generated conformance dashboards and detail pages
     // skip prose `--`, non-ASCII corpus test strings, refactor jargon, narrative
     // exclamation marks, and retired-ident checks while still enforcing
     // `scan_local_paths` (machine-local paths and `file:` URIs).
@@ -1336,12 +1344,16 @@ mod tests {
             "docs/reference/conformance/elixir.md must pass check-doc-style"
         );
 
-        let generated = "Elixir corpus -- baseline \u{2014} `CoreVm` and `DREAM_FOO`.\n";
-        assert!(scan_bytes_for_file(elixir_rel, generated.as_bytes()).is_empty());
-
+        let generated = "Corpus -- baseline \u{2014} `CoreVm` and `DREAM_FOO`.\n";
         let leaked_local = "Generated from /Users/alice/foo and file:///tmp/report.json.\n";
-        let local_hits = scan_bytes_for_file(elixir_rel, leaked_local.as_bytes());
-        assert_eq!(local_hits.len(), 2);
+        for rel in [
+            elixir_rel,
+            concat!("docs/reference/conformance/otp/", "erts.md"),
+            concat!("docs/reference/conformance/elixir/", "mix.md"),
+        ] {
+            assert!(scan_bytes_for_file(rel, generated.as_bytes()).is_empty());
+            assert_eq!(scan_bytes_for_file(rel, leaked_local.as_bytes()).len(), 2);
+        }
     }
 
     #[test]

@@ -17,7 +17,9 @@ use super::run::{
     DRIVER, EXUNIT_CONFIGURE, EXUNIT_RECORDER, Engine, driver_verdict, events_path,
     included_headers, parse_case_events, qualified_modules, run_recorded_exunit,
 };
-use super::status::{SuiteStatus, publish_status_pages, render_status, suite_status};
+use super::status::{
+    SuiteStatus, publish_status_pages, render_status, render_status_pages, suite_status,
+};
 
 fn provenance() -> BaselineProvenance {
     BaselineProvenance {
@@ -1172,7 +1174,7 @@ fn status_publishing_touches_only_generated_pages() {
     let pages: BTreeMap<String, String> =
         [("kept".to_owned(), render_status("kept", &[], 0))].into();
 
-    let stale = publish_status_pages(dir.path(), &pages, true, true).expect("check");
+    let stale = publish_status_pages(dir.path(), &pages, true, None).expect("check");
     let mut named: Vec<String> = stale.into_iter().map(|(path, _)| path).collect();
     named.sort();
     assert_eq!(
@@ -1180,7 +1182,7 @@ fn status_publishing_touches_only_generated_pages() {
         [page("gone"), page("kept")].map(|p| p.display().to_string())
     );
 
-    publish_status_pages(dir.path(), &pages, false, true).expect("write");
+    publish_status_pages(dir.path(), &pages, false, None).expect("write");
     assert_eq!(
         std::fs::read_to_string(page("kept")).expect("read"),
         pages["kept"]
@@ -1197,12 +1199,86 @@ fn status_publishing_touches_only_generated_pages() {
 
     let claimed: BTreeMap<String, String> =
         [("notes".to_owned(), render_status("notes", &[], 0))].into();
-    let err = publish_status_pages(dir.path(), &claimed, false, false)
+    let err = publish_status_pages(dir.path(), &claimed, false, Some("notes"))
         .expect_err("a hand-written page must not be overwritten");
     assert!(err.contains("is not a generated page"), "{err}");
     assert_eq!(
         std::fs::read_to_string(page("notes")).expect("read"),
         quoting
+    );
+}
+
+#[test]
+fn paginated_status_checks_details_and_prunes_orphans() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let suites = [
+        SuiteStatus {
+            name: "lists_SUITE.erl".to_owned(),
+            path: "lib/stdlib/test/lists_SUITE.erl".to_owned(),
+            cases: 4,
+            agreeing: 2,
+            unknown: 1,
+            divergences: vec![(
+                "map".to_owned(),
+                "ADDRESS".to_owned(),
+                "Mismatch.".to_owned(),
+            )],
+            incomplete: None,
+        },
+        SuiteStatus {
+            name: "example_SUITE.erl".to_owned(),
+            path: "erts/emulator/test/example_SUITE.erl".to_owned(),
+            cases: 2,
+            agreeing: 0,
+            unknown: 2,
+            divergences: Vec::new(),
+            incomplete: Some(super::baseline::IncompleteRecord {
+                classification: "ADDRESS".to_owned(),
+                note: "The run timed out.".to_owned(),
+                aborts: vec![("dream".to_owned(), "timeout".to_owned(), 2)],
+            }),
+        },
+    ];
+    let pages = render_status_pages("otp", &suites, 3);
+    let summary = &pages["otp"];
+    assert!(summary.contains("2 of 3 suites have records (1 partial)"));
+    assert!(summary.contains("6 cases, 3 compared, 2 agreeing, 1 divergent, 3 unknown"));
+    assert!(summary.contains("[`stdlib`](otp/stdlib.md) | 1 | 0 | 4 | 3 | 2 | 1 | 1 | 66.7%"));
+    assert!(summary.contains("[`erts`](otp/erts.md) | 1 | 1 | 2 | 0 | 0 | 0 | 2 | n/a"));
+    assert!(!summary.contains("Mismatch."));
+    let stdlib = &pages["otp/stdlib"];
+    assert!(stdlib.contains("(../otp.md)"));
+    assert!(stdlib.contains("(../../otp-parity-gaps.md)"));
+    assert!(stdlib.contains("`lib/stdlib/test/lists_SUITE.erl`"));
+    assert!(stdlib.contains("**`map`** - ADDRESS. Mismatch."));
+    assert!(pages["otp/erts"].contains("**timeout**, after 2 case(s)"));
+
+    publish_status_pages(dir.path(), &pages, false, None).expect("write");
+    let notes = dir.path().join("otp/notes.md");
+    let manual = format!("# Notes\n\nHand-written.\n\n{stdlib}");
+    std::fs::write(&notes, &manual).expect("write notes");
+    let removed = dir.path().join("otp/erts.md");
+    let missing = dir.path().join("otp/stdlib.md");
+    std::fs::remove_file(&missing).expect("remove detail");
+    let pages = render_status_pages("otp", &suites[..1], 3);
+
+    let stale = publish_status_pages(dir.path(), &pages, true, None).expect("check");
+    let named: Vec<_> = stale.into_iter().map(|(path, _)| path).collect();
+    assert_eq!(
+        named,
+        [dir.path().join("otp.md"), missing.clone(), removed.clone()]
+            .map(|path| path.display().to_string())
+    );
+    assert!(removed.is_file());
+    assert!(!missing.exists());
+
+    publish_status_pages(dir.path(), &pages, false, None).expect("regenerate");
+    assert!(!removed.exists());
+    assert_eq!(std::fs::read_to_string(notes).expect("read notes"), manual);
+    assert!(
+        publish_status_pages(dir.path(), &pages, true, None)
+            .expect("check")
+            .is_empty()
     );
 }
 

@@ -13,22 +13,10 @@ use super::{SuiteId, baselined_suites};
 // Generated status documents
 // ---------------------------------------------------------------------------
 
-/// Where the generated per-corpus status pages live.
-///
-/// A directory of their own, and named for the corpus alone inside it. There
-/// is one page per corpus and the set grows with every project the tier
-/// admits, so flat `corpus-status-<project>.md` files spend most of their name
-/// restating what they have in common and crowd out the hand-written reference
-/// pages they sit beside. The path carries the shared part exactly once.
-///
-/// `conformance/` rather than `ecosystem/`: these pages cover the TOOLCHAIN
-/// corpora (OTP, Elixir) as well as ecosystem packages, and the two are
-/// deliberately different objects -- `otp-matrix.toml` pins the toolchain's
-/// own suites to one version because they are the same artifact, while
-/// `ecosystem-matrix.toml` tracks packages whose published contract is a
-/// *range* of releases. Naming the directory for one of them would blur a
-/// distinction the manifests keep on purpose. The tier's own name covers both.
+/// Each corpus has a status page here. Larger corpora keep their suite
+/// details in a subdirectory named for the corpus.
 const STATUS_DIR: &str = "docs/reference/conformance";
+const PAGINATED_CORPORA: [&str; 2] = ["otp", "elixir"];
 
 /// One suite's contribution to a status page.
 pub(crate) struct SuiteStatus {
@@ -66,7 +54,7 @@ pub(crate) struct SuiteStatus {
     pub(super) incomplete: Option<IncompleteRecord>,
 }
 
-/// `cargo xtask corpus status [--check]` -- regenerate the per-language status
+/// `cargo xtask corpus-status [--check]` regenerates the conformance status
 /// pages from the committed baselines.
 ///
 /// Generated rather than hand-maintained. A status document written by hand
@@ -77,10 +65,9 @@ pub(crate) struct SuiteStatus {
 ///
 /// `--check` regenerates into memory and fails on any difference, which is what
 /// the integrity tier runs: a stale page is then a gate failure rather than
-/// something a reader has to notice. A generated page whose corpus no longer
-/// has any baseline counts as stale too; regenerating without a corpus
-/// argument deletes it. A page without its generated header is never
-/// rewritten or deleted.
+/// something a reader has to notice. Generated pages without any remaining
+/// baselines are stale too. Regeneration prunes them within its scope.
+/// A page without its generated header is never rewritten or deleted.
 pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
     // Coverage belongs on the page, not only behind a command. The count of
@@ -114,8 +101,7 @@ pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), S
                  could not be materialized"
             )
         })?;
-        let rendered = render_status(&project, &suites, available);
-        pages.insert(project, rendered);
+        pages.extend(render_status_pages(&project, &suites, available));
     }
 
     // A filter that names no corpus is a typo, and silently doing nothing is
@@ -130,9 +116,7 @@ pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), S
         ));
     }
 
-    // A narrowed regeneration leaves orphaned pages alone; the full one and
-    // the check own the whole directory.
-    let stale = publish_status_pages(&root.join(STATUS_DIR), &pages, check, only.is_none())?;
+    let stale = publish_status_pages(&root.join(STATUS_DIR), &pages, check, only)?;
     if stale.is_empty() {
         if check {
             eprintln!("corpus status: generated pages are current -- ok");
@@ -167,22 +151,21 @@ fn is_generated_page(text: &str, project: &str) -> bool {
         .is_some_and(|line| line.starts_with(&generated_header(project)))
 }
 
-/// Bring the generated pages under `dir` in line with `pages` (project to
-/// rendered text), or with `check` only report what differs.
+/// Bring the generated pages under `dir` in line with `pages` (relative stem
+/// to rendered text), or with `check` only report what differs.
 ///
-/// Returns each stale page with the narrowest command that fixes it. With
-/// `prune_orphans`, a generated page whose project is not in `pages` is stale
-/// (under `check`) or deleted. An existing page at a project's filename that
-/// is not this command's is an error in both modes.
+/// Returns each stale page with a command that fixes it. An existing page
+/// without the generated header is an error at any filename in `pages`.
 pub(super) fn publish_status_pages(
     dir: &Path,
     pages: &BTreeMap<String, String>,
     check: bool,
-    prune_orphans: bool,
+    only: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut stale = Vec::new();
-    for (project, rendered) in pages {
-        let path = dir.join(format!("{project}.md"));
+    for (stem, rendered) in pages {
+        let project = stem.split_once('/').map_or(stem.as_str(), |(p, _)| p);
+        let path = dir.join(format!("{stem}.md"));
         let current = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -206,43 +189,59 @@ pub(super) fn publish_status_pages(
                 format!("cargo xtask corpus-status {project}"),
             ));
         } else {
-            // A new corpus's first page lands in a directory that may not
-            // exist yet: the tier admits projects by manifest entry, and
-            // nothing else creates this.
-            std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+            let parent = path.parent().expect("page path has a parent");
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
             std::fs::write(&path, rendered)
                 .map_err(|e| format!("writing {}: {e}", path.display()))?;
             eprintln!("corpus status: wrote {}", path.display());
         }
     }
-    if !prune_orphans {
-        return Ok(stale);
+    if check || only.is_none() {
+        prune_orphaned_pages(dir, None, pages, check, &mut stale)?;
     }
+    for project in PAGINATED_CORPORA {
+        if check || only.is_none_or(|wanted| wanted == project) {
+            prune_orphaned_pages(&dir.join(project), Some(project), pages, check, &mut stale)?;
+        }
+    }
+    Ok(stale)
+}
 
-    // A generated page whose corpus has no baselines left is visited by
-    // nothing above, so it would otherwise stay published forever.
+fn prune_orphaned_pages(
+    dir: &Path,
+    project: Option<&str>,
+    pages: &BTreeMap<String, String>,
+    check: bool,
+    stale: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stale),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("reading {}: {e}", dir.display())),
     };
     let mut orphans = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(|e| format!("reading {}: {e}", dir.display()))?
-            .path();
-        if path.extension().is_none_or(|ext| ext != "md") {
+        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "md")
+            || !entry
+                .file_type()
+                .map_err(|e| format!("reading {}: {e}", path.display()))?
+                .is_file()
+        {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if pages.contains_key(stem) {
+        let key = project.map_or_else(|| stem.to_owned(), |p| format!("{p}/{stem}"));
+        if pages.contains_key(&key) {
             continue;
         }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        if is_generated_page(&text, stem) {
+        if is_generated_page(&text, project.unwrap_or(stem)) {
             orphans.push(path);
         }
     }
@@ -251,18 +250,17 @@ pub(super) fn publish_status_pages(
         if check {
             stale.push((
                 path.display().to_string(),
-                "cargo xtask corpus-status   (its corpus has no baselines; this deletes it)"
-                    .to_owned(),
+                "cargo xtask corpus-status   (this removes the page without baselines)".to_owned(),
             ));
         } else {
             std::fs::remove_file(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
             eprintln!(
-                "corpus status: removed {} (its corpus has no baselines)",
+                "corpus status: removed {} (no baselines remain for this page)",
                 path.display()
             );
         }
     }
-    Ok(stale)
+    Ok(())
 }
 
 fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String> {
@@ -362,13 +360,99 @@ pub(crate) fn suite_status(text: &str, suite: &SuiteId) -> Result<SuiteStatus, S
     })
 }
 
-pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> String {
-    let label = match project {
+fn corpus_label(project: &str) -> &str {
+    match project {
         "otp" => "Erlang/OTP",
         "elixir" => "Elixir",
         "gleam" => "Gleam",
         other => other,
-    };
+    }
+}
+
+pub(super) fn render_status_pages(
+    project: &str,
+    suites: &[SuiteStatus],
+    available: usize,
+) -> BTreeMap<String, String> {
+    if !PAGINATED_CORPORA.contains(&project) {
+        return [(
+            project.to_owned(),
+            render_status(project, suites, available),
+        )]
+        .into();
+    }
+
+    let mut groups: BTreeMap<&str, Vec<&SuiteStatus>> = BTreeMap::new();
+    for suite in suites {
+        // Both toolchains put applications under lib/<app>. OTP also has
+        // suites outside lib, such as erts/emulator/test and erts/test.
+        let path = suite.path.strip_prefix("lib/").unwrap_or(&suite.path);
+        let group = path.split_once('/').map_or("other", |(group, _)| group);
+        groups.entry(group).or_default().push(suite);
+    }
+
+    let label = corpus_label(project);
+    let cases: usize = suites.iter().map(|s| s.cases).sum();
+    let agreeing: usize = suites.iter().map(|s| s.agreeing).sum();
+    let unknown: usize = suites.iter().map(|s| s.unknown).sum();
+    let compared = cases.saturating_sub(unknown);
+    let partial = suites.iter().filter(|s| s.incomplete.is_some()).count();
+    let mut summary = format!(
+        "# {label} conformance status\n\n{}\n\n\
+         DREAM and C BEAM run the same upstream suites. The agreement rate measures the\n\
+         share of compared cases where their recorded outcomes match, including matching\n\
+         failures. The Unknown column includes cases skipped by the upstream engine and\n\
+         cases from runs that did not finish. Choose an application or group for suite\n\
+         results, partial records, and classified divergences.\n\n\
+         **Coverage:** {} of {available} suites have records ({partial} partial).\n\n\
+         **Totals:** {cases} cases, {compared} compared, {agreeing} agreeing, \
+         {} divergent, {unknown} unknown.\n\n\
+         | Application or group | Suites | Partial | Cases | Compared | Agreeing | Divergent | Unknown | Agreement rate |\n\
+         |---|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        generated_header(project),
+        suites.len(),
+        compared.saturating_sub(agreeing),
+    );
+    let mut pages = BTreeMap::new();
+    for (group, suites) in groups {
+        let stem = format!("{project}/{group}");
+        let cases: usize = suites.iter().map(|s| s.cases).sum();
+        let agreeing: usize = suites.iter().map(|s| s.agreeing).sum();
+        let unknown: usize = suites.iter().map(|s| s.unknown).sum();
+        let compared = cases.saturating_sub(unknown);
+        let partial = suites.iter().filter(|s| s.incomplete.is_some()).count();
+        let rate = if compared == 0 {
+            "n/a".to_owned()
+        } else {
+            format!("{:.1}%", 100.0 * agreeing as f64 / compared as f64)
+        };
+        summary.push_str(&format!(
+            "| [`{group}`]({stem}.md) | {} | {partial} | {cases} | {compared} | \
+             {agreeing} | {} | {unknown} | {rate} |\n",
+            suites.len(),
+            compared.saturating_sub(agreeing),
+        ));
+
+        let mut detail = format!(
+            "# {label} conformance for `{group}`\n\n{}\n\n\
+             See the [{label} conformance dashboard](../{project}.md) for overall coverage\n\
+             and how to read the counts.\n\n",
+            generated_header(project),
+        );
+        append_suite_table(&mut detail, &suites);
+        append_suite_details(&mut detail, &suites, "../..");
+        if detail.ends_with("\n\n") {
+            detail.pop();
+        }
+        pages.insert(stem, detail);
+    }
+
+    pages.insert(project.to_owned(), summary);
+    pages
+}
+
+pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: usize) -> String {
+    let label = corpus_label(project);
     let total_cases: usize = suites.iter().map(|s| s.cases).sum();
     let total_agree: usize = suites.iter().map(|s| s.agreeing).sum();
     let total_unknown: usize = suites.iter().map(|s| s.unknown).sum();
@@ -385,7 +469,7 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
             s.cases > 0 && s.divergences.is_empty() && s.unknown == 0 && s.incomplete.is_none()
         })
         .count();
-    let partial: Vec<&SuiteStatus> = suites.iter().filter(|s| s.incomplete.is_some()).collect();
+    let partial = suites.iter().filter(|s| s.incomplete.is_some()).count();
 
     let mut out = String::new();
     out.push_str(&format!("# {label} conformance status\n\n"));
@@ -442,17 +526,23 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
             available - suites.len()
         ));
     }
-    if !partial.is_empty() {
+    if partial > 0 {
         out.push_str(&format!(
-            "**{} of those entries are partial record(s): the suite has a file, but the run \
+            "**{partial} of those entries are partial record(s): the suite has a file, but the run \
              behind it aborted.** Coverage counts them because a suite DREAM cannot finish is \
              data about the suite and belongs in the corpus. Nothing else does: they report no \
              agreement, no divergence, and `cargo xtask corpus run` will not compare against \
-             them.\n\n",
-            partial.len()
+             them.\n\n"
         ));
     }
 
+    let suites: Vec<&SuiteStatus> = suites.iter().collect();
+    append_suite_table(&mut out, &suites);
+    append_suite_details(&mut out, &suites, "..");
+    out
+}
+
+fn append_suite_table(out: &mut String, suites: &[&SuiteStatus]) {
     // The in-corpus path, not just the basename: thirteen Elixir `_test.exs`
     // names and five OTP `_SUITE.erl` names repeat across directories, so a
     // table keyed by basename alone would show the same row label twice with
@@ -484,8 +574,10 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
             suite.unknown
         ));
     }
+}
 
-    if !partial.is_empty() {
+fn append_suite_details(out: &mut String, suites: &[&SuiteStatus], reference_dir: &str) {
+    if suites.iter().any(|suite| suite.incomplete.is_some()) {
         out.push_str("\n## Suites that did not finish\n\n");
         out.push_str(
             "An engine stopped part way through each of these, so the suite has a partial\n\
@@ -494,7 +586,7 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
              is counted as agreement anywhere on this page. The abort itself carries a\n\
              register classification, exactly as a divergence does.\n\n",
         );
-        for suite in &partial {
+        for suite in suites {
             let Some(incomplete) = suite.incomplete.as_ref() else {
                 continue;
             };
@@ -523,15 +615,15 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
     }
 
     out.push_str("\n## Divergences\n\n");
-    out.push_str(
-        "Classified with the [parity register](../otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a\n\
+    out.push_str(&format!(
+        "Classified with the [parity register]({reference_dir}/otp-parity-gaps.md)'s taxonomy. **ADDRESS** is a\n\
          gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN** is a\n\
          durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**\n\
          still needs proof either way.\n\n",
-    );
+    ));
     if suites.iter().all(|s| s.divergences.is_empty()) {
         out.push_str("None.\n");
-        return out;
+        return;
     }
     for suite in suites {
         if suite.divergences.is_empty() {
@@ -539,17 +631,20 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
         }
         out.push_str(&format!("### `{}`\n\n`{}`\n\n", suite.name, suite.path));
         for (case, classification, note) in &suite.divergences {
-            out.push_str(&format!("- **`{case}`** - {classification}. "));
+            out.push_str(&format!("- **`{case}`** - {classification}."));
             // Baseline notes are written in the Rust/TOML house style, which
             // spells an em-dash `--`. This page is markdown and is checked by
             // `check-doc-style`, so normalize to pure 7-bit ASCII on the way
             // out rather than constraining how the notes are written.
-            out.push_str(&sanitize_rendered_note(note));
+            let note = sanitize_rendered_note(note);
+            if !note.is_empty() {
+                out.push(' ');
+                out.push_str(&note);
+            }
             out.push('\n');
         }
         out.push('\n');
     }
-    out
 }
 
 /// Normalize a rendered baseline note to pure 7-bit ASCII without prose `--`
