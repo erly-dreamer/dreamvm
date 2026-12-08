@@ -1,0 +1,11 @@
+error: did you mean "Elixir.MyApp.Native" or `elixir = "MyApp.Native"`? Use `raw_module` for an exact atom spelling.
+ --> tests/compile_fail/statement_module_names.rs:3:22
+  |
+3 | bif_module!(module = "MyApp.Native");
+  |                      ^^^^^^^^^^^^^^
+
+error: use an Elixir alias such as `elixir = "MyApp.Native"`
+ --> tests/compile_fail/statement_module_names.rs:4:22
+  |
+4 | bif_module!(elixir = "my_app");
+  |                      ^^^^^^^^

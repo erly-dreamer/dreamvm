@@ -6063,10 +6063,10 @@ fn impl_bif_drain<'call>(
             // that stops waiting gets no late answer, and the moves go on.
             host.beam.register_cancel_token(
                 cancel_token,
-                env.self_pid.0,
+                env.meta.self_pid.0,
                 PendingCallCancel {
                     wait: Arc::clone(&wait),
-                    caller_pid: env.self_pid.0,
+                    caller_pid: env.meta.self_pid.0,
                     awaited: None,
                     passivation: None,
                     abort_handle: None,
@@ -6178,7 +6178,12 @@ fn encode_passivation_outcome(outcome: &PassivationOutcome) -> Result<Vec<u8>, G
 /// Force-passivate a specific grain by key and return the barrier outcome.
 ///
 /// stability: internal
-#[bif(module = "__dreamvm_host", name = "__bif_passivate_grain__", arity = 2)]
+#[bif(
+    module = "__dreamvm_host",
+    name = "__bif_passivate_grain__",
+    raw,
+    arity = 2
+)]
 fn impl_bif_passivate_grain<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -6192,6 +6197,7 @@ fn impl_bif_passivate_grain<'call>(
 #[bif(
     module = "__dreamvm_host",
     name = "__bif_await_grain_passivation__",
+    raw,
     arity = 2
 )]
 fn impl_bif_await_grain_passivation<'call>(
@@ -6208,9 +6214,10 @@ fn bif_passivation_barrier<'call>(
 ) -> BifRet<'call> {
     use crate::grain_host::slot_table::{ObserveOrAttach, PassivationWaiter};
 
-    let (Some(target), Some(reply_ref)) =
-        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
+    let (Some(target), Some(reply_ref)) = (
+        args.first().map(|v| v.raw(BIF_RAW)),
+        args.get(1).map(|v| v.raw(BIF_RAW)),
+    ) else {
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, _, _, _, nodes)) = host_and_vm_for_bif(env) else {
@@ -6241,7 +6248,7 @@ fn bif_passivation_barrier<'call>(
     };
     let wait = Arc::new(CallerWait::default());
     let caller = PendingCaller::Beam {
-        caller_pid: env.self_pid,
+        caller_pid: env.meta.self_pid,
         reply_ref: Arc::new(slab),
         wait: Arc::clone(&wait),
         cancel_token: token,
@@ -6249,10 +6256,10 @@ fn bif_passivation_barrier<'call>(
     // Put the token in place before the slot can settle and send its reply.
     host.beam.register_cancel_token(
         token,
-        env.self_pid.0,
+        env.meta.self_pid.0,
         PendingCallCancel {
             wait,
-            caller_pid: env.self_pid.0,
+            caller_pid: env.meta.self_pid.0,
             awaited: None,
             passivation: None,
             #[cfg(feature = "tokio")]

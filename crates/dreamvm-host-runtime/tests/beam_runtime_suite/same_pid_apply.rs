@@ -49,7 +49,7 @@ fn is_undef(err: &EvalError) -> bool {
 }
 
 #[cfg(feature = "tokio")]
-#[bif(module = "borrowed_apply_probe", name = "echo", typed)]
+#[bif(module = "borrowed_apply_probe", name = "echo")]
 async fn echo_borrowed_args(ctx: &mut BifAsyncCtx<'_>) -> Result<String, BifCallError> {
     let call = {
         let text = String::from("BIF");

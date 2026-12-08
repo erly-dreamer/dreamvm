@@ -1172,6 +1172,7 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
         ImportError::VmStopped => "vm_stopped",
         ImportError::InvalidReply => "invalid_reply",
         ImportError::WorkerUnavailable(_) => "worker_unavailable",
+        ImportError::ForeignVm => "foreign_vm",
     }
 }
 

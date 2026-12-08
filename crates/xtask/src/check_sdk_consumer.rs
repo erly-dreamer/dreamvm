@@ -127,8 +127,7 @@ fn is_beam_engine_package(name: &str) -> bool {
             | "dreamvm-core-code"
             | "dreamvm-core-exec"
             | "dreamvm-core-jit"
-    ) || (name.starts_with("dreamvm-bif-")
-        && !matches!(name, "dreamvm-core-bif" | "dreamvm-bif-macro"))
+    ) || (name.starts_with("dreamvm-bif-") && name != "dreamvm-core-bif")
 }
 
 /// Resolves a consumer or example graph without letting cargo rewrite its

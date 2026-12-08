@@ -158,7 +158,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (360 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (361 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -337,7 +337,7 @@ The named modules below remain the complete facade.
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `Request` | `dreamvm-nif` |
 
-### `dreamvm::bif` (tier `experimental`, 25 items)
+### `dreamvm::bif` (tier `experimental`, 26 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -346,15 +346,16 @@ The named modules below remain the complete facade.
 | `BeamRaised` | `dreamvm-host-runtime` |
 | `BifAsyncCtx` | `dreamvm-host-runtime` |
 | `BifCallError` | `dreamvm-host-runtime` |
-| `BifCtx` | `dreamvm-core-bif` |
 | `BifEnv` | `dreamvm-nif` |
-| `BifEnvDecode` | `dreamvm-nif` |
 | `BifErr` | `dreamvm-core-bif` |
+| `BifFailure` | `dreamvm-nif` |
 | `BifFiberCtx` | `dreamvm-host-runtime` |
 | `BifRet` | `dreamvm-core-bif` |
+| `BifTestHarness` | `dreamvm-nif` |
 | `BifThreadCtx` | `dreamvm-host-runtime` |
 | `BifVal` | `dreamvm-core-bif` |
 | `BytesView` | `dreamvm-core-bif` |
+| `ExceptionClass` | `dreamvm-nif` |
 | `FlatMapValues` | `dreamvm-core-bif` |
 | `IntView` | `dreamvm-core-bif` |
 | `ListIter` | `dreamvm-core-bif` |

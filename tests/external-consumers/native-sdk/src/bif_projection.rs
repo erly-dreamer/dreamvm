@@ -83,7 +83,7 @@ fn public_bif_projects_flatmaps_and_hamts_into_owned_async_inputs() {
         let map = EtfTerm::Map(pairs);
         let over_limit = [map.clone(), EtfTerm::SmallInteger(7)];
         assert!(
-            node.eval_blocking::<_, Projection>(MODULE, "project", &over_limit, timeout)
+            node.eval_blocking::<Projection>(MODULE, "project", &over_limit, timeout)
                 .is_err()
         );
         let args = [map, EtfTerm::SmallInteger(8)];

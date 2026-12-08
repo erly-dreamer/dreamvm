@@ -1466,6 +1466,41 @@ fn expand_resource(
 // #[beam_module("Elixir.Mod")] + #[import] / #[import(process)]
 // ===========================================================================
 
+struct BeamModuleName(LitStr);
+
+impl syn::parse::Parse for BeamModuleName {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let key = if input.peek(LitStr) {
+            "module".to_owned()
+        } else {
+            let key: Ident = input.parse()?;
+            if input.peek(Token![:]) {
+                input.parse::<Token![:]>()?;
+            } else {
+                input.parse::<Token![=]>()?;
+            }
+            key.to_string()
+        };
+        let lit: LitStr = input.parse()?;
+        let _: Option<Token![,]> = input.parse()?;
+        let name = lit.value();
+        let unprefixed_alias =
+            name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.starts_with("Elixir.");
+        let message = match key.as_str() {
+            "elixir" if unprefixed_alias => {
+                return Ok(Self(LitStr::new(&format!("Elixir.{name}"), lit.span())));
+            }
+            "elixir" => "use an Elixir alias such as `elixir = \"MyApp.Native\"`".to_owned(),
+            "module" if unprefixed_alias => format!(
+                "did you mean \"Elixir.{name}\" or `elixir = \"{name}\"`? Use `raw_module` for an exact atom spelling."
+            ),
+            "module" | "raw_module" => return Ok(Self(lit)),
+            _ => "expected `module`, `elixir`, or `raw_module`".to_owned(),
+        };
+        Err(syn::Error::new_spanned(lit, message))
+    }
+}
+
 struct BeamModule {
     attrs: Vec<syn::Attribute>,
     vis: Visibility,
@@ -1696,10 +1731,11 @@ fn import_return_shape(ret: &ReturnType, bare: bool) -> syn::Result<ImportReturn
     }
 }
 
-/// Generate typed Rust calls for a BEAM module.
+/// Generate typed Rust calls for a BEAM module, using a module atom or an
+/// Elixir alias such as `elixir = "MyApp.Native"`.
 #[proc_macro_attribute]
 pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let lit = parse_macro_input!(attr as LitStr);
+    let BeamModuleName(lit) = parse_macro_input!(attr as BeamModuleName);
     let module = parse_macro_input!(item as BeamModule);
     expand_beam_module(lit, module, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
@@ -1709,7 +1745,7 @@ pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro_attribute]
 pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let lit = parse_macro_input!(attr as LitStr);
+    let BeamModuleName(lit) = parse_macro_input!(attr as BeamModuleName);
     let module = parse_macro_input!(item as BeamModule);
     expand_beam_module(lit, module, ExpansionTarget::NativeFacade)
         .unwrap_or_else(syn::Error::into_compile_error)

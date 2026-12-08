@@ -3,7 +3,7 @@ defmodule WebhookHmac.Verifier do
   Accepts incoming webhook deliveries using both kinds of Rust code.
 
   * `:webhook_fast_bif` holds DREAM native functions written with
-    `#[bif(typed)]` in `native/webhook_bifs`.
+    `#[bif]` in `native/webhook_bifs`.
   * `WebhookHmac.LegacyNif` is an existing Rustler NIF crate in
     `native/legacy_rustler`.
 

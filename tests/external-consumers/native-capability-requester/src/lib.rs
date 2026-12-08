@@ -44,6 +44,7 @@ pub fn classify_call_error(error: &CallError) -> &'static str {
         CallError::Resolve(_) => "resolve",
         CallError::Destination(_) => "destination",
         CallError::WorkerUnavailable(_) => "worker_unavailable",
+        CallError::Atom(_) => "atom",
     }
 }
 
@@ -55,6 +56,7 @@ pub fn classify_send_error(error: &SendError) -> &'static str {
         SendError::Encode(_) => "encode",
         SendError::Resolve(_) => "resolve",
         SendError::Destination(_) => "destination",
+        SendError::ForeignReplyHandle => "foreign_reply_handle",
     }
 }
 

@@ -14,7 +14,7 @@ defmodule WebhookHmac.Walkthrough do
     step_4_accept_a_batch()
   end
 
-  # Step 1: Call a `#[bif(typed)]` function from Elixir.
+  # Step 1: Call a `#[bif]` function from Elixir.
   defp step_1_verify_with_a_typed_bif do
     body = ~s({"event":"invoice.paid","id":1})
     header = Sender.signature_header(@secret, body, @timestamp)

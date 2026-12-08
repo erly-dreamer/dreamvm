@@ -26,7 +26,7 @@
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
-use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
@@ -134,45 +134,7 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// defaults to `module = crate::__BIF_MODULE`.
 #[proc_macro]
 pub fn bif_module(item: TokenStream) -> TokenStream {
-    if let Ok(statement) = syn::parse::<module::StatementModule>(item.clone()) {
-        return statement.expand().into();
-    }
-    if matches!(
-        TokenStream2::from(item.clone()).into_iter().next(),
-        Some(TokenTree::Literal(_))
-    ) {
-        return syn::parse::<module::StatementModule>(item)
-            .unwrap_err()
-            .into_compile_error()
-            .into();
-    }
-    let parsed = parse_macro_input!(item as module::BifModule);
-    parsed.expand().into()
-}
-
-/// Generate typed Rust imports for a BEAM module, accepting an Erlang module
-/// atom or `elixir = "MyApp.Native"` for an Elixir module.
-#[proc_macro_attribute]
-pub fn beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let sdk = resolved_crate_path("dreamvm", "dreamvm");
-    expand_beam_module_name(attr, item, quote!(#sdk::__private::native_beam_module))
-}
-
-#[doc(hidden)]
-#[proc_macro_attribute]
-pub fn component_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let nif = resolved_crate_path("dreamvm-nif", "dreamvm_nif");
-    expand_beam_module_name(attr, item, quote!(#nif::__component_beam_module))
-}
-
-fn expand_beam_module_name(
-    attr: TokenStream,
-    item: TokenStream,
-    derive: TokenStream2,
-) -> TokenStream {
-    let module::ModuleLiteral(name) = parse_macro_input!(attr as module::ModuleLiteral);
-    let item = TokenStream2::from(item);
-    quote!(#[#derive(#name)] #item).into()
+    parse_macro_input!(item with module::expand).into()
 }
 
 /// The absolute runtime paths generated code references, resolved through the

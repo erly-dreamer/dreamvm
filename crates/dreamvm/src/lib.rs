@@ -201,7 +201,6 @@ pub mod __private {
     pub use dreamvm_nif::core_codec::{
         BifCtxSink, CachedAtomKey, FlatMapFieldCache, TurnByteScratch,
     };
-    pub use dreamvm_nif_derive::native_beam_module;
     pub use dreamvm_resources as resources;
     pub use erly_symbols as symbols;
     pub use inventory;
@@ -971,7 +970,8 @@ pub mod imports {
     //! **Stability: experimental.**
     //!
     //! [`macro@beam_module`] turns body-less Rust signatures into typed calls to
-    //! a BEAM module.
+    //! a BEAM module. Pass the module atom as a string, or use
+    //! `elixir = "MyApp.Native"` for an Elixir alias.
     //!
     //! # Examples
     //!
@@ -1008,12 +1008,12 @@ pub mod imports {
     //! Every wrapper returns `Result<T, `[`ImportError`]`>`. A target module
     //! or function that is not exported when the wrapper runs is reported
     //! then, as [`ImportError::Undef`].
-    pub use dreamvm_bif_macro::beam_module;
     pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif::{
         BeamExportMismatch, BeamExportVerificationError, BeamModuleImportDeclaration, ImportError,
         ImportResultPolicy, registered_beam_module_imports,
     };
+    pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 
 pub mod resources {

@@ -7,6 +7,7 @@ fn compile_fail_tests() {
     let t = trybuild::TestCases::new();
     // Module resolution, callback shape, and authored metadata errors.
     t.compile_fail("tests/compile_fail/missing_module.rs");
+    t.compile_fail("tests/compile_fail/statement_module_names.rs");
     t.compile_fail("tests/compile_fail/owning_signature.rs");
     t.compile_fail("tests/compile_fail/missing_raw.rs");
     t.compile_fail("tests/compile_fail/unknown_key.rs");

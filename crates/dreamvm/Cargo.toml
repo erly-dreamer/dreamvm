@@ -58,6 +58,7 @@ quic = [
 
 # Minimal embedded BEAM interpreter
 beam-core = [
+    "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",
     "dreamvm-host-runtime/beam-core",
 ]
@@ -143,7 +144,7 @@ test-observability = ["dreamvm-host-runtime/test-observability", "dreamvm-runner
 c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl", "dreamvm-runner?/c-openssl"]
 
 [dependencies]
-dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev", optional = true }
 dreamvm-cluster = { path = "../dreamvm-cluster", version = "0.1.0-dev", default-features = false, optional = true }
 dreamvm-core-bif = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }

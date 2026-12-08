@@ -1,8 +1,8 @@
 # Call Rust from BEAM code
 
-Link a Rust crate into your application and declare `#[bif]` or `#[bif]`
-functions to call Rust directly from Erlang, Elixir, or Gleam using an ordinary
-module, function, and arity.
+Link a Rust crate into your application and declare `#[bif]` functions to call
+Rust directly from Erlang, Elixir, or Gleam using an ordinary module, function,
+and arity.
 
 ## Choose the right native function shape
 
@@ -99,7 +99,7 @@ VM only the calling BEAM process parks pending completion; a standalone
 caller submits the job to the dirty pool and waits for its result. Borrowed
 `&str`, `&[u8]`, and `&mut BifEnv` parameters are rejected at
 compile time on dirty schedules; use owned types such as `String`, `Bytes`,
-or `Vec<u8>` instead.
+or `ByteList` instead.
 
 ## Call back into BEAM on the caller's `Pid` (reentrant `#[bif]`)
 
@@ -424,7 +424,7 @@ arity, return shapes, and exceptions:
    covering empty collections, integer boundaries, invalid bytes, exceptions,
    and output order on the pinned OTP release.
 2. **Choose the right execution shape.** Put short bounded calculations in a
-   normal `#[bif]` or `#[bif]`, bounded CPU or blocking I/O helpers in
+   lexical `#[bif]`, bounded CPU or blocking I/O helpers in
    `#[bif(..., schedule = "dirty_cpu" | "dirty_io")]`, helpers that need
    same-pid BEAM callbacks or `$gen_call` in a reentrant `#[bif]`
    (`async fn`, `schedule = "fiber"`, or `schedule = "thread"`), and stateful

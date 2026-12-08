@@ -1,6 +1,6 @@
 //! Webhook signature checks written as DREAM native functions.
 //!
-//! Each `#[bif(module = "webhook_fast_bif", typed)]` function becomes
+//! Each `#[bif(module = "webhook_fast_bif")]` function becomes
 //! `:webhook_fast_bif.<name>/<arity>` in Elixir. DREAM decodes the BEAM
 //! arguments into the Rust parameter types and encodes the return value, so
 //! `Result<T, E>` arrives in Elixir as `{:ok, t}` or `{:error, e}`.

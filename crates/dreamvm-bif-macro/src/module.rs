@@ -51,7 +51,10 @@ pub(crate) fn normalize_module(key: &str, value: &LitStr) -> syn::Result<LitStr>
     }
 }
 
-pub(crate) struct ModuleLiteral(pub LitStr);
+struct ModuleLiteral {
+    key: String,
+    value: LitStr,
+}
 
 impl Parse for ModuleLiteral {
     fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -66,30 +69,46 @@ impl Parse for ModuleLiteral {
             }
             key.to_string()
         };
-        let value = input.parse()?;
-        if input.peek(Token![,]) {
-            input.parse::<Token![,]>()?;
-        }
-        Ok(Self(normalize_module(&key, &value)?))
+        Ok(Self {
+            key,
+            value: input.parse()?,
+        })
     }
 }
 
-/// The statement form `bif_module!("mod");`, a bare module string that emits
+pub(crate) fn expand(input: ParseStream) -> syn::Result<TokenStream2> {
+    let header = input.fork();
+    if input.peek(Ident)
+        && header.parse::<ModuleLiteral>().is_ok()
+        && header.parse::<Token![,]>().is_ok()
+        && !header.is_empty()
+    {
+        return Ok(input.parse::<BifModule>()?.expand());
+    }
+    Ok(input.parse::<StatementModule>()?.expand())
+}
+
+/// The statement form `bif_module!("mod");`, a module name that emits
 /// the crate-root convention const a module-less `#[bif]` reads.
 #[derive(Debug)]
-pub(crate) struct StatementModule {
+struct StatementModule {
     module: LitStr,
 }
 
 impl Parse for StatementModule {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let ModuleLiteral(module) = input.parse()?;
-        Ok(StatementModule { module })
+        let ModuleLiteral { key, value } = input.parse()?;
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
+        Ok(StatementModule {
+            module: normalize_module(&key, &value)?,
+        })
     }
 }
 
 impl StatementModule {
-    pub(crate) fn expand(self) -> TokenStream2 {
+    fn expand(self) -> TokenStream2 {
         let module = self.module;
         let const_ident = Ident::new(crate::NATIVE_BIF_MODULE_CONST, module.span());
         quote! {
@@ -104,7 +123,7 @@ impl StatementModule {
 /// A parsed `bif_module!` invocation: a leading `key: value,` header followed
 /// by the items whose `#[bif]` attributes the header stamps.
 #[derive(Debug)]
-pub(crate) struct BifModule {
+struct BifModule {
     module: LitStr,
     capability: Option<LitStr>,
     items: Vec<Item>,
@@ -175,7 +194,7 @@ impl Parse for BifModule {
 }
 
 impl BifModule {
-    pub(crate) fn expand(mut self) -> TokenStream2 {
+    fn expand(mut self) -> TokenStream2 {
         if let Err(e) = stamp_items(&mut self.items, &self.module, self.capability.as_ref()) {
             return e.to_compile_error();
         }
