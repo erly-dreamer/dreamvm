@@ -167,7 +167,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (355 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (356 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -372,7 +372,7 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm::embed` (tier `experimental`, 40 items)
+### `dreamvm::embed` (tier `experimental`, 41 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -416,6 +416,7 @@ The named modules below remain the complete facade.
 | `SnapshotDecodeError` | `dreamvm-host-runtime` |
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |
+| `VmRunError` | `dreamvm-host-runtime` |
 
 ### `dreamvm::sandbox` (tier `experimental`, 51 items)
 
