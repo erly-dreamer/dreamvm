@@ -14687,6 +14687,7 @@ impl SimCluster {
     pub fn clear_halt_status(&mut self) {
         if self.halt_status.take().is_some() {
             self.abandon_code_work();
+            self.code_server.resume_code_op_watches();
         }
         for shard in &mut self.shards {
             shard.halt_status = None;
@@ -15744,6 +15745,8 @@ impl SimCluster {
     /// Discards the images whose `on_load` function a halt interrupted, and reopens the old
     /// generation that a purge had closed.
     fn abandon_code_work(&mut self) {
+        self.code_server.stop_code_op_watches();
+        self.code_server.run_settled_code_op_watches();
         if self.code_server.purge_prepared().is_some()
             && let Some((module, _)) = self.mutate_code_server(CodeServer::abort_prepared_purge)
         {
@@ -15767,6 +15770,12 @@ impl SimCluster {
     /// Processes completed `-on_load` hooks, staged `code:load_binary/3` payloads, and lazy
     /// `.beam` autoload requests between turns (`0` locks on the hot turn path).
     pub fn service_code_traps(&mut self) -> bool {
+        let progressed = self.run_code_pass();
+        self.code_server.run_settled_code_op_watches();
+        progressed
+    }
+
+    fn run_code_pass(&mut self) -> bool {
         if let Some(code) = self.shards.iter().find_map(|shard| shard.halt_status) {
             self.halt_status.get_or_insert(code);
         }
@@ -15811,7 +15820,6 @@ impl SimCluster {
                 } => {
                     let options = self.code_server.load_options();
                     let decoded = match image {
-                        StagedImage::Decoded(module) => Ok(*module),
                         StagedImage::DecodedFrom(module, source) if source.options == options => {
                             Ok(*module)
                         }
@@ -17212,7 +17220,13 @@ impl MultiSchedulerPool {
 
     /// Clear the last halt so workers can process another run.
     pub fn clear_halt_status(&self) {
+        // A halt under way finishes its cleanup first.
+        let state = self.code.lock();
         self.halt_status.store(NO_HALT_STATUS, Ordering::Release);
+        if !self.code.is_stopped() {
+            self.code.latest().resume_code_op_watches();
+        }
+        drop(state);
     }
 
     /// Blocks the caller (without busy-spinning) until `pid` finishes, `erlang:halt` fires, or
@@ -17899,10 +17913,6 @@ impl CodeOpAnswer {
     ) -> Self {
         let (generation, outcome) = match staged {
             Ok((generation, outcome)) => (Some(generation), outcome),
-            // `Node::load_beam_bytes` takes any outcome it does not know for success.
-            Err(CodeOpOutcome::NotPurged) if RawWord(receipt.caller).as_pid().is_none() => {
-                (None, CodeOpOutcome::Refused)
-            }
             Err(refused) => (None, refused),
         };
         Self {
@@ -18227,8 +18237,7 @@ struct DecodedLoad {
     /// The module its caller waits on.
     requested: u32,
     module: CodeModule,
-    /// `None` for a module that keeps the options it was decoded with.
-    source: Option<ImageSource>,
+    source: ImageSource,
     receipt: Option<CodeOpReceiptKey>,
 }
 
@@ -18361,9 +18370,11 @@ impl CodeCoordinator {
 
     /// Ends what only running workers could finish, when the VM halts or shuts down:
     /// images whose `on_load` function is running are discarded, and an old generation that
-    /// a purge closed takes calls again.
+    /// a purge closed takes calls again. Rust callers learn that the VM stopped.
     fn abandon(&self, mut state: MutexGuard<'_, CoordinatorState>) {
         let mut pass = CodePass::new(self);
+        // Before the answers below, which would report a failed load.
+        pass.working.stop_code_op_watches();
         let on_loads = core::mem::take(&mut state.on_loads);
         for active in &on_loads {
             pass.working_mut()
@@ -18389,6 +18400,7 @@ impl CodeCoordinator {
         }
         pass.publish(self, &state);
         drop(state);
+        pass.working.run_settled_code_op_watches();
         for active in on_loads {
             self.kill_owner(active.owner);
         }
@@ -18590,9 +18602,7 @@ impl CodePass {
             source,
             receipt,
         } = *load;
-        if let Some(source) = source
-            && source.options != self.working.load_options()
-        {
+        if source.options != self.working.load_options() {
             self.working.restage_binary_load(StagedBinaryLoad::Image {
                 module: requested,
                 image: StagedImage::Bytes(source.bytes),
@@ -18855,6 +18865,12 @@ impl AutoloadFetch {
 }
 
 fn pool_service_code_traps(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
+    run_code_pass(shard, coord);
+    // The answered loads are published and in this worker's view, and no lock is held.
+    shard.code_server.run_settled_code_op_watches();
+}
+
+fn run_code_pass(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
     let mut state = coord.lock();
     let mut pass = CodePass::new(coord);
 
@@ -18888,11 +18904,10 @@ fn pool_service_code_traps(shard: &mut SchedulerShard, coord: &CodeCoordinator) 
             }
         };
         let (module, source) = match image {
-            StagedImage::Decoded(module) => (Ok(*module), None),
             StagedImage::DecodedFrom(module, source)
                 if source.options == pass.working.load_options() =>
             {
-                (Ok(*module), Some(source))
+                (Ok(*module), source)
             }
             StagedImage::DecodedFrom(_, ImageSource { bytes, .. }) | StagedImage::Bytes(bytes) => {
                 state.decoding = true;
@@ -18920,7 +18935,7 @@ fn pool_service_code_traps(shard: &mut SchedulerShard, coord: &CodeCoordinator) 
                     });
                     return;
                 };
-                (module, Some(ImageSource { bytes, options }))
+                (module, ImageSource { bytes, options })
             }
         };
         match module {

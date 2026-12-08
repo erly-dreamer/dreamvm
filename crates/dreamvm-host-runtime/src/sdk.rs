@@ -25,6 +25,7 @@ use dreamvm_core_actor::{
     ALIAS_REF_FLAG, DetachedTerm, PidReservationGuard, SentTo, ServiceHomeObj, ServiceTurnStep,
     SpawnCustody,
 };
+use dreamvm_core_bif::ExtensionError;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
@@ -9220,33 +9221,60 @@ fn call_resolve_error(error: crate::node_dest::DestError) -> CallError {
     }
 }
 
-/// The receipt of one [`Node::load_beam_bytes`] call. Dropping it discards an answer the
-/// call no longer waits for.
+/// How long [`Node::load_beam_bytes`] waits for the code server.
 #[cfg(feature = "beam-core")]
-struct HostLoadReceipt<'a> {
-    cs: &'a dreamvm_core_code::CodeServer,
+const BEAM_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A load a Rust caller queued. Dropping it stops waiting for the answer.
+#[cfg(feature = "beam-core")]
+struct HostLoad {
+    code: Arc<dreamvm_core_code::CodeServerShared>,
     key: dreamvm_core_code::CodeOpReceiptKey,
+    module: Atom,
 }
 
 #[cfg(feature = "beam-core")]
-impl<'a> HostLoadReceipt<'a> {
-    /// Outside the pid space, so no process shares it.
-    const CALLER: u64 = 1 << 62;
-
-    fn new(cs: &'a dreamvm_core_code::CodeServer) -> Self {
-        let key = dreamvm_core_code::CodeOpReceiptKey {
-            caller: Self::CALLER,
-            op_id: cs.alloc_code_op_id(),
-            kind: dreamvm_core_code::CodeOpKind::LoadBinary,
+impl HostLoad {
+    fn finish(&self, outcome: Option<dreamvm_core_code::CodeOpOutcome>) -> Result<Atom, EvalError> {
+        use dreamvm_core_code::CodeOpOutcome;
+        let reason = match outcome.ok_or(EvalError::Timeout)? {
+            CodeOpOutcome::Loaded => return Ok(self.module.clone()),
+            CodeOpOutcome::VmStopped => return Err(EvalError::VmStopped),
+            // `code:load_binary/3` answers `{error, on_load_failure}`.
+            CodeOpOutcome::OnLoadFailed => "on_load_failure",
+            // `code:atomic_load/1` reports `pending_on_load` for such a module
+            // (`code_server:abort_if_pending_on_load/2`).
+            CodeOpOutcome::OnLoadInProgress => "pending_on_load",
+            // `erlang:load_module/2` answers `{error, not_purged}`.
+            CodeOpOutcome::NotPurged => "not_purged",
+            // All but `Refused` answer other operations.
+            CodeOpOutcome::Refused
+            | CodeOpOutcome::Deleted
+            | CodeOpOutcome::NotLoaded
+            | CodeOpOutcome::PurgePrepared
+            | CodeOpOutcome::Purged
+            | CodeOpOutcome::NoOldCode
+            | CodeOpOutcome::OnLoadPending
+            | CodeOpOutcome::AlreadyLoaded => "badfile",
         };
-        Self { cs, key }
+        Err(raised_error(reason))
     }
 }
 
 #[cfg(feature = "beam-core")]
-impl Drop for HostLoadReceipt<'_> {
+impl Drop for HostLoad {
     fn drop(&mut self) {
-        let _ = self.cs.take_code_op_outcome(self.key);
+        self.code.discard_code_op_outcome(self.key);
+    }
+}
+
+/// `error:Reason`, as a BEAM function raises it.
+#[cfg(feature = "beam-core")]
+fn raised_error(reason: &'static str) -> EvalError {
+    EvalError::Raised {
+        class: ExceptionClass::Error,
+        reason: OwnedTerm::from_atom(Atom::known(reason)),
+        stacktrace: OwnedTerm::nil(),
     }
 }
 
@@ -10932,76 +10960,205 @@ impl Node {
     /// Loads raw `.beam` module bytes into the running VM (`feature = "beam-core"`).
     ///
     /// The module is current when this returns `Ok`, after its `on_load`
-    /// function, if it has one, returned `ok`.
+    /// function, if it has one, returned `ok`. It blocks the calling thread;
+    /// async code uses [`Self::load_beam_bytes_async`].
     ///
     /// # Errors
     ///
-    /// Returns [`EvalError::Unavailable`] without BEAM execution,
-    /// [`EvalError::Raised`] with reason `badfile` for invalid bytes or a
-    /// module the code server refuses, `on_load_failure` when the module's `on_load` function refused the load
-    /// (the image is discarded, as `code:load_binary/3` does), or
-    /// `pending_on_load` while an earlier image of the module still runs its
-    /// `on_load` function, and [`EvalError::Timeout`] if the load does not
-    /// finish within five seconds.
+    /// - [`EvalError::Raised`] with reason `badfile` for invalid bytes or a module
+    ///   the code server refuses, `on_load_failure` when the module's `on_load`
+    ///   function refused the load (the image is discarded, as
+    ///   `code:load_binary/3` does), `pending_on_load` while an earlier image of
+    ///   the module still runs its `on_load` function, or `not_purged` when the
+    ///   module's old code could not be purged first.
+    /// - [`EvalError::Timeout`] if the load does not finish within five seconds. It
+    ///   is not undone, so the module can still become current later.
+    /// - [`EvalError::VmStopped`] if the VM stops first.
+    /// - [`EvalError::Unavailable`] without BEAM execution.
     #[cfg(feature = "beam-core")]
     pub fn load_beam_bytes(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
-        let Some(cs) = self.core.current_code_server() else {
-            return Err(EvalError::Unavailable);
-        };
-        // `erlang:load_module/2` rejects invalid bytes as `badfile`. The code
-        // server installs this decoded module rather than decoding again.
-        let code_mod = load_beam_module_with(bytes, &self.core.inner.atoms, cs.load_options())
-            .map_err(|_| EvalError::Raised {
-                class: ExceptionClass::Error,
-                reason: OwnedTerm::from_atom(Atom::known("badfile")),
-                stacktrace: OwnedTerm::nil(),
-            })?;
-        let name_id = code_mod.name_atom;
-        let mod_name = self
+        let (watch, wait) = dreamvm_core_code::CodeOpWait::new();
+        let load = self.start_load(bytes, watch)?;
+        load.finish(wait.wait(BEAM_LOAD_TIMEOUT))
+    }
+
+    /// Async twin of [`Self::load_beam_bytes`], for any async executor.
+    ///
+    /// Dropping the future stops the wait without blocking. A load it already
+    /// started still finishes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load_beam_bytes`].
+    #[cfg(feature = "beam-core")]
+    pub async fn load_beam_bytes_async(&self, bytes: &[u8]) -> Result<Atom, EvalError> {
+        #[cfg(feature = "tokio")]
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let load = self.start_load(
+                bytes,
+                Box::new(move |outcome| {
+                    let _ = tx.send(outcome);
+                }),
+            )?;
+            // The timer runs on the VM's Tokio runtime, so the caller needs none.
+            let answer = {
+                let _runtime = self.core.inner.tokio.enter();
+                tokio::time::timeout(BEAM_LOAD_TIMEOUT, rx)
+            };
+            load.finish(answer.await.ok().and_then(Result::ok))
+        }
+        #[cfg(not(feature = "tokio"))]
+        {
+            let (watch, wait) = dreamvm_core_code::CodeOpWait::new();
+            let load = self.start_load(bytes, watch)?;
+            let outcome =
+                crate::oneshot::spawn_blocking_async(move || wait.wait(BEAM_LOAD_TIMEOUT))
+                    .await
+                    .map_err(|_| EvalError::Unavailable)?;
+            load.finish(outcome)
+        }
+    }
+
+    /// Decodes `bytes` and queues the module. `watch` is told the outcome.
+    #[cfg(feature = "beam-core")]
+    fn start_load(
+        &self,
+        bytes: &[u8],
+        watch: dreamvm_core_code::CodeOpWatch,
+    ) -> Result<HostLoad, EvalError> {
+        use dreamvm_core_code::{CodeOpKind, CodeOpReceiptKey, ImageSource, StagedImage};
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(EvalError::VmStopped);
+        }
+        let cs = self
             .core
-            .inner
-            .atoms
-            .resolve(name_id)
-            .unwrap_or_else(|| "unknown".to_owned());
-        let receipt = HostLoadReceipt::new(&cs);
-        cs.enqueue_binary_load_for(
-            name_id,
-            dreamvm_core_code::StagedImage::Decoded(Box::new(code_mod)),
-            Some(receipt.key),
+            .current_code_server()
+            .ok_or(EvalError::Unavailable)?;
+        // `erlang:load_module/2` rejects invalid bytes as `badfile`. The code server
+        // decodes them again only if its load options change first.
+        let options = cs.load_options();
+        let image = load_beam_module_with(bytes, &inner.atoms, options)
+            .map_err(|_| raised_error("badfile"))?;
+        let name = image.name_atom;
+        let load = HostLoad {
+            module: dreamvm_core_word::erly_bridge::resolve_erly_atom(
+                &inner.atoms,
+                RawWord::atom(name),
+            )
+            .map_err(|_| raised_error("badfile"))?,
+            key: CodeOpReceiptKey {
+                caller: CodeOpReceiptKey::RUST_CALLER,
+                op_id: cs.alloc_code_op_id(),
+                kind: CodeOpKind::LoadBinary,
+            },
+            code: Arc::clone(&cs.shared),
+        };
+        let source = ImageSource {
+            bytes: bytes.to_vec(),
+            options,
+        };
+        cs.enqueue_watched_load(
+            name,
+            StagedImage::DecodedFrom(Box::new(image), source),
+            load.key,
+            watch,
         );
-        for shard in &self.core.inner.dir.shards {
+        for shard in &inner.dir.shards {
             shard.doorbell.notify();
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let outcome = loop {
-            if let Some(result) = cs.take_code_op_outcome(receipt.key) {
-                break result.outcome;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(EvalError::Timeout);
-            }
-            for shard in &self.core.inner.dir.shards {
-                shard.doorbell.notify();
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        let refused = match outcome {
-            // `code:load_binary/3` answers `{error, on_load_failure}`.
-            dreamvm_core_code::CodeOpOutcome::OnLoadFailed => Some("on_load_failure"),
-            // `code:atomic_load/1` reports `pending_on_load` for such a module
-            // (`code_server:abort_if_pending_on_load/2`).
-            dreamvm_core_code::CodeOpOutcome::OnLoadInProgress => Some("pending_on_load"),
-            dreamvm_core_code::CodeOpOutcome::Refused => Some("badfile"),
-            _ => None,
-        };
-        if let Some(reason) = refused {
-            return Err(EvalError::Raised {
-                class: ExceptionClass::Error,
-                reason: OwnedTerm::from_atom(Atom::known(reason)),
-                stacktrace: OwnedTerm::nil(),
-            });
+        Ok(load)
+    }
+
+    /// Registers the atom keys `keys` with this VM, for native functions that read or
+    /// build maps with exactly these keys.
+    ///
+    /// The VM keeps the keys until it stops, and registering the same keys again reuses
+    /// them. A native function reaches the schema through, for example, an extension
+    /// ([`Self::insert_extension`]).
+    ///
+    /// # Errors
+    ///
+    /// - [`EvalError::Raised`] with reason `badarg` when `keys` is empty or repeats a
+    ///   key, or `system_limit` for more than 32 keys or when the VM has no room for
+    ///   them.
+    /// - [`EvalError::VmStopped`] once the VM has stopped.
+    /// - [`EvalError::Unavailable`] without BEAM execution.
+    #[cfg(feature = "beam-core")]
+    pub fn pin_atom_map_schema(
+        &self,
+        keys: &[Atom],
+    ) -> Result<dreamvm_core_bif::AtomMapSchema, EvalError> {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(EvalError::VmStopped);
         }
-        Ok(Atom::from_utf8(mod_name.as_bytes()).unwrap_or_else(|_| Atom::known("ok")))
+        let cs = self
+            .core
+            .current_code_server()
+            .ok_or(EvalError::Unavailable)?;
+        inner
+            .run_with_memory_quota(|| {
+                dreamvm_core_bif::AtomMapSchema::pin(&inner.atoms, &cs.literals, keys)
+            })
+            .map_err(|err| {
+                raised_error(match err {
+                    dreamvm_core_bif::BifErr::BadArg => "badarg",
+                    _ => "system_limit",
+                })
+            })
+    }
+
+    /// Stores `value` for everything that runs in this VM, replacing an earlier one of
+    /// the same type. Native functions read it with `env.extension::<T>()`.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped; `value` is dropped.
+    pub fn insert_extension<T: std::any::Any + Send + Sync>(
+        &self,
+        value: T,
+    ) -> Result<(), ExtensionError> {
+        self.core.inner.extensions.insert(value)
+    }
+
+    /// Like [`Self::insert_extension`], for a value the caller keeps a reference to.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped.
+    pub fn insert_extension_arc<T: std::any::Any + Send + Sync>(
+        &self,
+        value: Arc<T>,
+    ) -> Result<(), ExtensionError> {
+        self.core.inner.extensions.insert_arc(value)
+    }
+
+    /// The VM's `T`, or `None` when there is none or the VM has stopped.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.core.inner.extensions.get()
+    }
+
+    /// The VM's `T`, storing what `init` returns when there is none.
+    ///
+    /// `init` may use this VM. When several threads find no value at once, each runs its
+    /// `init` and all of them get the value that was stored first.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped.
+    pub fn get_or_insert_extension_with<T: std::any::Any + Send + Sync>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> Result<Arc<T>, ExtensionError> {
+        self.core.inner.extensions.get_or_insert_with(init)
+    }
+
+    /// Takes the VM's `T` out of its extensions.
+    pub fn remove_extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.core.inner.extensions.remove()
     }
 
     /// Evaluates `module:function(args)` on an isolated `.beam` runner synchronously.
@@ -12027,6 +12184,15 @@ impl VmConfig {
     #[must_use]
     pub fn creation(mut self, creation: u32) -> Self {
         self.core = self.core.creation(creation);
+        self
+    }
+
+    /// Starts the VM with `value` among its extensions: Rust values that native functions
+    /// and processes of one VM share, at most one of each type. A second value of the same
+    /// type replaces the first. See [`Node::extension`].
+    #[must_use]
+    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+        self.core = self.core.with_extension(value);
         self
     }
 

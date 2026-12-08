@@ -1793,7 +1793,14 @@ impl VmIsolate {
             )),
             slice_policy: config.slice_policy,
         };
-        Self::build_sandboxed_isolate_with(vm_cfg, config, None, true, &[])
+        Self::build_sandboxed_isolate_with(
+            vm_cfg,
+            config,
+            None,
+            true,
+            &[],
+            dreamvm_core_bif::InitialExtensions::default(),
+        )
     }
 
     pub(crate) fn build_sandboxed_isolate_with(
@@ -1802,6 +1809,7 @@ impl VmIsolate {
         explicit_atom_limit: Option<AtomLimit>,
         preload_boot_support: bool,
         host_beam_modules: &[(Vec<u8>, String)],
+        extensions: dreamvm_core_bif::InitialExtensions,
     ) -> Result<Self, IsolateBootError> {
         if vm_cfg.slice_policy.is_cooperative() || config.slice_policy.is_cooperative() {
             return Err(IsolateBootError::SlicePolicy(
@@ -1828,6 +1836,7 @@ impl VmIsolate {
         let (atoms, st) = build_isolate_atoms_and_state(frozen_base, config);
         let mut vm =
             st.enter_scope(|| Self::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st))));
+        vm.extensions().insert_initial(extensions);
         if preload_boot_support {
             st.enter_scope(|| vm.preload_boot_support_modules())?;
         }

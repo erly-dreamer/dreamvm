@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use dreamvm_core_actor::DetachedTerm;
 #[cfg(feature = "ports")]
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
+use dreamvm_core_bif::{ExtensionError, InitialExtensions, VmExtensions};
 use dreamvm_core_code::beam_loader::load_beam_module_with;
 use dreamvm_core_code::{CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
@@ -593,12 +594,23 @@ pub struct VmIsolateBuilder {
     boot_image: Option<Arc<crate::snapshot::PrevalidatedBootImage>>,
     beam_modules: Vec<(Vec<u8>, String)>,
     preload_boot_support: Option<bool>,
+    extensions: InitialExtensions,
 }
 
 impl VmIsolateBuilder {
     /// Creates a new builder with [`VmIsolateConfig::default`] (empty guest environment).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts the VM with `value` among its [`VmExtensions`], replacing an earlier one of
+    /// the same type.
+    ///
+    /// Modules from [`Self::with_beam_module`] find it in their `on_load` functions, except when
+    /// the VM starts from [`Self::boot_image`]: there it is added once they have loaded.
+    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+        self.extensions.insert(value);
+        self
     }
 
     /// Replaces the base [`VmIsolateConfig`].
@@ -797,6 +809,7 @@ impl VmIsolateBuilder {
                     preload,
                     &self.beam_modules,
                 )
+                .inspect(|vm| vm.extensions().insert_initial(self.extensions))
             }
             (Some(image), None) => {
                 if effective_mt {
@@ -831,6 +844,7 @@ impl VmIsolateBuilder {
                     preload,
                     &self.beam_modules,
                 )
+                .inspect(|vm| vm.extensions().insert_initial(self.extensions))
             }
             (None, Some(mut iso_cfg)) => {
                 let effective_slice = effective_slice_override.unwrap_or(iso_cfg.slice_policy);
@@ -879,6 +893,7 @@ impl VmIsolateBuilder {
                     effective_atom_limit.map(|l| l.0),
                     preload,
                     &self.beam_modules,
+                    self.extensions,
                 )
             }
             (None, None) => {
@@ -909,6 +924,7 @@ impl VmIsolateBuilder {
                         Arc::new(dreamvm_resources::env_store::EnvStore::from_host());
                 }
                 let mut vm = VmIsolate::with_config(vm_cfg);
+                vm.extensions().insert_initial(self.extensions);
                 if self.preload_boot_support.unwrap_or(false) {
                     vm.preload_boot_support_modules()?;
                 }
@@ -2513,10 +2529,34 @@ impl VmIsolate {
             lease.drain_finalizers(usize::MAX);
         }
         let _ = self.shared_cs.resources.close();
-        // Last: a port holds its host, so only this ends the inet threads.
+        // A port holds its host, so only this ends the inet threads.
         #[cfg(feature = "ports")]
         self.port_host.stop();
+        self.extensions().close();
         all_joined
+    }
+
+    pub(crate) fn extensions(&self) -> &VmExtensions {
+        &self.shared_cs.extensions
+    }
+
+    /// Stores `value` for this VM's native functions, replacing an earlier one of the same
+    /// type.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped; `value` is dropped.
+    pub fn insert_extension<T: std::any::Any + Send + Sync>(
+        &self,
+        value: T,
+    ) -> Result<(), ExtensionError> {
+        self.extensions().insert(value)
+    }
+
+    /// The VM's `T`, if it has one and has not stopped.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.extensions().get()
     }
 
     /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, then calls

@@ -13,6 +13,7 @@ mod embed_runtime_compile;
 mod eval_errors;
 mod global_beam_names;
 mod host_init;
+mod host_load_and_extensions;
 mod late_reply;
 mod lazy_html_and_linked_supervisor;
 mod linked_supervisor_calls;

@@ -137,8 +137,22 @@ impl VmExtensions {
     /// The value of type `T`, or `None` when there is none or the VM has stopped.
     #[must_use]
     pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let value = self.read().slots.get(&TypeId::of::<T>()).cloned();
-        value.and_then(downcast)
+        self.try_get().ok().flatten()
+    }
+
+    /// The value of type `T`, or `Ok(None)` when there is none.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped.
+    pub fn try_get<T: Any + Send + Sync>(&self) -> Result<Option<Arc<T>>, ExtensionError> {
+        let inner = self.read();
+        if inner.closed {
+            return Err(ExtensionError::VmStopped);
+        }
+        let value = inner.slots.get(&TypeId::of::<T>()).cloned();
+        drop(inner);
+        Ok(value.and_then(downcast))
     }
 
     /// The value of type `T`, storing what `init` returns when there is none.
@@ -154,11 +168,8 @@ impl VmExtensions {
         &self,
         init: impl FnOnce() -> T,
     ) -> Result<Arc<T>, ExtensionError> {
-        if let Some(value) = self.get::<T>() {
+        if let Some(value) = self.try_get()? {
             return Ok(value);
-        }
-        if self.read().closed {
-            return Err(ExtensionError::VmStopped);
         }
         let value = Arc::new(init());
         let mut inner = self.write();
@@ -239,12 +250,12 @@ impl CoreBifEnv<'_, '_, '_> {
     /// # Errors
     ///
     /// [`ExtensionError::UnsupportedInDevReload`] in a function that `dreamvm dev`
-    /// reloaded.
+    /// reloaded, and [`ExtensionError::VmStopped`] once the VM has stopped.
     pub fn try_extension<T: Any + Send + Sync>(&self) -> Result<Option<Arc<T>>, ExtensionError> {
         if self.is_dev_leaf {
             return Err(ExtensionError::UnsupportedInDevReload);
         }
-        Ok(self.extensions.and_then(VmExtensions::get))
+        self.extensions.map_or(Ok(None), VmExtensions::try_get)
     }
 
     /// Runs `call`, which enters a reloaded library, without the VM's extensions.

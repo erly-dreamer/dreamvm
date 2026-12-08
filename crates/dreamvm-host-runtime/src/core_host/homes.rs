@@ -43,6 +43,7 @@ use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::nif_rustler_bridge::{
     CoreVmRustlerCallbacks, CoreVmRustlerLease, attach_core_rustler_vm,
 };
+use dreamvm_core_bif::{InitialExtensions, VmExtensions};
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
     CodeModule, CodePath, CodeServer, EmbeddedFileType,
@@ -1556,6 +1557,8 @@ pub(crate) struct CoreNodeInner {
     pub(crate) dir: Arc<PidSlotDirectory>,
     pub(crate) resources: Arc<SharedColdResourceTable>,
     pub(crate) owners: Arc<CoreResourceOwnerRegistry>,
+    /// Shared with the code server of a VM that runs BEAM code.
+    pub(crate) extensions: Arc<VmExtensions>,
     pub(crate) env_store: Arc<EnvStore>,
     pub(crate) thread_pool: Arc<ThreadTierPool>,
     pub(crate) thread_acquire_timeout: Duration,
@@ -1603,6 +1606,14 @@ pub(crate) struct CoreNodeInner {
     pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
     pub(crate) memory_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     pub(crate) charged_atom_bytes: core::sync::atomic::AtomicUsize,
+}
+
+impl Drop for CoreNodeInner {
+    fn drop(&mut self) {
+        if !self.attached {
+            self.extensions.close();
+        }
+    }
 }
 
 impl CoreNodeInner {
@@ -2781,6 +2792,12 @@ impl CoreNodeInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
         );
+        // Last: everything above can run code that uses an extension.
+        if !self.attached
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.extensions.close()))
+        {
+            hook_panics.push(payload);
+        }
         {
             *self
                 .shutdown_state
@@ -8010,6 +8027,7 @@ pub struct CoreVmConfig {
     max_threads: usize,
     thread_acquire_timeout: Duration,
     drain_timeout: Duration,
+    extensions: InitialExtensions,
     env_store: EnvStore,
     process_limit: dreamvm_core_actor::ProcessLimit,
     atom_limit: dreamvm_core_word::AtomLimit,
@@ -8060,6 +8078,7 @@ impl CoreVmConfig {
             max_threads: 16,
             thread_acquire_timeout: Duration::from_millis(200),
             drain_timeout: Duration::from_secs(2),
+            extensions: InitialExtensions::default(),
             env_store: EnvStore::from_host(),
             process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
             atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
@@ -8252,6 +8271,14 @@ impl CoreVmConfig {
     #[must_use]
     pub const fn drain_timeout_limit(&self) -> Duration {
         self.drain_timeout
+    }
+
+    /// Starts the VM with `value` among its [`VmExtensions`], replacing an earlier one of
+    /// the same type.
+    #[must_use]
+    pub fn with_extension<T: std::any::Any + Send + Sync>(mut self, value: Arc<T>) -> Self {
+        self.extensions.insert(value);
+        self
     }
 
     /// Replaces the VM's isolated [`EnvStore`].
@@ -9555,6 +9582,7 @@ impl CoreVm {
             // BEAM code and distribution name remote nodes through one table, so an
             // external pid that crosses between them keeps its node.
             let mut cs = CodeServer::with_node_table(Arc::clone(&nodes));
+            cs.extensions.insert_initial(config.extensions);
             if config.dev_reload
                 || std::env::var_os("DREAMVM_DEV").is_some_and(|v| v == "1" || v == "true")
             {
@@ -10022,6 +10050,17 @@ impl CoreVm {
             let _ = subsystems.timers.set(Arc::downgrade(&timers));
         }
         wire_pid_liveness(&owners, &dir);
+        #[cfg(feature = "beam-core")]
+        let extensions = cs_arc
+            .as_ref()
+            .map(|cs| Arc::clone(&cs.extensions))
+            .unwrap_or_default();
+        #[cfg(not(feature = "beam-core"))]
+        let extensions = {
+            let extensions = Arc::new(VmExtensions::new());
+            extensions.insert_initial(config.extensions);
+            extensions
+        };
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -10032,6 +10071,7 @@ impl CoreVm {
             dir,
             resources,
             owners,
+            extensions,
             env_store,
             thread_pool,
             thread_acquire_timeout: config.thread_acquire_timeout,
@@ -10177,6 +10217,8 @@ impl CoreVm {
             node_atom.clone(),
             Arc::clone(&creation_cell),
         );
+        let extensions = Arc::new(VmExtensions::new());
+        extensions.insert_initial(config.extensions);
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -10187,6 +10229,7 @@ impl CoreVm {
             dir,
             resources,
             owners,
+            extensions,
             env_store,
             thread_pool,
             thread_acquire_timeout: config.thread_acquire_timeout,
@@ -10267,6 +10310,11 @@ impl CoreVm {
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         owners.set_node_identity(node_atom.clone(), vm.creation);
         wire_pid_liveness(&owners, &vm.dir);
+        let extensions = vm
+            .code_server_view
+            .as_ref()
+            .map(|view| Arc::clone(&view.current().extensions))
+            .unwrap_or_default();
         let inner = Arc::new(CoreNodeInner {
             vm_id,
             node_atom,
@@ -10277,6 +10325,7 @@ impl CoreVm {
             dir: vm.dir,
             resources: Arc::new(vm.resources),
             owners,
+            extensions,
             env_store: Arc::new(config.env_store),
             thread_pool: ThreadTierPool::new(config.max_threads),
             thread_acquire_timeout: config.thread_acquire_timeout,

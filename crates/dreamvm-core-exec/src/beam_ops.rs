@@ -8799,7 +8799,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     | dreamvm_core_code::CodeOpOutcome::OnLoadPending
                     | dreamvm_core_code::CodeOpOutcome::OnLoadInProgress
                     | dreamvm_core_code::CodeOpOutcome::Refused
-                    | dreamvm_core_code::CodeOpOutcome::AlreadyLoaded => {
+                    | dreamvm_core_code::CodeOpOutcome::AlreadyLoaded
+                    | dreamvm_core_code::CodeOpOutcome::VmStopped => {
                         unreachable!("a delete_module caller only receives a delete outcome")
                     }
                     dreamvm_core_code::CodeOpOutcome::NotPurged => {

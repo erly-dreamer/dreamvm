@@ -1,11 +1,37 @@
 #![forbid(unsafe_code)]
 
-//! Deadline scaling helpers for debug-vs-release execution and host-load tuning.
+//! The VM clocks, and deadline scaling for debug builds and busy hosts.
 
 use std::time::Duration;
 
 /// Default deadline multiplier for debug builds (`8.0x`).
 pub const DEFAULT_DEBUG_TIMEOUT_SCALE: f64 = 8.0;
+
+/// Erlang monotonic time in nanoseconds, as `erlang:monotonic_time(nanosecond)` returns.
+/// It can be negative.
+///
+/// Like the other clocks here, this reads the clock of the VM whose process runs on the
+/// calling thread, which a simulation or a sandbox replaces. In a deterministic simulation,
+/// reading it can advance it. Any other thread reads the host clock, so pass a time into
+/// Rust threads you start yourself.
+#[must_use]
+pub fn monotonic_ns() -> i64 {
+    dreamvm_core_heap::clock::monotonic_time_ns()
+}
+
+/// Nanoseconds since the monotonic clock started, never negative. See [`monotonic_ns`] for
+/// which clock this reads.
+#[must_use]
+pub fn elapsed_monotonic_ns() -> u128 {
+    dreamvm_core_heap::clock::elapsed_monotonic_ns()
+}
+
+/// Nanoseconds since the Unix epoch, as `erlang:system_time(nanosecond)` returns. See
+/// [`monotonic_ns`] for which clock this reads.
+#[must_use]
+pub fn system_time_ns() -> i64 {
+    dreamvm_core_heap::clock::system_time_ns()
+}
 
 /// Scale a release-profile deadline for debug builds and optional host-load overrides.
 ///

@@ -25,6 +25,7 @@ pub mod beam_loader;
 pub mod breakpoints;
 #[cfg(feature = "loader")]
 pub mod bundle;
+mod code_op_receipts;
 pub mod cpu_topology;
 #[cfg(feature = "loader")]
 pub mod debug_info;
@@ -84,6 +85,8 @@ pub use bundle::{
     app_descriptor, application_bundle, artifacts, boot, code_path, embedded, erts_bindir,
     runtime_bundle,
 };
+use code_op_receipts::CodeOpReceipts;
+pub use code_op_receipts::{CodeOpWait, CodeOpWatch};
 #[cfg(feature = "loader")]
 pub use code_path::{
     CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,
@@ -2524,8 +2527,6 @@ pub enum LoadOrigin {
 /// The image of a [`StagedBinaryLoad::Image`].
 pub enum StagedImage {
     Bytes(Vec<u8>),
-    /// A module its caller already decoded, which keeps the options it was decoded with.
-    Decoded(Box<CodeModule>),
     /// A module its caller already decoded. The coordinator decodes it again if the VM's
     /// [`CodeServer::load_options`] change before it is installed.
     #[cfg(feature = "loader")]
@@ -2717,6 +2718,8 @@ pub enum CodeOpOutcome {
     Refused,
     /// `finish_loading/1` got prepared code that was already loaded (`badarg`).
     AlreadyLoaded,
+    /// The VM halted or shut down first. Only a [`CodeOpWatch`] learns this.
+    VmStopped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4605,7 +4608,7 @@ pub struct CodeServerShared {
     staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
     has_staged_code_ops: core::sync::atomic::AtomicBool,
     next_code_op_id: AtomicU64,
-    code_op_receipts: std::sync::Mutex<HashMap<CodeOpReceiptKey, Option<CodeOpResult>>>,
+    code_op_receipts: CodeOpReceipts,
     purge_prepared: std::sync::Mutex<Option<u32>>,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
@@ -4811,6 +4814,13 @@ impl CodeServerShared {
             .remove(&module)?;
         Some(Arc::new(origin))
     }
+
+    /// Forgets an operation whose caller stopped waiting, with any answer it already has.
+    ///
+    /// A load still queued keeps its origin: it installs whether or not its caller waits.
+    pub fn discard_code_op_outcome(&self, key: CodeOpReceiptKey) {
+        self.code_op_receipts.discard(key);
+    }
 }
 
 impl CodeServer {
@@ -4928,7 +4938,7 @@ impl CodeServer {
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
                 next_code_op_id: AtomicU64::new(1),
-                code_op_receipts: std::sync::Mutex::new(HashMap::new()),
+                code_op_receipts: CodeOpReceipts::default(),
                 purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
                 init_args: std::sync::RwLock::new(Vec::new()),
@@ -5402,7 +5412,7 @@ impl CodeServer {
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
                 next_code_op_id: AtomicU64::new(1),
-                code_op_receipts: std::sync::Mutex::new(HashMap::new()),
+                code_op_receipts: CodeOpReceipts::default(),
                 purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(input.started_apps.iter().copied().collect()),
                 init_args: std::sync::RwLock::new(input.init_args),
@@ -5759,6 +5769,23 @@ impl CodeServer {
         });
     }
 
+    /// Queues an image and has `watch` told the outcome. A stopped VM queues nothing and
+    /// runs `watch` before this returns.
+    ///
+    /// [`CodeServerShared::discard_code_op_outcome`] ends the watch without running it. The
+    /// image still loads.
+    pub fn enqueue_watched_load(
+        &self,
+        mod_atom: u32,
+        image: StagedImage,
+        receipt: CodeOpReceiptKey,
+        watch: CodeOpWatch,
+    ) {
+        if self.code_op_receipts.watch(receipt, watch) {
+            self.enqueue_binary_load_for(mod_atom, image, Some(receipt));
+        }
+    }
+
     /// Queues `erlang:finish_loading/1` of `code` (see [`Self::finish_loading`]).
     pub fn enqueue_finish_loading(&self, code: Vec<Arc<PreparedCode>>, receipt: CodeOpReceiptKey) {
         self.enqueue_staged_load(StagedBinaryLoad::Prepared { code, receipt });
@@ -5785,7 +5812,7 @@ impl CodeServer {
         };
         drop(failed);
         if let Some(receipt) = receipt {
-            self.expect_code_op_outcome(receipt);
+            self.code_op_receipts.expect(receipt);
         }
         self.staged_binary_loads
             .lock()
@@ -5816,7 +5843,7 @@ impl CodeServer {
         let (StagedCodeOp::Delete { receipt, .. }
         | StagedCodeOp::Purge { receipt, .. }
         | StagedCodeOp::FinishOnLoad { receipt, .. }) = op;
-        self.expect_code_op_outcome(receipt);
+        self.code_op_receipts.expect(receipt);
         self.staged_code_ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5849,17 +5876,10 @@ impl CodeServer {
         self.next_code_op_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Makes room for the answer to `key`, which its caller now waits for.
-    fn expect_code_op_outcome(&self, key: CodeOpReceiptKey) {
-        self.code_op_receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, None);
-    }
-
     /// Records the coordinator's answer to one operation, after publishing the code view
-    /// that holds its result. It stays until [`Self::take_code_op_outcome`] consumes it. An
-    /// answer nobody waits for any more is dropped.
+    /// that holds its result. It stays until [`Self::take_code_op_outcome`] consumes it, or
+    /// settles the operation's watch for [`Self::run_settled_code_op_watches`]. An answer
+    /// nobody waits for any more is dropped.
     pub fn record_code_op_outcome(&self, key: CodeOpReceiptKey, result: CodeOpResult) {
         // A load that did not install leaves its module's origin as it was.
         self.shared
@@ -5872,45 +5892,35 @@ impl CodeServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, (receipt, _)| *receipt != Some(key));
-        if let Some(answer) = self
-            .code_op_receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&key)
-        {
-            *answer = Some(result);
-        }
+        self.code_op_receipts.record(key, result);
     }
 
     /// Reads an operation's answer, once the coordinator decided it, without consuming it.
     pub fn peek_code_op_outcome(&self, key: CodeOpReceiptKey) -> Option<CodeOpResult> {
-        self.code_op_receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .copied()
-            .flatten()
+        self.code_op_receipts.peek(key)
     }
 
     /// Consumes an operation's answer, once the coordinator decided it.
     pub fn take_code_op_outcome(&self, key: CodeOpReceiptKey) -> Option<CodeOpResult> {
-        let mut receipts = self
-            .code_op_receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let result = receipts.get(&key).copied().flatten()?;
-        receipts.remove(&key);
-        Some(result)
+        self.code_op_receipts.take(key)
     }
 
-    /// Forgets an operation whose caller stopped waiting, with any answer it already has.
-    ///
-    /// A load still queued keeps its origin: it installs whether or not its caller waits.
-    pub fn discard_code_op_outcome(&self, key: CodeOpReceiptKey) {
-        self.code_op_receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+    /// Ends every wait of a [`CodeOpWatch`] with [`CodeOpOutcome::VmStopped`], until
+    /// [`Self::resume_code_op_watches`]. The watches run in
+    /// [`Self::run_settled_code_op_watches`].
+    pub fn stop_code_op_watches(&self) {
+        self.code_op_receipts.stop();
+    }
+
+    /// Accepts watches again in a VM whose halt was cleared.
+    pub fn resume_code_op_watches(&self) {
+        self.code_op_receipts.resume();
+    }
+
+    /// Runs the watches of the operations answered so far. A coordinator calls this after
+    /// it has published its code view and released its locks.
+    pub fn run_settled_code_op_watches(&self) {
+        self.code_op_receipts.run_settled();
     }
 
     /// The module a `purge_module(_, prepare)` reserved, as ERTS's single `purge_state`.

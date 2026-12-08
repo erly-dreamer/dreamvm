@@ -35,7 +35,7 @@ use dreamvm_core_actor::{
 use dreamvm_core_actor::{BoundaryOutcome, FiberCoroutine, FiberCtx, FiberHome, FiberStep};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::{
-    BifErr, BifRet, BifVal, CoreBifEnv, PreparedReentrantBox, ReentrantBifSchedule,
+    BifErr, BifRet, BifVal, CoreBifEnv, ExtensionError, PreparedReentrantBox, ReentrantBifSchedule,
     ReentrantStartErr, SandboxSurface,
 };
 use dreamvm_core_exec::CodeServerView;
@@ -2691,6 +2691,33 @@ impl<'inv> BifAsyncCtx<'inv> {
         }
     }
 
+    /// The VM's `T` from [`VmExtensions`](dreamvm_core_bif::VmExtensions). `None` when there
+    /// is none, when the VM has stopped, and in code `dreamvm dev` reloaded.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.try_extension().ok().flatten()
+    }
+
+    /// Like [`Self::extension`], but says why the VM's extensions are out of reach.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped, and
+    /// [`ExtensionError::UnsupportedInDevReload`] in code `dreamvm dev` reloaded.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        match &self.backend {
+            BifAsyncBackend::Host { host, .. } => host.code_server.current().extensions.try_get(),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifAsyncBackend::DevLeaf(_) => Err(ExtensionError::UnsupportedInDevReload),
+        }
+    }
+
     /// Borrows the calling `Pid`'s [`ResourceOwner`].
     ///
     /// `on_owner_down` hooks fire only when the calling `Pid` terminates (or on
@@ -3793,6 +3820,33 @@ impl<'inv> BifFiberCtx<'inv> {
         }
     }
 
+    /// The VM's `T` from [`VmExtensions`](dreamvm_core_bif::VmExtensions). `None` when there
+    /// is none, when the VM has stopped, and in code `dreamvm dev` reloaded.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.try_extension().ok().flatten()
+    }
+
+    /// Like [`Self::extension`], but says why the VM's extensions are out of reach.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped, and
+    /// [`ExtensionError::UnsupportedInDevReload`] in code `dreamvm dev` reloaded.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        match &self.backend {
+            BifFiberBackend::Host { host, .. } => host.code_server.current().extensions.try_get(),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifFiberBackend::DevLeaf(_) => Err(ExtensionError::UnsupportedInDevReload),
+        }
+    }
+
     /// Borrows the calling `Pid`'s [`ResourceOwner`].
     ///
     /// `on_owner_down` hooks fire only when the calling `Pid` terminates (or on
@@ -4860,6 +4914,33 @@ impl<'inv> BifThreadCtx<'inv> {
                 any(debug_assertions, feature = "force-dev-reload")
             ))]
             BifThreadBackend::DevLeaf(bridge) => bridge.meta.pid(),
+        }
+    }
+
+    /// The VM's `T` from [`VmExtensions`](dreamvm_core_bif::VmExtensions). `None` when there
+    /// is none, when the VM has stopped, and in code `dreamvm dev` reloaded.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.try_extension().ok().flatten()
+    }
+
+    /// Like [`Self::extension`], but says why the VM's extensions are out of reach.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtensionError::VmStopped`] once the VM has stopped, and
+    /// [`ExtensionError::UnsupportedInDevReload`] in code `dreamvm dev` reloaded.
+    pub fn try_extension<T: std::any::Any + Send + Sync>(
+        &self,
+    ) -> Result<Option<Arc<T>>, ExtensionError> {
+        match &self.backend {
+            BifThreadBackend::Host { host, .. } => host.code_server.current().extensions.try_get(),
+            #[cfg(all(
+                unix,
+                any(feature = "dev-reload", feature = "dev-reload-leaf"),
+                any(debug_assertions, feature = "force-dev-reload")
+            ))]
+            BifThreadBackend::DevLeaf(_) => Err(ExtensionError::UnsupportedInDevReload),
         }
     }
 

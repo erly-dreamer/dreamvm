@@ -745,7 +745,7 @@ fn a_load_origin_becomes_the_modules_with_the_generation_its_load_installs() {
     // Queues a load of module 9 whose caller says it came from `origin`.
     let queue = |cs: &CodeServer, receipt, origin| {
         cs.expect_load_origin(receipt, 9, origin);
-        cs.enqueue_binary_load_for(9, StagedImage::Decoded(Box::new(module(9))), Some(receipt));
+        cs.enqueue_binary_load_for(9, StagedImage::Bytes(Vec::new()), Some(receipt));
     };
     let install = |cs: &mut CodeServer| {
         assert!(cs.pop_staged_binary_load().is_some());
@@ -825,7 +825,7 @@ fn a_refused_second_load_leaves_the_pending_loads_origin_and_views_alone() {
     };
     let queue = |cs: &CodeServer, receipt, origin| {
         cs.expect_load_origin(receipt, 9, origin);
-        cs.enqueue_binary_load_for(9, StagedImage::Decoded(Box::new(module(9))), Some(receipt));
+        cs.enqueue_binary_load_for(9, StagedImage::Bytes(Vec::new()), Some(receipt));
         assert!(cs.pop_staged_binary_load().is_some());
     };
     let (first, second) = (key(1), key(2));

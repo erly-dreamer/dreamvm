@@ -21,7 +21,7 @@ use dreamvm_core_heap::flatmap::{
     flatmap_keys_word, flatmap_or_hamt_get_in_heap,
 };
 use dreamvm_core_heap::hamt::{HamtDfs, hamt_head_size};
-use dreamvm_core_heap::literal_pool::{PinnedDescriptor, PoolId};
+use dreamvm_core_heap::literal_pool::{LiteralPool, PinnedDescriptor, PoolId};
 use dreamvm_core_word::erly_bridge::resolve_erly_atom;
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BOOTSTRAP_ATOMS, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
@@ -611,6 +611,38 @@ pub struct AtomMapSchema {
 }
 
 impl AtomMapSchema {
+    /// [`CoreBifEnv::pin_atom_map_schema`] for a caller outside a native function.
+    #[doc(hidden)]
+    pub fn pin(atoms: &AtomTable, literals: &LiteralPool, keys: &[Atom]) -> Result<Self, BifErr> {
+        if keys.len() > MAX_FLATMAP_ARITY {
+            return Err(BifErr::SystemLimit);
+        }
+        if keys.is_empty() || (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+            return Err(BifErr::BadArg);
+        }
+        let keys = keys
+            .iter()
+            .map(|key| atoms.try_intern(key.as_str()).map(RawWord::atom))
+            .collect::<Result<Box<[RawWord]>, _>>()
+            .map_err(|_| BifErr::SystemLimit)?;
+        let mut sorted = keys.clone();
+        sorted.sort_unstable_by_key(|key| key.0);
+        let pinned = literals
+            .pin_flatmap_descriptor(&sorted)
+            .map_err(BifErr::from_heap_err)?;
+        let slots = keys
+            .iter()
+            .map(|key| sorted.partition_point(|other| other.0 < key.0))
+            .collect();
+        Ok(Self {
+            table_id: atoms.table_id(),
+            pool_id: literals.pool_id(),
+            pinned,
+            keys,
+            slots,
+        })
+    }
+
     /// The number of keys.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -645,33 +677,8 @@ impl<'call> CoreBifEnv<'_, 'call, '_> {
     /// does not belong to a VM. [`BifErr::SystemLimit`] for more than 32 keys, or when the
     /// VM has no room for the atoms or for another key set.
     pub fn pin_atom_map_schema(&mut self, keys: &[Atom]) -> Result<AtomMapSchema, BifErr> {
-        if keys.len() > MAX_FLATMAP_ARITY {
-            return Err(BifErr::SystemLimit);
-        }
-        if keys.is_empty() || (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
-            return Err(BifErr::BadArg);
-        }
         let literals = self.persistent_terms.ok_or(BifErr::BadArg)?.literals();
-        let keys = keys
-            .iter()
-            .map(|key| self.intern_atom(key.as_str()))
-            .collect::<Result<Box<[RawWord]>, _>>()?;
-        let mut sorted = keys.clone();
-        sorted.sort_unstable_by_key(|key| key.0);
-        let pinned = literals
-            .pin_flatmap_descriptor(&sorted)
-            .map_err(BifErr::from_heap_err)?;
-        let slots = keys
-            .iter()
-            .map(|key| sorted.partition_point(|other| other.0 < key.0))
-            .collect();
-        let schema = AtomMapSchema {
-            table_id: self.atoms.table_id(),
-            pool_id: literals.pool_id(),
-            pinned,
-            keys,
-            slots,
-        };
+        let schema = AtomMapSchema::pin(self.atoms, literals, keys)?;
         self.cover_schema(&schema)?;
         Ok(schema)
     }
