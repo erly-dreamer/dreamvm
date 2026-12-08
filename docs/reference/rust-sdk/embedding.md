@@ -217,7 +217,9 @@ uses, including one found by `VmConfig::from_project` or
 For an MFA with heterogeneous arguments, pass a Rust tuple directly to
 `node.eval::<Reply>(module, function, (first, second), timeout)`. A one-element
 argument list is `(value,)`, and an empty argument list is `()`. Borrowed
-strings and slices encode before the async call returns its future.
+strings and slices encode before the async call returns its future. The VM
+starts the helper when the future is polled. Dropping the future requests
+helper termination and discards a late result.
 
 ## Immutable `RuntimeBundle` archives
 

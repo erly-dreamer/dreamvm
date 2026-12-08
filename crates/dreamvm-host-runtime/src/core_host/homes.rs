@@ -4464,7 +4464,20 @@ struct EvalRunner {
 }
 
 #[cfg(feature = "beam-core")]
+fn eval_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+}
+
+#[cfg(feature = "beam-core")]
 impl EvalRunner {
+    fn new(inner: &Arc<CoreNodeInner>, pid: RawWord) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            pid,
+            finished: false,
+        }
+    }
+
     fn take_result(&mut self) -> Option<dreamvm_core_exec::CompletedActorRecord> {
         let done = self.inner.take_completed_record(self.pid);
         self.finished = done.is_some();
@@ -7761,13 +7774,17 @@ impl CoreNode {
         function: &str,
         args: &dreamvm_nif::imports::ImportArgPack,
         deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<DetachedTermSlab, EvalError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(EvalError::VmStopped);
         }
+        if eval_cancelled(cancel) {
+            return Err(EvalError::Timeout);
+        }
         let det_args =
             import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
-        self.eval_detached_args_until(module, function, &det_args, deadline)
+        self.eval_detached_args_until(module, function, &det_args, deadline, cancel)
     }
 
     /// Resolves `module:function/arity` before spawning an isolated eval runner,
@@ -7781,6 +7798,7 @@ impl CoreNode {
         function: &str,
         arity: usize,
         deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<bool, EvalError> {
         if matches!(self.inner.backend, CorePoolBackend::Native(_)) {
             return Err(EvalError::Unavailable);
@@ -7788,7 +7806,7 @@ impl CoreNode {
         if arity > 255 || self.inner.exported(module, function, arity) {
             return Ok(true);
         }
-        if Instant::now() >= deadline {
+        if eval_cancelled(cancel) || Instant::now() >= deadline {
             return Err(EvalError::Timeout);
         }
         let Some(check_args) = self.inner.ensure_exported_args(module, function, arity) else {
@@ -7800,24 +7818,11 @@ impl CoreNode {
         else {
             return Err(EvalError::VmStopped);
         };
-        loop {
-            if let Some(done) = self.inner.take_completed_record(loader_pid) {
-                return Ok(done
-                    .normal_return
-                    .as_ref()
-                    .is_some_and(|w| w.as_atom() == Some(ATOM_TRUE)));
-            }
-            if self.inner.stopped.load(Ordering::Acquire) {
-                self.reap_killed_eval_runner(loader_pid);
-                return Err(EvalError::VmStopped);
-            }
-            if Instant::now() >= deadline {
-                let _ = self.exit_raw(loader_pid, "kill");
-                self.reap_killed_eval_runner(loader_pid);
-                return Err(EvalError::Timeout);
-            }
-            std::thread::sleep(Duration::from_micros(250));
-        }
+        let done = self.wait_eval_runner(loader_pid, deadline, cancel)?;
+        Ok(done
+            .normal_return
+            .as_ref()
+            .is_some_and(|w| w.as_atom() == Some(ATOM_TRUE)))
     }
 
     #[cfg(feature = "beam-core")]
@@ -7827,39 +7832,54 @@ impl CoreNode {
         function: &str,
         det_args: &[DetachedTerm],
         deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<DetachedTermSlab, EvalError> {
         // Answer a stopped VM before the backend check: a stopped native VM
         // reports `VmStopped` like every other eval entry, not `Unavailable`.
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(EvalError::VmStopped);
         }
-        if !self.ensure_eval_target_loaded(module, function, det_args.len(), deadline)? {
+        if !self.ensure_eval_target_loaded(module, function, det_args.len(), deadline, cancel)? {
             return Err(self.inner.eval_undef(module, function, det_args.len()));
         }
-        if Instant::now() >= deadline {
+        if eval_cancelled(cancel) || Instant::now() >= deadline {
             return Err(EvalError::Timeout);
         }
         let Some(runner_pid) = self.inner.spawn_beam_mfa(module, function, det_args) else {
             return Err(EvalError::VmStopped);
         };
 
+        let done = self.wait_eval_runner(runner_pid, deadline, cancel)?;
+        if let Some(ret_det) = done.normal_return {
+            return detached_term_to_slab(&ret_det).map_err(EvalError::from);
+        }
+        if CoreNodeInner::is_spawn_refused_undef(&done) {
+            return Err(self.inner.eval_undef(module, function, det_args.len()));
+        }
+        Err(self.inner.raise_completed(done))
+    }
+
+    #[cfg(feature = "beam-core")]
+    fn wait_eval_runner(
+        &self,
+        pid: RawWord,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<dreamvm_core_exec::CompletedActorRecord, EvalError> {
+        let mut runner = EvalRunner::new(&self.inner, pid);
         loop {
-            if let Some(done) = self.inner.take_completed_record(runner_pid) {
-                if let Some(ret_det) = done.normal_return {
-                    return detached_term_to_slab(&ret_det).map_err(EvalError::from);
-                }
-                if CoreNodeInner::is_spawn_refused_undef(&done) {
-                    return Err(self.inner.eval_undef(module, function, det_args.len()));
-                }
-                return Err(self.inner.raise_completed(done));
+            if eval_cancelled(cancel) {
+                // The worker's guard owns cleanup. The future's drop only sets the flag.
+                return Err(EvalError::Timeout);
+            }
+            if let Some(done) = runner.take_result() {
+                return Ok(done);
             }
             if self.inner.stopped.load(Ordering::Acquire) {
-                self.reap_killed_eval_runner(runner_pid);
                 return Err(EvalError::VmStopped);
             }
             if Instant::now() >= deadline {
-                let _ = self.exit_raw(runner_pid, "kill");
-                self.reap_killed_eval_runner(runner_pid);
+                self.reap_killed_eval_runner(runner);
                 return Err(EvalError::Timeout);
             }
             std::thread::sleep(Duration::from_micros(250));
@@ -7867,25 +7887,17 @@ impl CoreNode {
     }
 
     #[cfg(feature = "beam-core")]
-    /// Waits up to 50 ms for a killed eval runner actor to stop, then discards
-    /// its completion record so a late result is never published. Termination
-    /// is not confirmed: the bound can elapse or the VM can stop first, and the
-    /// record is discarded either way.
-    fn reap_killed_eval_runner(&self, runner_pid: RawWord) {
+    /// Kills the runner and releases its result watch. An explicit timeout or
+    /// budget error waits briefly for the kill to reach the scheduler.
+    fn reap_killed_eval_runner(&self, runner: EvalRunner) {
+        let runner_pid = runner.pid;
+        drop(runner);
         let reap_deadline = Instant::now() + Duration::from_millis(50);
         while self.inner.dir.is_alive(runner_pid)
             && !self.inner.stopped.load(Ordering::Acquire)
             && Instant::now() < reap_deadline
         {
             std::thread::sleep(Duration::from_micros(100));
-        }
-        if let CorePoolBackend::Beam(mtx) = &self.inner.backend {
-            let guard = mtx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pool) = guard.as_ref() {
-                pool.discard_completed_record(runner_pid);
-            }
         }
     }
 
@@ -7896,12 +7908,16 @@ impl CoreNode {
         function: &str,
         args: &dreamvm_nif::imports::ImportArgPack,
         budget: crate::sdk::EntryBudget,
+        cancel: Option<&AtomicBool>,
     ) -> Result<DetachedTermSlab, crate::sdk::BoundedEvalError> {
         use crate::sdk::BoundedEvalError;
         const IDLE_POLL: Duration = Duration::from_millis(1);
 
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(BoundedEvalError::Eval(EvalError::VmStopped));
+        }
+        if eval_cancelled(cancel) {
+            return Err(EvalError::Timeout.into());
         }
         let det_args =
             import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
@@ -7936,9 +7952,13 @@ impl CoreNode {
             |runner_pid: RawWord,
              phase_start_turns: u64|
              -> Result<dreamvm_core_exec::CompletedActorRecord, BoundedEvalError> {
+                let mut runner = EvalRunner::new(&self.inner, runner_pid);
                 let spawned_at = Instant::now();
                 loop {
-                    if let Some(done) = self.inner.take_completed_record(runner_pid) {
+                    if eval_cancelled(cancel) {
+                        return Err(EvalError::Timeout.into());
+                    }
+                    if let Some(done) = runner.take_result() {
                         acc_actor_reds = acc_actor_reds.saturating_add(done.total_reds);
                         let used = total_reds().saturating_sub(start_reds).max(acc_actor_reds);
                         if used > budget.max_reductions {
@@ -7947,13 +7967,11 @@ impl CoreNode {
                         return Ok(done);
                     }
                     if self.inner.stopped.load(Ordering::Acquire) {
-                        self.reap_killed_eval_runner(runner_pid);
                         return Err(BoundedEvalError::Eval(EvalError::VmStopped));
                     }
                     let used = total_reds().saturating_sub(start_reds).max(acc_actor_reds);
                     if used > budget.max_reductions {
-                        let _ = self.exit_raw(runner_pid, "kill");
-                        self.reap_killed_eval_runner(runner_pid);
+                        self.reap_killed_eval_runner(runner);
                         return Err(BoundedEvalError::ReductionLimit { used });
                     }
                     let started_running = total_turns() > phase_start_turns
@@ -7965,8 +7983,7 @@ impl CoreNode {
                     if started_running && !has_active_work() {
                         let step = idle_left.min(IDLE_POLL);
                         if step.is_zero() {
-                            let _ = self.exit_raw(runner_pid, "kill");
-                            self.reap_killed_eval_runner(runner_pid);
+                            self.reap_killed_eval_runner(runner);
                             return Err(BoundedEvalError::IdleLimit);
                         }
                         let t0 = Instant::now();
@@ -8010,6 +8027,9 @@ impl CoreNode {
             }
         }
 
+        if eval_cancelled(cancel) {
+            return Err(EvalError::Timeout.into());
+        }
         let target_turns = total_turns();
         let Some(runner_pid) = self.inner.spawn_beam_mfa(module, function, &det_args) else {
             return Err(BoundedEvalError::Eval(EvalError::VmStopped));
@@ -8046,7 +8066,7 @@ impl CoreNode {
         for a in args {
             det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
-        let reply = self.eval_detached_args_until(module, function, &det_args, deadline)?;
+        let reply = self.eval_detached_args_until(module, function, &det_args, deadline, None)?;
         let reply = slab_to_detached_term(&reply)?;
         self.inner.decode_reply(&reply)
     }

@@ -249,23 +249,25 @@ pub(crate) fn spawn_blocking_started<R: Send + 'static>(
     Ok(rx)
 }
 
-/// Non-Tokio twin of [`spawn_blocking_async`] that invokes `on_cancel` if the
-/// returned future is dropped before `f` publishes its result, letting the
-/// blocking worker wake and exit promptly.
-#[cfg(not(feature = "tokio"))]
+/// Runs `f` on the blocking worker pool and calls `on_cancel` if the waiting
+/// future is dropped. A worker that finishes later drops its result.
 pub(crate) async fn spawn_blocking_cancellable<R: Send + 'static>(
     on_cancel: impl FnOnce() + Send + 'static,
     f: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, SpawnBlockingError> {
     let (tx, rx) = channel_with_cancel(Some(Box::new(on_cancel)));
+    let work = move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        if let Ok(val) = res {
+            let _ = tx.send(val);
+        }
+    };
+    #[cfg(feature = "tokio")]
+    drop(tokio::task::spawn_blocking(work));
+    #[cfg(not(feature = "tokio"))]
     std::thread::Builder::new()
         .name("dream-blocking".to_owned())
-        .spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-            if let Ok(val) = res {
-                let _ = tx.send(val);
-            }
-        })
+        .spawn(work)
         .map_err(SpawnBlockingError::SpawnFailed)?;
     rx.await.map_err(|_| SpawnBlockingError::Panicked)
 }
@@ -278,6 +280,48 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn cancellation_releases_a_worker_result_that_arrives_after_drop() {
+        use std::time::Duration;
+
+        struct LateReply(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for LateReply {
+            fn drop(&mut self) {
+                let _ = self.0.take().expect("one reply").send(());
+            }
+        }
+
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (cancelled_tx, cancelled) = tokio::sync::oneshot::channel();
+        let (released_tx, released) = std::sync::mpsc::channel();
+        let (disposed_tx, disposed) = tokio::sync::oneshot::channel();
+        let timeout = Duration::from_secs(3);
+        let mut future = Box::pin(super::spawn_blocking_cancellable(
+            move || {
+                let _ = cancelled_tx.send(());
+            },
+            move || {
+                entered_tx.send(()).expect("worker started");
+                released
+                    .recv_timeout(timeout)
+                    .expect("driver released the worker after dropping the future");
+                LateReply(Some(disposed_tx))
+            },
+        ));
+        tokio::select! {
+            result = tokio::time::timeout(timeout, entered) => result.unwrap().unwrap(),
+            _ = &mut future => panic!("work waits to be released"),
+        }
+        drop(future);
+        cancelled.await.expect("drop called the cancellation hook");
+        released_tx.send(()).expect("worker still waiting");
+        tokio::time::timeout(timeout, disposed)
+            .await
+            .unwrap()
+            .expect("late reply disposed");
+    }
 
     struct CountingWaker(AtomicUsize);
 

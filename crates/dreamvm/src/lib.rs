@@ -1053,6 +1053,7 @@ pub mod imports {
     //! Plain `#[import]` generates an async wrapper with the declared name plus
     //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
+    //! Dropping the async wrapper cancels its helper and discards a late reply.
     //! `#[import(process)]` instead takes a process context and runs in that
     //! original process, without a timeout argument. Its `_prepare` sibling
     //! returns an owned [`ProcessImport<T>`]. Native-only runtimes return

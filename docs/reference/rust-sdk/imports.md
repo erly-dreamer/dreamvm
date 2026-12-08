@@ -133,6 +133,12 @@ missing. Dynamic heterogeneous calls pass a tuple directly to
   runs the function as the calling Rust process, sharing its pid, mailbox,
   links, and process dictionary without a separate helper timeout.
 
+Dropping an async isolated call after polling it requests termination of its
+helper, including a helper waiting for module autoload. Any late reply is
+discarded. An unpolled call starts no process. A prepared process import must
+resume in the VM that packed it. A different VM reports `ImportError::ForeignVm`
+to the continuation.
+
 ### Isolated calls with `Node::eval`
 
 `Node::eval` runs the MFA in a fresh process with its own mailbox, reductions,

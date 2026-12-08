@@ -10,6 +10,8 @@ mod distribution_seams;
 mod dreamvm_native_get_state;
 #[cfg(feature = "fiber")]
 mod embed_runtime_compile;
+#[cfg(feature = "tokio")]
+mod eval_cancellation;
 mod eval_errors;
 mod global_beam_names;
 mod host_init;

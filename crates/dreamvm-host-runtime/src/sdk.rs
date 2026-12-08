@@ -11683,13 +11683,16 @@ impl Node {
     {
         let deadline = dreamvm_core_actor::instant_after(timeout);
         let packed = self.prepare_eval(module, function, &args)?;
-        crate::blocking::run(|| self.eval_packed(module, function, &packed, deadline))
+        crate::blocking::run(|| self.eval_packed(module, function, &packed, deadline, None))
     }
 
     /// Evaluates `module:function(args)` on a separate BEAM process with `timeout`.
     ///
     /// Arguments encode before this method returns its future. Tuples, including
     /// tuples containing borrowed strings, and borrowed slices are accepted.
+    /// Evaluation starts when polled. Dropping the future requests termination
+    /// of its helper process, including during module autoload, and discards
+    /// any late result.
     ///
     /// # Errors
     /// Returns [`EvalError`] on undef, exception, timeout, or codec failure.
@@ -11722,11 +11725,11 @@ impl Node {
         Resp: for<'a> BeamDecode<'a>,
     {
         let packed = self.prepare_eval(module, function, &args)?;
-        crate::blocking::run(|| self.eval_bounded_packed(module, function, &packed, budget))
+        crate::blocking::run(|| self.eval_bounded_packed(module, function, &packed, budget, None))
     }
 
     /// Async twin of [`Self::eval_bounded_blocking`]. Borrowed arguments encode
-    /// before the future is returned.
+    /// before the future is returned. Dropping the future cancels the helper.
     ///
     /// # Errors
     /// Returns [`BoundedEvalError`] on evaluation error, reduction limit, or idle limit.
@@ -11745,8 +11748,8 @@ impl Node {
         let node = self.clone();
         async move {
             let packed = prep?;
-            crate::oneshot::spawn_blocking_async(move || {
-                node.eval_bounded_packed(&module, &function, &packed, budget)
+            run_eval_worker(move |cancel| {
+                node.eval_bounded_packed(&module, &function, &packed, budget, Some(cancel))
             })
             .await
             .map_err(|err| EvalError::WorkerUnavailable(err.to_string()))?
@@ -11811,8 +11814,8 @@ impl Node {
         let node = self.clone();
         async move {
             let packed = prep?;
-            crate::oneshot::spawn_blocking_async(move || {
-                node.eval_packed(&module, &function, &packed, deadline)
+            run_eval_worker(move |cancel| {
+                node.eval_packed(&module, &function, &packed, deadline, Some(cancel))
             })
             .await
             .map_err(|err| EvalError::WorkerUnavailable(err.to_string()))?
@@ -11870,20 +11873,21 @@ impl Node {
         function: &str,
         packed: &ImportArgPack,
         deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Resp, EvalError>
     where
         Resp: for<'a> BeamDecode<'a>,
     {
         #[cfg(not(feature = "beam-core"))]
         {
-            let _ = (module, function, packed, deadline);
+            let _ = (module, function, packed, deadline, cancel);
             Err(EvalError::Unavailable)
         }
         #[cfg(feature = "beam-core")]
         {
             let slab = self
                 .core
-                .eval_packed_until(module, function, packed, deadline)?;
+                .eval_packed_until(module, function, packed, deadline, cancel)?;
             self.decode_eval_slab(slab)
         }
     }
@@ -11894,20 +11898,21 @@ impl Node {
         function: &str,
         packed: &ImportArgPack,
         budget: EntryBudget,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Resp, BoundedEvalError>
     where
         Resp: for<'a> BeamDecode<'a>,
     {
         #[cfg(not(feature = "beam-core"))]
         {
-            let _ = (module, function, packed, budget);
+            let _ = (module, function, packed, budget, cancel);
             Err(EvalError::Unavailable.into())
         }
         #[cfg(feature = "beam-core")]
         {
             let slab = self
                 .core
-                .eval_bounded_packed(module, function, packed, budget)?;
+                .eval_bounded_packed(module, function, packed, budget, cancel)?;
             Ok(self.decode_eval_slab(slab)?)
         }
     }
@@ -11965,6 +11970,18 @@ impl Node {
 // `#[beam_module]` Import Host Implementations (`Node`, `AsyncCtx`, `ThreadCtx`)
 // ============================================================================
 
+async fn run_eval_worker<R: Send + 'static>(
+    work: impl FnOnce(&AtomicBool) -> R + Send + 'static,
+) -> Result<R, crate::oneshot::SpawnBlockingError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let on_cancel = Arc::clone(&cancelled);
+    crate::oneshot::spawn_blocking_cancellable(
+        move || on_cancel.store(true, Ordering::Release),
+        move || work(&cancelled),
+    )
+    .await
+}
+
 fn check_eval_arity(
     module: &str,
     function: &str,
@@ -12017,29 +12034,26 @@ impl Node {
         registration: &'static BeamModuleImportDeclaration,
         args: &ImportArgPack,
         deadline: Instant,
+        cancel: Option<&AtomicBool>,
     ) -> Result<ImportReply, ImportError> {
         #[cfg(not(feature = "beam-core"))]
         {
-            let _ = (registration, args, deadline);
+            let _ = (registration, args, deadline, cancel);
             Err(ImportError::Unavailable)
         }
         #[cfg(feature = "beam-core")]
         {
-            crate::blocking::run(|| {
-                let n = &self.core.inner;
-                let slab = self
-                    .core
-                    .eval_packed_until(registration.module, registration.function, args, deadline)
-                    .map_err(|err| map_eval_to_import_error(err, registration))?;
-                Ok(ImportReply {
-                    slab,
-                    atoms: Arc::clone(&n.atoms),
-                    resources: Some(Arc::clone(&n.resources)),
-                    nodes: Some(Arc::clone(&n.nodes)),
-                    local_node: n.node_atom.clone(),
-                    creation: n.creation(),
-                })
-            })
+            let slab = self
+                .core
+                .eval_packed_until(
+                    registration.module,
+                    registration.function,
+                    args,
+                    deadline,
+                    cancel,
+                )
+                .map_err(|err| map_eval_to_import_error(err, registration))?;
+            Ok(self.import_reply(slab))
         }
     }
 }
@@ -12051,11 +12065,8 @@ impl BlockingImportHost for Node {
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
-        self.invoke_import_until(
-            registration,
-            &args,
-            dreamvm_core_actor::instant_after(timeout),
-        )
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        crate::blocking::run(|| self.invoke_import_until(registration, &args, deadline, None))
     }
 }
 
@@ -12069,8 +12080,8 @@ impl AsyncImportHost for Node {
         let deadline = dreamvm_core_actor::instant_after(timeout);
         let node = self.clone();
         async move {
-            crate::oneshot::spawn_blocking_async(move || {
-                node.invoke_import_until(registration, &args, deadline)
+            run_eval_worker(move |cancel| {
+                node.invoke_import_until(registration, &args, deadline, Some(cancel))
             })
             .await
             .map_err(|err| ImportError::WorkerUnavailable(err.to_string()))?

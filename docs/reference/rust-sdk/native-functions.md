@@ -189,6 +189,12 @@ with tuples of up to 16 elements and slices, arrays, or vectors of up to 255.
 | `extension::<T>(&self) -> Option<Arc<T>>` | Returns the VM's `T`, see [Use a value the VM holds](#use-a-value-the-vm-holds). `try_extension` also says why extensions are out of reach |
 | `resource_owner(&self) -> &ResourceOwner` | Borrows the calling `Pid`'s `ResourceOwner` for `Resource::new_owned`; `on_owner_down` hooks fire when the calling `Pid` terminates (or on forced VM teardown), never when the reentrant BIF returns |
 
+Same-PID apply runs through completion or exception on the caller's PID. It
+shares the caller's mailbox, process dictionary, links, and monitors. Use
+`ctx.call(dest, req, timeout)` for bounded cross-process RPC inside a reentrant
+BIF. Rust code that holds a `Node` can use
+`node.eval(module, function, args, timeout)` to run a separate BEAM process.
+
 Decode a closure supplied by ordinary BEAM code as `OwnedTerm` and invoke it with
 `cx.call_fun(&term, args)` inside a reentrant BIF. `Fun<Args, Out>` decodes
 callbacks created by DREAM's native capture API and checks the arity when
