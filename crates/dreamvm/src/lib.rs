@@ -313,9 +313,6 @@ macro_rules! mfa {
     }};
 }
 
-/// Durable, location-transparent virtual actors ("grains").
-///
-/// Stability: experimental; may change before 1.0.
 #[cfg(feature = "grains")]
 #[cfg_attr(docsrs, doc(cfg(feature = "grains")))]
 pub mod grain;
@@ -616,10 +613,6 @@ pub mod embed {
     };
 }
 
-/// Run untrusted or multi-tenant BEAM workloads inside capability-gated isolates and synchronous script sandboxes.
-///
-/// **Stability: experimental.** Capability policies, quota fields, and bridge types may
-/// change before 1.0.
 #[cfg(feature = "beam-core")]
 #[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
 pub mod sandbox;
