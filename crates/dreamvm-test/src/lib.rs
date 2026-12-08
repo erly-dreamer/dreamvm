@@ -354,6 +354,15 @@ pub enum TestVmError {
     #[error("oracle parse error: {0}")]
     OracleParse(#[from] OracleParseError),
 
+    /// An oracle entry has contradictory expectations.
+    #[error("oracle entry {entry:?}: {reason}")]
+    OracleContradiction {
+        /// The offending entry name.
+        entry: String,
+        /// What is contradictory.
+        reason: String,
+    },
+
     /// An oracle file contained no `[[entries]]` to replay.
     #[error("oracle file {path} contains no [[entries]] to replay")]
     OracleEmpty {
@@ -1670,6 +1679,12 @@ pub fn replay(
         HarnessError::OracleParse(source) => TestVmError::OracleParse(source),
         HarnessError::VmError(_) => {
             unreachable!("load_oracle only reads and decodes an oracle file")
+        }
+        HarnessError::ContradictoryExpectation { entry, reason } => {
+            TestVmError::OracleContradiction {
+                entry,
+                reason: reason.to_owned(),
+            }
         }
     })?;
 

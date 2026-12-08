@@ -136,6 +136,16 @@ pub enum HarnessError {
     /// TOML parse error in an oracle file.
     #[error("oracle parse error: {0}")]
     OracleParse(#[from] OracleParseError),
+
+    /// An oracle entry has contradictory expectations (e.g. both
+    /// `expected_value` and `expected_exception`).
+    #[error("oracle entry {entry:?}: {reason}")]
+    ContradictoryExpectation {
+        /// The entry name.
+        entry: String,
+        /// What is contradictory.
+        reason: &'static str,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +338,7 @@ impl<'a> CallBuilder<'a> {
 /// Oracle files are TOML; the top-level table has a `[provenance]` block
 /// and an `[[entries]]` array.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleFile {
     /// Provenance metadata written by the generating xtask command.
     pub provenance: OracleProvenance,
@@ -340,6 +351,7 @@ pub struct OracleFile {
 /// Written by `cargo xtask gen-<crate>-oracle`; read for diagnostic output
 /// on assertion failure.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleProvenance {
     /// The OTP version used when generating the oracle (e.g. `"28.3"`).
     pub otp_version: String,
@@ -350,7 +362,11 @@ pub struct OracleProvenance {
 }
 
 /// One entry in an oracle file: a named test case with expected outcome.
+///
+/// Unknown fields are rejected so a misspelled key (e.g. `expected_reson`)
+/// is caught at parse time rather than silently ignored.
 #[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleEntry {
     /// Human-readable test name / identifier.
     pub name: String,
@@ -376,14 +392,51 @@ pub struct OracleEntry {
 
 /// Load an oracle TOML file from `path` and return the parsed [`OracleFile`].
 ///
+/// Validates that no entry carries contradictory expectations (e.g.
+/// `expected_value` alongside `expected_exception`).
+///
 /// # Errors
 ///
 /// - [`HarnessError::OracleIo`]: filesystem read failure.
 /// - [`HarnessError::OracleParse`]: TOML parse failure.
+/// - [`HarnessError::ContradictoryExpectation`]: an entry has both
+///   `expected_value` and `expected_exception` set.
 pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
     let text = std::fs::read_to_string(path)?;
     let oracle: OracleFile = toml::from_str(&text)?;
+    validate_oracle_entries(&oracle.entries)?;
     Ok(oracle)
+}
+
+/// Validate that oracle entries do not carry contradictory expectations.
+///
+/// # Errors
+///
+/// Returns [`HarnessError::ContradictoryExpectation`] when an entry has both
+/// `expected_value` and `expected_exception`, or `expected_reason` without
+/// `expected_exception`.
+pub fn validate_oracle_entries(entries: &[OracleEntry]) -> Result<(), HarnessError> {
+    for entry in entries {
+        if entry.expected_value.is_some() && entry.expected_exception.is_some() {
+            return Err(HarnessError::ContradictoryExpectation {
+                entry: entry.name.clone(),
+                reason: "expected_value and expected_exception are mutually exclusive",
+            });
+        }
+        if entry.expected_value.is_some() && entry.expected_reason.is_some() {
+            return Err(HarnessError::ContradictoryExpectation {
+                entry: entry.name.clone(),
+                reason: "expected_reason is only meaningful alongside expected_exception, not expected_value",
+            });
+        }
+        if entry.expected_reason.is_some() && entry.expected_exception.is_none() {
+            return Err(HarnessError::ContradictoryExpectation {
+                entry: entry.name.clone(),
+                reason: "expected_reason requires expected_exception",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Assert that `call_result` matches the given [`OracleEntry`].
@@ -1550,6 +1603,69 @@ mod tests {
                 }),
             },
             &entry,
+        );
+    }
+
+    #[test]
+    fn misspelled_oracle_field_is_rejected() {
+        let toml = r#"
+[provenance]
+otp_version = "29.1.2"
+generated_at = "2026-01-01T00:00:00Z"
+xtask_command = "test"
+
+[[entries]]
+name = "bad_field"
+args = []
+expected_reson = "badarg"
+"#;
+        let err = toml::from_str::<OracleFile>(toml);
+        assert!(
+            err.is_err(),
+            "misspelled field must be rejected by deny_unknown_fields"
+        );
+    }
+
+    #[test]
+    fn contradictory_value_and_exception_is_rejected() {
+        let toml = r#"
+[provenance]
+otp_version = "29.1.2"
+generated_at = "2026-01-01T00:00:00Z"
+xtask_command = "test"
+
+[[entries]]
+name = "contradictory"
+args = []
+expected_value = "ok"
+expected_exception = "error"
+"#;
+        let oracle: OracleFile = toml::from_str(toml).expect("valid TOML");
+        let err = validate_oracle_entries(&oracle.entries);
+        assert!(
+            err.is_err(),
+            "contradictory expected_value + expected_exception must be rejected"
+        );
+    }
+
+    #[test]
+    fn expected_reason_without_exception_is_rejected() {
+        let toml = r#"
+[provenance]
+otp_version = "29.1.2"
+generated_at = "2026-01-01T00:00:00Z"
+xtask_command = "test"
+
+[[entries]]
+name = "orphan_reason"
+args = []
+expected_reason = "badarg"
+"#;
+        let oracle: OracleFile = toml::from_str(toml).expect("valid TOML");
+        let err = validate_oracle_entries(&oracle.entries);
+        assert!(
+            err.is_err(),
+            "expected_reason without expected_exception must be rejected"
         );
     }
 }

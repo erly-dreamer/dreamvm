@@ -37,12 +37,55 @@ pub struct Mfa {
 
 impl Mfa {
     /// Construct an [`Mfa`] from its three components.
-    pub fn new(module: Atom, function: Atom, arity: u32) -> Self {
+    ///
+    /// This is `const fn`, so an `Mfa` built from
+    /// [`Atom::from_static`] values can be a `const` or `static`:
+    ///
+    /// ```
+    /// use erly_symbols::{Atom, Mfa};
+    ///
+    /// const LISTS_REVERSE_1: Mfa = Mfa::new(
+    ///     Atom::from_static("lists"),
+    ///     Atom::from_static("reverse"),
+    ///     1,
+    /// );
+    /// assert_eq!(LISTS_REVERSE_1.to_string(), "lists:reverse/1");
+    /// ```
+    pub const fn new(module: Atom, function: Atom, arity: u32) -> Self {
         Self {
             module,
             function,
             arity,
         }
+    }
+
+    /// Construct an [`Mfa`] from runtime strings, validating each component.
+    ///
+    /// Returns [`MfaParseError::InvalidAtom`] when either name exceeds OTP's
+    /// 255-character cap or is not valid UTF-8, and
+    /// [`MfaParseError::InvalidArity`] when `arity` exceeds 255.
+    ///
+    /// ```
+    /// use erly_symbols::Mfa;
+    ///
+    /// let mfa = Mfa::try_new("lists", "reverse", 1).unwrap();
+    /// assert_eq!(mfa.to_string(), "lists:reverse/1");
+    ///
+    /// assert!(Mfa::try_new("lists", "reverse", 256).is_err());
+    /// ```
+    pub fn try_new(module: &str, function: &str, arity: u32) -> Result<Self, MfaParseError> {
+        if arity > 255 {
+            return Err(MfaParseError::InvalidArity(
+                "256".parse::<u8>().unwrap_err(),
+            ));
+        }
+        let module: Atom = module.parse().map_err(MfaParseError::InvalidAtom)?;
+        let function: Atom = function.parse().map_err(MfaParseError::InvalidAtom)?;
+        Ok(Self {
+            module,
+            function,
+            arity,
+        })
     }
 }
 

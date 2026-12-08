@@ -167,16 +167,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (355 items, 16 modules)
+## The Rust SDK surface: `dreamvm` (354 items, 16 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm::prelude::*` names 51 common-path items.
+`use dreamvm::prelude::*` names 58 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (51 items)
+### Curated prelude (58 items)
 
 - `AsyncCall`
 - `AsyncCtx`
@@ -189,25 +189,31 @@ The named modules below remain the complete facade.
 - `Child`
 - `Decode`
 - `DecodeError`
-- `DecodeFailure`
 - `Delivery`
 - `DownObject`
 - `Encode`
 - `EncodeError`
+- `EvalError`
 - `Fun`
 - `HandleCall`
 - `Inspect`
 - `NoMessage`
 - `Node`
+- `NodeDest`
 - `NodeName`
 - `OwnedTerm`
 - `Pid`
 - `ProcessDest`
+- `ProcessEffectError`
 - `ProcessExit`
 - `ProcessHandle`
+- `ProcessMonitor`
 - `ProcessSpec`
+- `RecvTimeout`
+- `ReplyTo`
 - `Request`
 - `RestartType`
+- `SendError`
 - `SerializedServiceContext`
 - `ServiceContext`
 - `ServiceInitContext`
@@ -220,6 +226,7 @@ The named modules below remain the complete facade.
 - `SupervisorSpec`
 - `SupervisorStrategy`
 - `ThreadCtx`
+- `TryRecvError`
 - `TypedAction`
 - `TypedCallReply`
 - `TypedGenServer`
@@ -296,7 +303,7 @@ The named modules below remain the complete facade.
 | `decode_grain_bytes` | `dreamvm-host-runtime` |
 | `encode_grain_bytes` | `dreamvm-host-runtime` |
 
-### `dreamvm::codec` (tier `candidate`, 12 items)
+### `dreamvm::codec` (tier `candidate`, 11 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -304,7 +311,6 @@ The named modules below remain the complete facade.
 | `BigInt` | `dreamvm-nif` |
 | `ByteList` | `dreamvm-nif` |
 | `Bytes` | `dreamvm-nif` |
-| `ConvError` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
 | `DecodeError` | `dreamvm-nif` |
 | `DecodeFailure` | `dreamvm-nif` |

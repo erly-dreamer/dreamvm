@@ -524,7 +524,7 @@ node.extension::<Requests>()
     .0
     .fetch_add(1, Ordering::Relaxed);
 
-vm.stop_blocking();
+assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 assert!(node.extension::<Requests>().is_none());
 assert_eq!(node.insert_extension(1_u8), Err(ExtensionError::VmStopped));
 # Ok::<(), Box<dyn std::error::Error>>(())

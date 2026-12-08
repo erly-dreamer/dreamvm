@@ -12,7 +12,7 @@ use sdk::bif::BifEnvDecode;
 use sdk::bif::register_nif_interception;
 use sdk::bif::{BifCtx, BifEnv, BifErr, BifRet, BifVal, bif};
 use sdk::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder, encode_to_bif_ctx};
-use sdk::codec::{BeamException, ConvError, DecodeError, EncodeError};
+use sdk::codec::{BeamException, DecodeError, EncodeError};
 use sdk::dev::{ResourceReloadAction, ServiceReloadAction, take_or_bind_listener};
 use sdk::distribution::{
     DistNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError,
@@ -1045,7 +1045,6 @@ pub fn assert_public_error_contracts() {
     assert_error::<ChildCommandInstallError>();
     assert_error::<ChildCommandPolicyError>();
     assert_error::<CompileError>();
-    assert_error::<ConvError>();
     assert_error::<EvalError>();
     assert_error::<EpmdStartError>();
     assert_error::<FiberApplyError>();

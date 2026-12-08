@@ -171,6 +171,7 @@
 //!
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(not(any(feature = "actors", feature = "beam-core", feature = "dev-reload")))]
 compile_error!("enable at least one profile feature such as `actors`, `beam-core`, or `full`");
@@ -290,14 +291,17 @@ macro_rules! register_service {
 }
 
 /// Construct a compile-time-bounded [`Mfa`](crate::process::Mfa) (`mfa!("Elixir.Enum", "join", 2)`).
+///
+/// Both module and function must be string literals. Use
+/// [`Mfa::try_new`](crate::process::Mfa::try_new) for runtime strings.
 #[macro_export]
 macro_rules! mfa {
     ($module:expr, $function:expr, $arity:expr $(,)?) => {{
         let __arity: u32 = $arity;
         ::core::assert!(__arity <= 255, "BEAM MFA arity must be in 0..=255");
         $crate::__private::symbols::Mfa::new(
-            $crate::__private::symbols::Atom::known($module),
-            $crate::__private::symbols::Atom::known($function),
+            $crate::__private::symbols::Atom::from_static($module),
+            $crate::__private::symbols::Atom::from_static($function),
             __arity,
         )
     }};
@@ -307,21 +311,23 @@ macro_rules! mfa {
 ///
 /// Stability: experimental; may change before 1.0.
 #[cfg(feature = "grains")]
+#[cfg_attr(docsrs, doc(cfg(feature = "grains")))]
 pub mod grain;
 
 mod fixed_atom {
     /// Construct an atom whose name is fixed in the program.
     ///
     /// The static lifetime keeps runtime-selected names on the VM-scoped
-    /// [`Node::intern_atom`](crate::process::Node::intern_atom) path. As with
-    /// [`Atom::known`](erly_symbols::Atom::known), a name longer than OTP's
-    /// 255-character limit is a programmer error.
+    /// [`Node::intern_atom`](crate::process::Node::intern_atom) path.
+    /// Because this is `const fn`, the 255-character check runs at compile
+    /// time when used in a `const` or `static` context. Runtime calls
+    /// still validate length.
     ///
     /// # Panics
     ///
     /// Panics when `name` contains more than 255 Unicode characters.
-    pub fn atom(name: &'static str) -> erly_symbols::Atom {
-        erly_symbols::Atom::known(name)
+    pub const fn atom(name: &'static str) -> erly_symbols::Atom {
+        erly_symbols::Atom::from_static(name)
     }
 }
 
@@ -363,9 +369,7 @@ pub mod codec {
         BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
         CoreEncodeError as EncodeError, DecodeFailure,
     };
-    pub use dreamvm_nif::{
-        BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
-    };
+    pub use dreamvm_nif::{BeamException, BigInt, ByteList, Bytes, ExceptionClass, OwnedTerm};
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
 
     pub mod raw {
@@ -408,6 +412,7 @@ pub mod messaging {
 }
 
 #[cfg(feature = "beam-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
 pub mod bif {
     //! Define Rust functions that BEAM code calls as native functions.
     //!
@@ -627,7 +632,7 @@ pub mod embed {
     //! let vm = Vm::start_blocking(VmConfig::new().with_extension(Arc::new(Greeting("hi"))))?;
     //! let greeting = vm.node().extension::<Greeting>().expect("set above");
     //! assert_eq!(greeting.0, "hi");
-    //! vm.stop_blocking();
+    //! assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     //! # Ok::<(), Box<dyn std::error::Error>>(())
     //! ```
     pub use dreamvm_core_bif::ExtensionError;
@@ -662,9 +667,11 @@ pub mod embed {
 /// **Stability: experimental.** Capability policies, quota fields, and bridge types may
 /// change before 1.0.
 #[cfg(feature = "beam-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "beam-core")))]
 pub mod sandbox;
 
 #[cfg(all(feature = "toolchain", unix))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "toolchain", unix))))]
 pub mod toolchain {
     //! Run the embedded Erlang and Elixir toolchain from an application executable.
     //!
@@ -711,6 +718,7 @@ pub mod toolchain {
 }
 
 #[cfg(feature = "cluster")]
+#[cfg_attr(docsrs, doc(cfg(feature = "cluster")))]
 pub mod distribution {
     //! Run a VM as a distributed Erlang node.
     //!
@@ -1230,18 +1238,17 @@ mod doc_pages {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{
-        Bytes, Decode, DecodeError, DecodeFailure, Encode, EncodeError, OwnedTerm,
-    };
+    pub use crate::codec::{Bytes, Decode, DecodeError, Encode, EncodeError, OwnedTerm};
     pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::introspection::Inspect;
-    pub use crate::messaging::{Delivery, DownObject, Request};
+    pub use crate::messaging::{Delivery, DownObject, ReplyTo, Request};
     pub use crate::process::{
         AsyncCall, AsyncCtx, AsyncHandleCall, Atom, CallError, CallbackError, CallbackResult,
-        Child, Fun, HandleCall, NoMessage, Node, NodeName, Pid, ProcessDest, ProcessExit,
-        ProcessHandle, ProcessSpec, RestartType, SerializedServiceContext, ServiceContext,
-        ServiceInitContext, ServiceSpec, Shutdown, SpawnError, SupervisorHandle, SupervisorSpec,
-        SupervisorStrategy, ThreadCtx, TypedAction, TypedCallReply, TypedGenServer, async_calls,
-        atom, calls, mfa,
+        Child, EvalError, Fun, HandleCall, NoMessage, Node, NodeDest, NodeName, Pid, ProcessDest,
+        ProcessEffectError, ProcessExit, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
+        RestartType, SendError, SerializedServiceContext, ServiceContext, ServiceInitContext,
+        ServiceSpec, Shutdown, SpawnError, SupervisorHandle, SupervisorSpec, SupervisorStrategy,
+        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedGenServer, async_calls, atom,
+        calls, mfa,
     };
 }

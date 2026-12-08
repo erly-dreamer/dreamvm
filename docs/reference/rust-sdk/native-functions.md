@@ -456,7 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schema = node.pin_atom_map_schema(&[atom("x"), atom("y")])?;
     node.insert_extension(Point(schema))?;
     // BEAM code can now call `points:origin()`.
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```
