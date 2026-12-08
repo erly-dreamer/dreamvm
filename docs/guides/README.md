@@ -80,8 +80,11 @@ For a quick tour of every capability with runnable excerpts, start at the
 
 ## Combine Rust, Elixir, Erlang, and Gleam
 
-Follow [the polyglot chapters](polyglot/README.md) to export a Rust function,
-invoke a callback on the same PID, or call compiled BEAM code from Rust.
+Follow [the polyglot chapters](polyglot/README.md) to export Rust functions,
+invoke callbacks on the same PID, call compiled BEAM code from Rust, supervise
+Rust workers from Elixir, Erlang, or Gleam, reload mixed projects and check
+boundaries with `dreamvm dev` and `dreamvm check`, or migrate existing Rustler
+NIFs.
 
 - [Elixir with Rust](elixir-with-rust.md): supervise Rust services with
   `DreamVM.Native.spawn_link/2,3`, build Elixir grains, and mount Rust
