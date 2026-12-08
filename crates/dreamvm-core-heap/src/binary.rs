@@ -1552,6 +1552,220 @@ pub(crate) fn copy_packed_byte_range(
     Some(out)
 }
 
+/// Error from a binary-key map lookup.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MapLookupErr {
+    NotAMap,
+    Corrupt,
+}
+
+/// Checked comparison of a `RawWord` against a byte slice `target`.
+///
+/// Returns `Ok(true)` when `raw` is a readable binary whose bytes equal `target`,
+/// `Ok(false)` for non-binary terms (including atoms, integers, tuples, match contexts,
+/// non-byte bitstrings) and for binaries of a different length, and `Err(Corrupt)` only
+/// for a binary header whose backing is unreadable or truncated.
+pub fn binary_eq_bytes(
+    read: &TurnRead<'_, '_>,
+    raw: RawWord,
+    target: &[u8],
+) -> Result<bool, MapLookupErr> {
+    let Some(tail) = read.object_slice(raw, TAG_BOXED) else {
+        if raw.tag() == TAG_BOXED || raw.as_overflow_ref().is_some_and(|(t, _)| t == TAG_BOXED) {
+            return Err(MapLookupErr::Corrupt);
+        }
+        return Ok(false);
+    };
+    let Some(&hdr_w) = tail.first() else {
+        return Err(MapLookupErr::Corrupt);
+    };
+    let hdr = hdr_w.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            if byte_len != target.len() {
+                return Ok(false);
+            }
+            if byte_len == 0 {
+                return Ok(true);
+            }
+            let data_words = byte_len.div_ceil(8);
+            let Some(words) = tail.get(1..1 + data_words) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            Ok(heap_bin_words_eq_bytes(words, byte_len, target))
+        }
+        HDR_REFC_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            if byte_len != target.len() {
+                return Ok(false);
+            }
+            let bin_id = tail
+                .get(1)
+                .and_then(|w| u32::try_from(w.0).ok())
+                .ok_or(MapLookupErr::Corrupt)?;
+            let Some(slice) = read.bins().get_slice(bin_id, byte_len) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            Ok(slice == target)
+        }
+        HDR_SUB_BIN => {
+            let Some(sub) = tail.get(..4) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            if bit_len_rem != 0 {
+                return Ok(false);
+            }
+            let byte_len = sub[3].0 as usize;
+            if byte_len != target.len() {
+                return Ok(false);
+            }
+            let root_raw = sub[1];
+            let byte_off = sub[2].0 as usize;
+            let Some(root_tail) = read.object_slice(root_raw, TAG_BOXED) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            if bit_off_rem == 0 {
+                binary_eq_bytes_aligned_root(root_tail, read.bins(), byte_off, target)
+            } else {
+                binary_eq_bytes_shifted_root(root_tail, read.bins(), byte_off, bit_off_rem, target)
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+fn heap_bin_words_eq_bytes(words: &[RawWord], byte_len: usize, target: &[u8]) -> bool {
+    debug_assert_eq!(byte_len, target.len());
+    let (chunks, rem) = target.as_chunks::<8>();
+    for (word, chunk) in words.iter().zip(chunks.iter()) {
+        if word.0.to_le_bytes() != *chunk {
+            return false;
+        }
+    }
+    if !rem.is_empty() {
+        let Some(last_word) = words.get(chunks.len()) else {
+            return false;
+        };
+        let le = last_word.0.to_le_bytes();
+        if le[..rem.len()] != *rem {
+            return false;
+        }
+    }
+    true
+}
+
+fn binary_eq_bytes_aligned_root(
+    root_tail: &[RawWord],
+    bins: &OffHeapBinTable,
+    byte_off: usize,
+    target: &[u8],
+) -> Result<bool, MapLookupErr> {
+    let Some(&hdr_w) = root_tail.first() else {
+        return Err(MapLookupErr::Corrupt);
+    };
+    let hdr = hdr_w.0;
+    let root_len = RawWord::header_payload(hdr);
+    let end = byte_off
+        .checked_add(target.len())
+        .ok_or(MapLookupErr::Corrupt)?;
+    if end > root_len {
+        return Err(MapLookupErr::Corrupt);
+    }
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let data_words = root_len.div_ceil(8);
+            let Some(words) = root_tail.get(1..1 + data_words) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            let first_word = byte_off / 8;
+            let lo_off = byte_off % 8;
+            for (idx, &byte) in target.iter().enumerate() {
+                let pos = lo_off + idx;
+                let Some(word) = words.get(first_word + pos / 8) else {
+                    return Err(MapLookupErr::Corrupt);
+                };
+                if word.0.to_le_bytes()[pos % 8] != byte {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        HDR_REFC_BIN => {
+            let bin_id = root_tail
+                .get(1)
+                .and_then(|w| u32::try_from(w.0).ok())
+                .ok_or(MapLookupErr::Corrupt)?;
+            let Some(full) = bins.get_slice(bin_id, root_len) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            Ok(full.get(byte_off..end).is_some_and(|s| s == target))
+        }
+        _ => Err(MapLookupErr::Corrupt),
+    }
+}
+
+fn binary_eq_bytes_shifted_root(
+    root_tail: &[RawWord],
+    bins: &OffHeapBinTable,
+    byte_off: usize,
+    bit_off_rem: u8,
+    target: &[u8],
+) -> Result<bool, MapLookupErr> {
+    let Some(&hdr_w) = root_tail.first() else {
+        return Err(MapLookupErr::Corrupt);
+    };
+    let hdr = hdr_w.0;
+    let root_len = RawWord::header_payload(hdr);
+    let span = target.len().checked_add(1).ok_or(MapLookupErr::Corrupt)?;
+    let end = byte_off.checked_add(span).ok_or(MapLookupErr::Corrupt)?;
+    if end > root_len {
+        return Err(MapLookupErr::Corrupt);
+    }
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let data_words = root_len.div_ceil(8);
+            let Some(words) = root_tail.get(1..1 + data_words) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            for (idx, &expected) in target.iter().enumerate() {
+                let at = byte_off + idx;
+                let hi = heap_bin_byte(words, at)?;
+                let lo = heap_bin_byte(words, at + 1)?;
+                if join_shifted(hi, lo, bit_off_rem) != expected {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        HDR_REFC_BIN => {
+            let bin_id = root_tail
+                .get(1)
+                .and_then(|w| u32::try_from(w.0).ok())
+                .ok_or(MapLookupErr::Corrupt)?;
+            let Some(full) = bins.get_slice(bin_id, root_len) else {
+                return Err(MapLookupErr::Corrupt);
+            };
+            let src = full.get(byte_off..end).ok_or(MapLookupErr::Corrupt)?;
+            for (pair, &expected) in src.array_windows::<2>().zip(target.iter()) {
+                if join_shifted(pair[0], pair[1], bit_off_rem) != expected {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(MapLookupErr::Corrupt),
+    }
+}
+
+fn heap_bin_byte(words: &[RawWord], at: usize) -> Result<u8, MapLookupErr> {
+    words
+        .get(at / 8)
+        .map(|w| w.0.to_le_bytes()[at % 8])
+        .ok_or(MapLookupErr::Corrupt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

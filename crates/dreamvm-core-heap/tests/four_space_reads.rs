@@ -17,8 +17,9 @@ use dreamvm_core_heap::flatmap::{
     flatmap_entries_in_heap, flatmap_keys_word, map_get_atom,
 };
 use dreamvm_core_heap::hamt::{
-    HamtDfs, alloc_empty_hamt_raw, alloc_hamt_from_pairs, dream_map_hash64, for_each_hamt_pair_raw,
-    hamt_get, hamt_insert_with_custom_hash_raw, hamt_words_bound, map_put_raw,
+    HamtDfs, alloc_empty_hamt_raw, alloc_hamt_from_pairs, binary_key_hash, champ_header,
+    dream_map_hash64, for_each_hamt_pair_raw, hamt_get, hamt_insert_with_custom_hash_raw,
+    hamt_words_bound, map_put_raw,
 };
 use dreamvm_core_heap::literal_pool::{LiteralPool, MAX_PINNED_DESCRIPTOR_WORDS};
 use dreamvm_core_heap::persistent_term::CorePersistentTermTable;
@@ -541,6 +542,591 @@ fn try_alloc_binary_reports_a_refused_quota() {
                     Err(HeapErr::SystemLimit)
                 );
             });
+        })
+        .unwrap();
+}
+
+// ===========================================================================
+// binary_eq_bytes and map_get_binary_in_turn
+// ===========================================================================
+
+use dreamvm_core_heap::binary::{MapLookupErr, binary_eq_bytes};
+use dreamvm_core_heap::hamt::map_get_binary_in_turn;
+
+#[test]
+fn binary_eq_bytes_heap_bin() {
+    in_each_space(
+        |heap| alloc_binary_raw(heap, b"hello"),
+        |heap, raw| {
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, raw, b"hello"), Ok(true));
+            assert_eq!(binary_eq_bytes(&read, raw, b"hell"), Ok(false));
+            assert_eq!(binary_eq_bytes(&read, raw, b"hello!"), Ok(false));
+        },
+    );
+}
+
+#[test]
+fn binary_eq_bytes_refc_bin() {
+    let big = vec![0xABu8; 128];
+    let big2 = big.clone();
+    in_each_space(
+        |heap| alloc_binary_raw(heap, &big),
+        |heap, raw| {
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, raw, &big2), Ok(true));
+            assert_eq!(binary_eq_bytes(&read, raw, &big2[..127]), Ok(false));
+        },
+    );
+}
+
+#[test]
+fn binary_eq_bytes_sub_bin_aligned() {
+    in_each_space(
+        |heap| {
+            let root = alloc_binary_raw(heap, b"abcdef");
+            alloc_sub_bin_raw(heap, 0, 0, root, 0, 3).unwrap()
+        },
+        |heap, raw| {
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, raw, b"abc"), Ok(true));
+            assert_eq!(binary_eq_bytes(&read, raw, b"abd"), Ok(false));
+        },
+    );
+}
+
+#[test]
+fn binary_eq_bytes_sub_bin_shifted() {
+    in_each_space(
+        |heap| {
+            let root = alloc_binary_raw(heap, &[0xFF, 0x0F, 0xF0]);
+            alloc_sub_bin_raw(heap, 0, 4, root, 0, 2).unwrap()
+        },
+        |heap, raw| {
+            let read = heap.turn_read();
+            let expected = [0xFFu8 << 4, (0x0Fu8 << 4) | (0xF0u8 >> 4)];
+            assert_eq!(binary_eq_bytes(&read, raw, &expected), Ok(true));
+            assert_eq!(binary_eq_bytes(&read, raw, &[0, 0]), Ok(false));
+        },
+    );
+}
+
+#[test]
+fn binary_eq_bytes_non_byte_bitstring() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let root = alloc_binary_raw(heap, b"abc");
+            let sub = alloc_sub_bin_raw(heap, 4, 0, root, 0, 2).unwrap();
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, sub, b"ab"), Ok(false));
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_match_ctx_returns_false() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let bin = alloc_binary_raw(heap, b"test");
+            let mc = dreamvm_core_heap::bs_match::bs_start_match_raw(heap, bin).unwrap();
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, mc, b"test"), Ok(false));
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_non_binary_returns_false() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, RawWord::small(42), b"42"), Ok(false));
+            assert_eq!(binary_eq_bytes(&read, RawWord::NIL, b""), Ok(false));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_empty_flatmap() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let map = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, &[]).unwrap();
+            let read = heap.turn_read();
+            assert_eq!(map_get_binary_in_turn(&read, map, b"key"), Ok(None));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_flatmap() {
+    in_each_space(
+        |heap| {
+            let k1 = alloc_binary_raw(heap, b"name");
+            let v1 = RawWord::small(1);
+            let k2 = alloc_binary_raw(heap, b"age");
+            let v2 = RawWord::small(25);
+            dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, &[(k1, v1), (k2, v2)])
+                .unwrap()
+        },
+        |heap, map| {
+            let read = heap.turn_read();
+            let found = map_get_binary_in_turn(&read, map, b"name");
+            assert!(found.unwrap().is_some_and(|v| v.as_small() == Some(1)));
+            let found = map_get_binary_in_turn(&read, map, b"age");
+            assert!(found.unwrap().is_some_and(|v| v.as_small() == Some(25)));
+            assert_eq!(map_get_binary_in_turn(&read, map, b"nope"), Ok(None));
+        },
+    );
+}
+
+#[test]
+fn map_get_binary_in_turn_hamt() {
+    let mut owner = RegionOwner::with_capacity(65_536, 4096);
+    owner
+        .with_heap_mut(|heap| {
+            let atoms = AtomTable::new();
+            let mut pairs = Vec::new();
+            for i in 0..40u32 {
+                let key_bytes = format!("key_{i}");
+                let k = alloc_binary_raw(heap, key_bytes.as_bytes());
+                let v = RawWord::small(i as i64);
+                pairs.push((k, v));
+            }
+            let map = dreamvm_core_heap::hamt::alloc_hamt_from_pairs(heap, Some(&atoms), &pairs);
+
+            let read = heap.turn_read();
+            for i in 0..40u32 {
+                let key_bytes = format!("key_{i}");
+                let result = map_get_binary_in_turn(&read, map, key_bytes.as_bytes());
+                assert!(
+                    result
+                        .unwrap()
+                        .is_some_and(|v| v.as_small() == Some(i as i64)),
+                    "key_{i} not found"
+                );
+            }
+            assert_eq!(map_get_binary_in_turn(&read, map, b"nonexistent"), Ok(None));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_not_a_map() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, RawWord::small(42), b"k"),
+                Err(MapLookupErr::NotAMap)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_refc_bin_key() {
+    let mut owner = RegionOwner::with_capacity(4096, 256);
+    owner
+        .with_heap_mut(|heap| {
+            let big_key = vec![0xCDu8; 100];
+            let k = alloc_binary_raw(heap, &big_key);
+            let v = RawWord::small(99);
+            let map = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, &[(k, v)]).unwrap();
+            let read = heap.turn_read();
+            let result = map_get_binary_in_turn(&read, map, &big_key);
+            assert!(result.unwrap().is_some_and(|v| v.as_small() == Some(99)));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_shifted_sub_bin_key() {
+    let mut owner = RegionOwner::with_capacity(4096, 256);
+    owner
+        .with_heap_mut(|heap| {
+            let root = alloc_binary_raw(heap, &[0xFF, 0x0F, 0xF0, 0x00]);
+            let k = alloc_sub_bin_raw(heap, 0, 4, root, 0, 2).unwrap();
+            let v = RawWord::small(77);
+            let map = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, &[(k, v)]).unwrap();
+            let read = heap.turn_read();
+            let expected = [0xFFu8 << 4, (0x0Fu8 << 4) | (0xF0u8 >> 4)];
+            let result = map_get_binary_in_turn(&read, map, &expected);
+            assert!(result.unwrap().is_some_and(|v| v.as_small() == Some(77)));
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_corrupt_same_len_refc_bin() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let corrupt = heap.overflow_mut().alloc_refc_bin(5, 0xDEAD);
+            let read = heap.turn_read();
+            assert_eq!(
+                binary_eq_bytes(&read, corrupt, b"hello"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_corrupt_zero_len_refc_bin() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let corrupt = heap.overflow_mut().alloc_refc_bin(0, 0xDEAD);
+            let read = heap.turn_read();
+            assert_eq!(
+                binary_eq_bytes(&read, corrupt, b""),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_corrupt_zero_len_sub_bin() {
+    use dreamvm_core_word::TAG_BOXED;
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let bad_root = RawWord::overflow_ref(TAG_BOXED, 0xFFFF);
+            let sub = heap.overflow_mut().alloc_sub_bin(0, 0, bad_root, 0, 0);
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, sub, b""), Err(MapLookupErr::Corrupt));
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_corrupt_non_empty_backing() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let corrupt = heap.overflow_mut().alloc_refc_bin(3, 0xDEAD);
+            let read = heap.turn_read();
+            assert_eq!(
+                binary_eq_bytes(&read, corrupt, b"abc"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_corrupt_flatmap_no_keys_tuple() {
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let corrupt_map = heap.overflow_mut().alloc_flatmap(0, RawWord::small(0), &[]);
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, corrupt_map, b"k"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_header_only_flatmap() {
+    use dreamvm_core_word::TAG_BOXED;
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let ov = heap.overflow_mut();
+            let idx = ov.words.len();
+            ov.words.push(RawWord::flatmap_header(0, 0));
+            let corrupt_map = RawWord::overflow_ref(TAG_BOXED, idx);
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, corrupt_map, b"k"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_header_only_hamt_root() {
+    use dreamvm_core_heap::hamt::champ_header;
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let corrupt_root = heap
+                .overflow_mut()
+                .alloc_hamt_node(champ_header(true, 0, 0), &[]);
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, corrupt_root, b"k"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_overflow_hamt_root() {
+    use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
+    let mut owner = RegionOwner::with_capacity(1, 0);
+    owner
+        .with_heap_mut(|heap| {
+            heap.young_top = 1;
+            let atoms = AtomTable::new();
+            let mut pairs = Vec::new();
+            for i in 0..40u32 {
+                let key_bytes = format!("oflow_{i}");
+                let k = alloc_binary_raw(heap, key_bytes.as_bytes());
+                pairs.push((k, RawWord::small(i as i64)));
+            }
+            let map = alloc_hamt_from_pairs(heap, Some(&atoms), &pairs);
+            assert_eq!(map.tag(), TAG_OVERFLOW);
+            let read = heap.turn_read();
+            let result = map_get_binary_in_turn(&read, map, b"oflow_7");
+            assert!(result.unwrap().is_some_and(|v| v.as_small() == Some(7)));
+            assert_eq!(map_get_binary_in_turn(&read, map, b"nope"), Ok(None));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_overflow_hamt_child() {
+    use dreamvm_core_heap::hamt::alloc_hamt_from_pairs;
+    let mut owner = RegionOwner::with_capacity(1, 0);
+    owner
+        .with_heap_mut(|heap| {
+            heap.young_top = 1;
+            let atoms = AtomTable::new();
+            let mut pairs = Vec::new();
+            for i in 0..100u32 {
+                let key_bytes = format!("child_{i:03}");
+                let k = alloc_binary_raw(heap, key_bytes.as_bytes());
+                pairs.push((k, RawWord::small(i as i64)));
+            }
+            let map = alloc_hamt_from_pairs(heap, Some(&atoms), &pairs);
+            let read = heap.turn_read();
+            let result = map_get_binary_in_turn(&read, map, b"child_042");
+            assert!(result.unwrap().is_some_and(|v| v.as_small() == Some(42)));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_long_shifted_sub_bin_overflow_backing() {
+    let mut owner = RegionOwner::with_capacity(1, 0);
+    owner
+        .with_heap_mut(|heap| {
+            heap.young_top = 1;
+            let big_data: Vec<u8> = (0..80u8).collect();
+            let root = alloc_binary_raw(heap, &big_data);
+            assert_eq!(root.tag(), TAG_OVERFLOW);
+            let k = alloc_sub_bin_raw(heap, 0, 4, root, 1, 65).unwrap();
+            let v = RawWord::small(88);
+            let map = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(heap, &[(k, v)]).unwrap();
+            let read = heap.turn_read();
+            let mut expected = vec![0u8; 65];
+            for i in 0..65 {
+                let hi = big_data[1 + i];
+                let lo = big_data[2 + i];
+                expected[i] = (hi << 4) | (lo >> 4);
+            }
+            let result = map_get_binary_in_turn(&read, map, &expected);
+            assert!(result.unwrap().is_some_and(|v| v.as_small() == Some(88)));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_collision_lookup() {
+    let mut owner = RegionOwner::with_capacity(65_536, 4096);
+    owner
+        .with_heap_mut(|heap| {
+            let atoms = AtomTable::new();
+            let mut pairs = Vec::new();
+            for i in 0..100u32 {
+                let key_bytes = format!("coll_{i:04}");
+                let k = alloc_binary_raw(heap, key_bytes.as_bytes());
+                pairs.push((k, RawWord::small(i as i64)));
+            }
+            let map = dreamvm_core_heap::hamt::alloc_hamt_from_pairs(heap, Some(&atoms), &pairs);
+            let read = heap.turn_read();
+            for i in 0..100u32 {
+                let key_bytes = format!("coll_{i:04}");
+                let result = map_get_binary_in_turn(&read, map, key_bytes.as_bytes());
+                assert!(
+                    result
+                        .unwrap()
+                        .is_some_and(|v| v.as_small() == Some(i as i64)),
+                    "coll_{i:04} not found"
+                );
+            }
+            assert_eq!(map_get_binary_in_turn(&read, map, b"coll_9999"), Ok(None));
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_real_collision_node() {
+    let mut owner = RegionOwner::with_capacity(65_536, 4096);
+    owner
+        .with_heap_mut(|heap| {
+            let atoms = AtomTable::new();
+            let hash = binary_key_hash(b"target");
+            let ka = alloc_binary_raw(heap, b"target");
+            let kb = alloc_binary_raw(heap, b"other_");
+            let kc = alloc_binary_raw(heap, b"third_");
+            let mut map = alloc_empty_hamt_raw(heap);
+            for (k, v) in [(ka, 1i64), (kb, 2), (kc, 3)] {
+                map = hamt_insert_with_custom_hash_raw(
+                    heap,
+                    Some(&atoms),
+                    map,
+                    k,
+                    RawWord::small(v),
+                    hash,
+                )
+                .unwrap();
+            }
+            let miss_hash = binary_key_hash(b"missing");
+            let mut miss_map = alloc_empty_hamt_raw(heap);
+            for (k, v) in [(kb, 2i64), (kc, 3)] {
+                miss_map = hamt_insert_with_custom_hash_raw(
+                    heap,
+                    Some(&atoms),
+                    miss_map,
+                    k,
+                    RawWord::small(v),
+                    miss_hash,
+                )
+                .unwrap();
+            }
+            let read = heap.turn_read();
+            let found = map_get_binary_in_turn(&read, map, b"target");
+            assert!(
+                found.unwrap().is_some_and(|v| v.as_small() == Some(1)),
+                "hit in collision bucket"
+            );
+            assert_eq!(
+                map_get_binary_in_turn(&read, miss_map, b"missing"),
+                Ok(None),
+                "miss inside terminal collision bucket"
+            );
+            assert_eq!(
+                map_get_binary_in_turn(&read, map, b"absent"),
+                Ok(None),
+                "miss via bitmap (hash differs)"
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_shift65_bitmap_corrupt() {
+    use dreamvm_core_heap::hamt::champ_meta_word;
+    let mut owner = RegionOwner::with_capacity(65_536, 4096);
+    owner
+        .with_heap_mut(|heap| {
+            let hash = binary_key_hash(b"probe");
+            let ov = heap.overflow_mut();
+            let leaf_bit = 1u32 << ((hash >> 60) & 31);
+            let leaf = ov.alloc_hamt_node(
+                champ_header(false, leaf_bit, 0),
+                &[RawWord::small(0), RawWord::small(1)],
+            );
+            let mut child = leaf;
+            for level in (1..13).rev() {
+                let shift = level * 5;
+                let bit = 1u32 << ((hash >> shift) & 31);
+                child =
+                    ov.alloc_hamt_node(champ_header(false, 0, bit), &[champ_meta_word(bit), child]);
+            }
+            let root_bit = 1u32 << (hash & 31);
+            let root = ov.alloc_hamt_node(
+                champ_header(true, 0, root_bit),
+                &[RawWord::small(1), champ_meta_word(root_bit), child],
+            );
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, root, b"probe"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_corrupt_hamt_root_atom_size() {
+    use dreamvm_core_word::TAG_BOXED;
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let ov = heap.overflow_mut();
+            let idx = ov.words.len();
+            ov.words.push(champ_header(true, 0, 0));
+            ov.words.push(RawWord::atom(7));
+            let root = RawWord::overflow_ref(TAG_BOXED, idx);
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, root, b"k"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn map_get_binary_in_turn_corrupt_hamt_root_negative_size() {
+    use dreamvm_core_word::TAG_BOXED;
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            let ov = heap.overflow_mut();
+            let idx = ov.words.len();
+            ov.words.push(champ_header(true, 0, 0));
+            ov.words.push(RawWord::small(-1));
+            let root = RawWord::overflow_ref(TAG_BOXED, idx);
+            let read = heap.turn_read();
+            assert_eq!(
+                map_get_binary_in_turn(&read, root, b"k"),
+                Err(MapLookupErr::Corrupt)
+            );
+        })
+        .unwrap();
+}
+
+#[test]
+fn binary_eq_bytes_corrupt_refc_bin_slot_above_u32_max() {
+    use dreamvm_core_word::TAG_BOXED;
+    let mut owner = RegionOwner::with_capacity(2048, 128);
+    owner
+        .with_heap_mut(|heap| {
+            // Allocate a real RefcBin (> 64 bytes) so its low-32 slot is live;
+            // setting bit 32 must return Corrupt rather than truncating and aliasing it.
+            let payload = [b'x'; 80];
+            let live = alloc_binary_raw(heap, &payload);
+            let live_slot = heap
+                .turn_read()
+                .object_slice(live, TAG_BOXED)
+                .expect("live refc bin")[1]
+                .0;
+            let ov = heap.overflow_mut();
+            let idx = ov.words.len();
+            ov.words.push(RawWord::refc_bin_header(payload.len()));
+            ov.words.push(RawWord((1u64 << 32) | live_slot));
+            let corrupt = RawWord::overflow_ref(TAG_BOXED, idx);
+            let read = heap.turn_read();
+            assert_eq!(binary_eq_bytes(&read, live, &payload), Ok(true));
+            assert_eq!(
+                binary_eq_bytes(&read, corrupt, &payload),
+                Err(MapLookupErr::Corrupt)
+            );
         })
         .unwrap();
 }

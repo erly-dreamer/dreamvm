@@ -1,0 +1,6 @@
+error: `#[term(keys = "...")]` applies only to named enum variants with map-shaped fields
+ --> tests/ui-selected/term_keys_on_unit_variant.rs:5:5
+  |
+5 | /     #[term(keys = "binary")]
+6 | |     Ping,
+  | |________^

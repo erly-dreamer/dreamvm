@@ -1,0 +1,6 @@
+error: `#[term(keys = "...")]` and `#[term(tuple)]` are mutually exclusive on a variant
+ --> tests/ui-selected/term_keys_on_tuple_named_variant.rs:5:5
+  |
+5 | /     #[term(keys = "binary", tuple)]
+6 | |     Move { x: i32, y: i32 },
+  | |___________________________^

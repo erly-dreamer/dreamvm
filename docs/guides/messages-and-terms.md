@@ -96,6 +96,45 @@ the VM, pass untrusted or dynamic runtime strings to `node.intern_atom(name)`,
 which enforces both length and the VM's atom quota and returns
 `Result<Atom, AtomInternError>`.
 
+## Binary-keyed maps
+
+By default, derived map structs use atom keys. When a protocol uses binary
+(string) keys (for instance, JSON-shaped data or maps received from external
+systems), annotate the struct with `#[term(keys = "binary")]`:
+
+```rust
+# use dreamvm::prelude::*;
+#[derive(Clone, Debug, Encode, Decode)]
+#[term(keys = "binary")]
+struct ExternalConfig {
+    host: String,
+    port: u16,
+}
+```
+
+`ExternalConfig` encodes as `#{<<"host">> => <<"localhost">>, <<"port">> => 8080}`
+and decodes maps with binary keys. No atoms are interned for the field names.
+
+On an enum, `#[term(keys = "binary")]` sets the default for all map-shaped
+variants. Individual variants can override the container default:
+
+```rust
+# use dreamvm::prelude::*;
+#[derive(Clone, Debug, Encode, Decode)]
+#[term(keys = "binary")]
+enum Event {
+    Data { payload: Bytes, seq: u64 },
+    #[term(keys = "atom")]
+    Status { code: i64 },
+}
+```
+
+`Event::Data` encodes as `{data, #{<<"payload">> => ..., <<"seq">> => 100}}`
+(binary keys from the container default), while `Event::Status` encodes as
+`{status, #{code => 200}}` (atom keys from the per-variant override). Variant
+tags (the first atom in the `{tag, map}` tuple) always use atoms regardless of
+the `keys` setting.
+
 ## Enums as message protocols
 
 Rust enums map directly onto the atom and tagged-tuple conventions used across

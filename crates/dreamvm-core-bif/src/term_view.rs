@@ -20,7 +20,7 @@ use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw, flatmap_entries_in_heap,
     flatmap_keys_word, flatmap_or_hamt_get_in_heap,
 };
-use dreamvm_core_heap::hamt::{HamtDfs, hamt_head_size};
+use dreamvm_core_heap::hamt::{HamtDfs, hamt_head_size, map_get_binary_in_turn};
 use dreamvm_core_heap::literal_pool::{LiteralPool, PinnedDescriptor, PoolId};
 use dreamvm_core_word::erly_bridge::resolve_erly_atom;
 use dreamvm_core_word::{
@@ -533,6 +533,22 @@ impl<'a, 'call> MapView<'a, 'call> {
     #[must_use]
     pub fn get_atom(&self, name: &str) -> Option<BifVal<'call>> {
         self.get(BifVal::atom(self.atoms.lookup(name)?))
+    }
+
+    /// The value under the binary key `key` (byte-exact match).
+    #[must_use]
+    pub fn get_binary(&self, key: &[u8]) -> Option<BifVal<'call>> {
+        let read = self.heap.turn_read();
+        map_get_binary_in_turn(&read, self.map.raw(), key)
+            .ok()
+            .flatten()
+            .map(BifVal::from_raw_unchecked_call)
+    }
+
+    /// The value under the binary key whose bytes are `key` (UTF-8).
+    #[must_use]
+    pub fn get_str(&self, key: &str) -> Option<BifVal<'call>> {
+        self.get_binary(key.as_bytes())
     }
 
     /// Calls `f` with each key and value, in no particular order, until it returns an

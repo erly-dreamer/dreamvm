@@ -9,9 +9,10 @@ use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Ident, Lifetime, LifetimeParam, spanned::Spanned};
 
 use crate::{
-    ExpansionTarget, SdkComponent, TermAttrs, bound_codec_fields, checked_wire_name,
-    inferred_wire_name, is_tuple_shaped, option_inner, parse_term_attrs, sdk_component_path,
-    validate_term_attribute_locations, validate_unique_map_fields, validate_unique_variant_tags,
+    ExpansionTarget, MapKeyKind, SdkComponent, TermAttrs, bound_codec_fields, check_atom_length,
+    checked_wire_name, inferred_wire_name, is_tuple_shaped, option_inner, parse_term_attrs,
+    sdk_component_path, validate_term_attribute_locations, validate_unique_map_fields,
+    validate_unique_variant_tags, wire_name_for_key,
 };
 
 pub(crate) fn expand_beam_encode(
@@ -42,7 +43,7 @@ pub(crate) fn expand_beam_encode(
 
     let body = match &input.data {
         Data::Struct(data) => beam_encode_struct_body(&container, ident, &data.fields)?,
-        Data::Enum(data) => beam_encode_enum_body(data)?,
+        Data::Enum(data) => beam_encode_enum_body(&container, data)?,
         Data::Union(_) => unreachable!("unions rejected above"),
     };
 
@@ -94,28 +95,27 @@ fn beam_encode_struct_body(
             __sink.write_tuple(&__elems)
         })
     } else {
+        let binary_keys = container.keys == Some(MapKeyKind::Binary);
         let Fields::Named(named) = fields else {
             unreachable!("map-shaped structs have named fields")
         };
-        validate_unique_map_fields(&named.named)?;
+        validate_unique_map_fields(&named.named, binary_keys)?;
         let mut entries = Vec::with_capacity(named.named.len());
         for field in &named.named {
             let id = field.ident.as_ref().expect("named field");
             let attrs = parse_term_attrs(&field.attrs)?;
-            let key = match attrs.rename {
-                Some(k) => k,
-                None => checked_wire_name(id)?,
-            };
+            let key = wire_name_for_key(&attrs, id, binary_keys)?;
             entries.push((key, field, quote!(&self.#id)));
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(beam_encode_map_block(entries, None))
+        Ok(beam_encode_map_block(entries, None, binary_keys))
     }
 }
 
 fn beam_encode_map_block(
     entries: Vec<(String, &syn::Field, TokenStream2)>,
     wrap_tagged_tuple: Option<TokenStream2>,
+    binary_keys: bool,
 ) -> TokenStream2 {
     let cap = entries.len();
     let finish = |slice_expr: TokenStream2| match wrap_tagged_tuple {
@@ -129,9 +129,9 @@ fn beam_encode_map_block(
         return finish(quote!(&[]));
     }
     if cap <= 32 {
-        let slots = entries
-            .into_iter()
-            .map(|(key, field, val_expr)| beam_encode_map_stack_slot(field, &key, val_expr));
+        let slots = entries.into_iter().map(|(key, field, val_expr)| {
+            beam_encode_map_stack_slot(field, &key, val_expr, binary_keys)
+        });
         let end = finish(quote!(&__pairs[..__len]));
         return quote! {
             let mut __pairs = [(
@@ -145,7 +145,7 @@ fn beam_encode_map_block(
     }
     let pushes = entries
         .into_iter()
-        .map(|(key, field, val_expr)| beam_encode_map_push(field, &key, val_expr));
+        .map(|(key, field, val_expr)| beam_encode_map_push(field, &key, val_expr, binary_keys));
     let end = finish(quote!(&__pairs));
     quote! {
         let mut __pairs = ::std::vec::Vec::with_capacity(#cap);
@@ -154,17 +154,30 @@ fn beam_encode_map_block(
     }
 }
 
+fn beam_encode_key_expr(key: &str, binary_keys: bool) -> TokenStream2 {
+    if binary_keys {
+        let key_bytes = key.as_bytes();
+        quote!(__sink.write_binary(&[#(#key_bytes),*])?)
+    } else {
+        quote! {{
+            static __KEY: dreamvm_nif::__private::CachedAtomKey =
+                dreamvm_nif::__private::CachedAtomKey::new(#key);
+            __sink.intern_cached_atom(&__KEY)?
+        }}
+    }
+}
+
 fn beam_encode_map_stack_slot(
     field: &syn::Field,
     key: &str,
     value_expr: TokenStream2,
+    binary_keys: bool,
 ) -> TokenStream2 {
+    let key_expr = beam_encode_key_expr(key, binary_keys);
     if option_inner(&field.ty).is_some() {
         quote! {
             if let ::core::option::Option::Some(__val) = #value_expr {
-                static __KEY: dreamvm_nif::__private::CachedAtomKey =
-                    dreamvm_nif::__private::CachedAtomKey::new(#key);
-                let __k = __sink.intern_cached_atom(&__KEY)?;
+                let __k = #key_expr;
                 let __v = dreamvm_nif::__private::BeamEncode::encode_beam(__val, __sink)?;
                 __pairs[__len] = (__k, __v);
                 __len += 1;
@@ -173,9 +186,7 @@ fn beam_encode_map_stack_slot(
     } else {
         quote! {
             {
-                static __KEY: dreamvm_nif::__private::CachedAtomKey =
-                    dreamvm_nif::__private::CachedAtomKey::new(#key);
-                let __k = __sink.intern_cached_atom(&__KEY)?;
+                let __k = #key_expr;
                 let __v = dreamvm_nif::__private::BeamEncode::encode_beam(#value_expr, __sink)?;
                 __pairs[__len] = (__k, __v);
                 __len += 1;
@@ -184,13 +195,17 @@ fn beam_encode_map_stack_slot(
     }
 }
 
-fn beam_encode_map_push(field: &syn::Field, key: &str, value_expr: TokenStream2) -> TokenStream2 {
+fn beam_encode_map_push(
+    field: &syn::Field,
+    key: &str,
+    value_expr: TokenStream2,
+    binary_keys: bool,
+) -> TokenStream2 {
+    let key_expr = beam_encode_key_expr(key, binary_keys);
     if option_inner(&field.ty).is_some() {
         quote! {
             if let ::core::option::Option::Some(__val) = #value_expr {
-                static __KEY: dreamvm_nif::__private::CachedAtomKey =
-                    dreamvm_nif::__private::CachedAtomKey::new(#key);
-                let __k = __sink.intern_cached_atom(&__KEY)?;
+                let __k = #key_expr;
                 let __v = dreamvm_nif::__private::BeamEncode::encode_beam(__val, __sink)?;
                 __pairs.push((__k, __v));
             }
@@ -198,9 +213,7 @@ fn beam_encode_map_push(field: &syn::Field, key: &str, value_expr: TokenStream2)
     } else {
         quote! {
             {
-                static __KEY: dreamvm_nif::__private::CachedAtomKey =
-                    dreamvm_nif::__private::CachedAtomKey::new(#key);
-                let __k = __sink.intern_cached_atom(&__KEY)?;
+                let __k = #key_expr;
                 let __v = dreamvm_nif::__private::BeamEncode::encode_beam(#value_expr, __sink)?;
                 __pairs.push((__k, __v));
             }
@@ -208,17 +221,22 @@ fn beam_encode_map_push(field: &syn::Field, key: &str, value_expr: TokenStream2)
     }
 }
 
-fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+fn beam_encode_enum_body(container: &TermAttrs, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
     validate_unique_variant_tags(&data.variants)?;
     if data.variants.is_empty() {
         return Ok(quote!(match *self {}));
     }
+    let container_binary_keys = container.keys == Some(MapKeyKind::Binary);
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
         let v_ident = &variant.ident;
         let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = match attrs.rename {
-            Some(r) => r,
+        let tag = match &attrs.rename {
+            Some(lit) => {
+                let name = lit.value();
+                check_atom_length(&name, lit)?;
+                name
+            }
             None => checked_wire_name(v_ident)?,
         };
         match &variant.fields {
@@ -249,10 +267,12 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                 });
             }
             Fields::Named(named) => {
-                // Only map keys must be valid, unique atoms; positional fields
-                // carry no key on the wire.
+                let variant_binary_keys = attrs
+                    .keys
+                    .map(|k| k == MapKeyKind::Binary)
+                    .unwrap_or(container_binary_keys);
                 if !attrs.tuple {
-                    validate_unique_map_fields(&named.named)?;
+                    validate_unique_map_fields(&named.named, variant_binary_keys)?;
                 }
                 // Bind fields by declaration index rather than raw source field names
                 // so user field names never shadow generated locals (__sink, __tag, etc.).
@@ -282,14 +302,12 @@ fn beam_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> {
                     for (field, var) in named.named.iter().zip(&vars) {
                         let f_id = field.ident.as_ref().expect("named field");
                         let f_attrs = parse_term_attrs(&field.attrs)?;
-                        let key = match f_attrs.rename {
-                            Some(k) => k,
-                            None => checked_wire_name(f_id)?,
-                        };
+                        let key = wire_name_for_key(&f_attrs, f_id, variant_binary_keys)?;
                         entries.push((key, field, quote!(#var)));
                     }
                     entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    let map_block = beam_encode_map_block(entries, Some(quote!(__tag)));
+                    let map_block =
+                        beam_encode_map_block(entries, Some(quote!(__tag)), variant_binary_keys);
                     arms.push(quote! {
                         Self::#v_ident { #(#pats),* } => {
                             static __TAG: dreamvm_nif::__private::CachedAtomKey =
@@ -360,7 +378,7 @@ pub(crate) fn expand_beam_decode(
 
     let body = match &input.data {
         Data::Struct(data) => beam_decode_struct_body(&container, ident, &data.fields, &dec_lt)?,
-        Data::Enum(data) => beam_decode_enum_body(data, &dec_lt)?,
+        Data::Enum(data) => beam_decode_enum_body(&container, data, &dec_lt)?,
         Data::Union(_) => unreachable!("unions rejected above"),
     };
 
@@ -479,11 +497,13 @@ fn beam_decode_struct_body(
             ::core::result::Result::Ok(#construct)
         })
     } else {
+        let binary_keys = container.keys == Some(MapKeyKind::Binary);
         let Fields::Named(named) = fields else {
             unreachable!("map-shaped structs have named fields")
         };
-        validate_unique_map_fields(&named.named)?;
-        let (stmts, field_inits) = beam_decode_named_map_fields(&named.named, "__word", turn_lt)?;
+        validate_unique_map_fields(&named.named, binary_keys)?;
+        let (stmts, field_inits) =
+            beam_decode_named_map_fields(&named.named, "__word", turn_lt, binary_keys)?;
         Ok(quote! {
             #stmts
             ::core::result::Result::Ok(Self { #(#field_inits),* })
@@ -496,13 +516,12 @@ fn beam_decode_named_map_fields(
     named: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
     map_var_ident: &str,
     turn_lt: &Lifetime,
+    binary_keys: bool,
 ) -> syn::Result<(TokenStream2, Vec<TokenStream2>)> {
     let map_var = Ident::new(map_var_ident, Span::call_site());
     let mut stmts = Vec::with_capacity(named.len() + 1);
     let mut field_inits = Vec::with_capacity(named.len());
 
-    // Ensure non-maps fail on a 0-field `{}` map struct without allocating a
-    // synthetic atom-key probe or inline cache.
     if named.is_empty() {
         stmts.push(quote! {
             __dec.ensure_map(#map_var)?;
@@ -512,18 +531,28 @@ fn beam_decode_named_map_fields(
     for (idx, field) in named.iter().enumerate() {
         let f_id = field.ident.as_ref().expect("named field");
         let attrs = parse_term_attrs(&field.attrs)?;
-        let wire_name = match attrs.rename {
-            Some(r) => r,
-            None => checked_wire_name(f_id)?,
-        };
+        let wire_name = wire_name_for_key(&attrs, f_id, binary_keys)?;
         let var = format_ident!("__map_field_{idx}");
-        let key_static = format_ident!("__KEY_{idx}");
-        let ic_static = format_ident!("__IC_{idx}");
         let ty = &field.ty;
+
+        let lookup = if binary_keys {
+            let key_bytes = wire_name.as_bytes();
+            quote!(__dec.get_binary_map_field(#map_var, &[#(#key_bytes),*])?)
+        } else {
+            let key_static = format_ident!("__KEY_{idx}");
+            let ic_static = format_ident!("__IC_{idx}");
+            stmts.push(quote! {
+                static #key_static: dreamvm_nif::__private::CachedAtomKey =
+                    dreamvm_nif::__private::CachedAtomKey::new(#wire_name);
+                static #ic_static: dreamvm_nif::__private::FlatMapFieldCache =
+                    dreamvm_nif::__private::FlatMapFieldCache::new();
+            });
+            quote!(__dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)?)
+        };
 
         let extract = if option_inner(ty).is_some() {
             quote! {
-                let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
+                let #var: #ty = match #lookup {
                     ::core::option::Option::Some(__fw) => {
                         <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)
                             .map_err(|__e| __dec.record_field_err(#wire_name, __fw, __e))?
@@ -533,7 +562,7 @@ fn beam_decode_named_map_fields(
             }
         } else if attrs.default {
             quote! {
-                let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
+                let #var: #ty = match #lookup {
                     ::core::option::Option::Some(__fw) => {
                         <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)
                             .map_err(|__e| __dec.record_field_err(#wire_name, __fw, __e))?
@@ -543,7 +572,7 @@ fn beam_decode_named_map_fields(
             }
         } else {
             quote! {
-                let #var: #ty = match __dec.get_cached_map_field(#map_var, &#key_static, &#ic_static)? {
+                let #var: #ty = match #lookup {
                     ::core::option::Option::Some(__fw) => {
                         <#ty as dreamvm_nif::__private::BeamDecode<#turn_lt>>::decode_beam(__dec, __fw)
                             .map_err(|__e| __dec.record_field_err(#wire_name, __fw, __e))?
@@ -559,34 +588,34 @@ fn beam_decode_named_map_fields(
             }
         };
 
-        stmts.push(quote! {
-            static #key_static: dreamvm_nif::__private::CachedAtomKey =
-                dreamvm_nif::__private::CachedAtomKey::new(#wire_name);
-            static #ic_static: dreamvm_nif::__private::FlatMapFieldCache =
-                dreamvm_nif::__private::FlatMapFieldCache::new();
-            #extract
-        });
+        stmts.push(extract);
         field_inits.push(quote!(#f_id: #var));
     }
 
     Ok((quote!(#(#stmts)*), field_inits))
 }
 
-fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Result<TokenStream2> {
+fn beam_decode_enum_body(
+    container: &TermAttrs,
+    data: &syn::DataEnum,
+    turn_lt: &Lifetime,
+) -> syn::Result<TokenStream2> {
     validate_unique_variant_tags(&data.variants)?;
+    let container_binary_keys = container.keys == Some(MapKeyKind::Binary);
     let mut unit_checks = Vec::new();
     let mut tuple_checks = Vec::new();
 
     for (v_idx, variant) in data.variants.iter().enumerate() {
         let v_ident = &variant.ident;
         let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = match attrs.rename {
-            Some(r) => r,
+        let tag = match &attrs.rename {
+            Some(lit) => {
+                let name = lit.value();
+                check_atom_length(&name, lit)?;
+                name
+            }
             None => checked_wire_name(v_ident)?,
         };
-        // Generated variant identifiers use declaration indices (never raw user
-        // variant names that could collide with control names like Start, Done,
-        // Init, TupleTag, Terminal, or Variant0).
         let tag_static = format_ident!("__VARIANT_TAG_{v_idx}");
         match &variant.fields {
             Fields::Unit => {
@@ -645,8 +674,12 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                 });
             }
             Fields::Named(named) => {
+                let variant_binary_keys = attrs
+                    .keys
+                    .map(|k| k == MapKeyKind::Binary)
+                    .unwrap_or(container_binary_keys);
                 if !attrs.tuple {
-                    validate_unique_map_fields(&named.named)?;
+                    validate_unique_map_fields(&named.named, variant_binary_keys)?;
                 }
                 if attrs.tuple {
                     let expected_arity = 1 + named.named.len();
@@ -692,8 +725,12 @@ fn beam_decode_enum_body(data: &syn::DataEnum, turn_lt: &Lifetime) -> syn::Resul
                         }
                     });
                 } else {
-                    let (stmts, inits) =
-                        beam_decode_named_map_fields(&named.named, "__payload_map", turn_lt)?;
+                    let (stmts, inits) = beam_decode_named_map_fields(
+                        &named.named,
+                        "__payload_map",
+                        turn_lt,
+                        variant_binary_keys,
+                    )?;
                     let payload_element = tuple_element("__word", 2);
                     tuple_checks.push(quote! {
                         {

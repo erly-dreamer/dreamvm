@@ -38,6 +38,54 @@ enums, and request protocols, start with
 - **Generic derives** infer trait bounds from converted field types rather than
   every type parameter, supporting marker types and recursive protocols.
 
+### Binary-keyed maps (`#[term(keys = "binary")]`)
+
+Named structs default to atom keys. When a protocol uses binary (string) keys,
+annotate with `#[term(keys = "binary")]`:
+
+```rust
+# use dreamvm::prelude::*;
+#[derive(Clone, Debug, Encode, Decode)]
+#[term(keys = "binary")]
+struct ExternalConfig {
+    host: String,
+    port: u16,
+}
+```
+
+This encodes field names as BEAM binaries rather than atoms:
+`#{<<"host">> => <<"localhost">>, <<"port">> => 8080}`.
+
+On enums, the attribute sets the default for all map-shaped variants. Individual
+variants may override with their own `#[term(keys = "...")]`:
+
+```rust
+# use dreamvm::prelude::*;
+#[derive(Clone, Debug, Encode, Decode)]
+#[term(keys = "binary")]
+enum Event {
+    Data { payload: Bytes, seq: u64 },
+    #[term(keys = "atom")]
+    Status { code: i64 },
+}
+```
+
+`Event::Data` encodes as `{data, #{<<"payload">> => ..., <<"seq">> => 100}}`
+(binary keys inherited from the container), while `Event::Status` encodes as
+`{status, #{code => 200}}` (atom keys from the per-variant override). Variant
+tags always use atoms regardless of the `keys` setting.
+
+Binary-keyed structs do not intern atoms for their field names, so they work
+with maps from external systems that use string keys.
+
+`#[term(keys = "binary")]` is rejected at compile time on `#[term(tag = "...")]`
+structs, `#[term(tuple)]` structs, unit structs, tuple structs, tuple variants,
+`#[term(tuple)]` named variants, fields, and enums with zero map-shaped variants
+(it belongs on the container or variant).
+
+The low-level `MapView::get_binary(key)` and `MapView::get_str(key)` methods
+provide binary-key lookup in BIF implementations.
+
 ## Built-in shapes
 
 | Rust value | BEAM term |

@@ -1,0 +1,8 @@
+error: `#[term(keys = "...")]` applies only to map-shaped structs, not tuple-shaped structs
+ --> tests/ui-selected/term_keys_on_tagged_struct.rs:4:1
+  |
+4 | / #[term(tag = "my_tag", keys = "binary")]
+5 | | struct Tagged {
+6 | |     value: u64,
+7 | | }
+  | |_^

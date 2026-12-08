@@ -43,7 +43,7 @@ use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
 };
 use dreamvm_core_heap::binary::{
-    BinBytes, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, read_binary,
+    BinBytes, MapLookupErr, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, read_binary,
     read_binary_bytes_any_offset, try_alloc_binary_raw,
 };
 use dreamvm_core_heap::cold_resources::{
@@ -58,6 +58,7 @@ use dreamvm_core_heap::flatmap::{
 };
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, alloc_hamt_from_pairs, dream_map_hash64, hamt_get, hamt_insert_raw,
+    map_get_binary_in_turn,
 };
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
@@ -1001,6 +1002,33 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
             return Ok(None);
         };
         ic.get_atom_field(self.read, map_word, atom_id)
+    }
+
+    /// Look up a binary-keyed map field, returning `Ok(None)` when the key is
+    /// absent and `Err(WrongType)` when `map_word` is not a map or is corrupt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError::WrongType`] if `map_word` is not a BEAM map
+    /// or is structurally corrupt.
+    #[inline]
+    pub fn get_binary_map_field(
+        &self,
+        map_word: BrandWord<'turn>,
+        key: &[u8],
+    ) -> Result<Option<BrandWord<'turn>>, CoreDecodeError> {
+        match map_get_binary_in_turn(self.read, map_word.raw(), key) {
+            Ok(Some(raw)) => Ok(Some(BrandWord::from_raw_unchecked_brand(raw))),
+            Ok(None) => Ok(None),
+            Err(MapLookupErr::NotAMap) => Err(CoreDecodeError::WrongType {
+                expected: "map",
+                actual: describe_word_kind(self.read, map_word),
+            }),
+            Err(MapLookupErr::Corrupt) => Err(CoreDecodeError::WrongType {
+                expected: "map",
+                actual: "corrupt map",
+            }),
+        }
     }
 
     /// Clear any recorded error trace on this decoder's scratch arena.

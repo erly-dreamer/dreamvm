@@ -1,0 +1,10 @@
+error: `#[term(keys = "...")]` on an enum requires at least one map-shaped named variant (not `#[term(tuple)]`)
+ --> tests/ui-selected/term_keys_no_map_variants.rs:4:1
+  |
+4 | / #[term(keys = "binary")]
+5 | | enum AllUnit {
+6 | |     A,
+7 | |     B,
+8 | |     C,
+9 | | }
+  | |_^

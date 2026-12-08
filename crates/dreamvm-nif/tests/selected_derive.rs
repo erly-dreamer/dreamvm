@@ -30,6 +30,15 @@ fn selected_derives_choose_the_dependency_owned_backend() {
     cases.compile_fail("tests/ui-selected/inspect_unit_variant_redact_rename.rs");
     cases.compile_fail("tests/ui-selected/inspect_redacted_tuple_variant_field_rename.rs");
     cases.compile_fail("tests/ui-selected/inspect_redacted_named_variant_duplicate_key.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_on_field.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_on_tuple_struct.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_invalid_value.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_no_map_variants.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_on_tagged_struct.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_all_tuple_named_variants.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_on_unit_variant.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_on_tuple_variant.rs");
+    cases.compile_fail("tests/ui-selected/term_keys_on_tuple_named_variant.rs");
 }
 
 #[derive(Debug, PartialEq, Encode, Decode)]

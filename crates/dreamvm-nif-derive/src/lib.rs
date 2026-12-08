@@ -131,14 +131,21 @@ fn found_crate_path(found: FoundCrate, canonical: &str) -> TokenStream2 {
     quote!(::#ident)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MapKeyKind {
+    Atom,
+    Binary,
+}
+
 /// Parsed `#[term(...)]` options on a container, field, or variant.
 #[derive(Default)]
 struct TermAttrs {
-    rename: Option<String>,
+    rename: Option<syn::LitStr>,
     tag: Option<String>,
     tuple: bool,
     default: bool,
     byte_list: bool,
+    keys: Option<MapKeyKind>,
 }
 
 const MAX_ATOM_CHARACTERS: usize = 255;
@@ -186,17 +193,33 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                 if out.rename.is_some() {
                     return Err(meta.error("duplicate `rename` option"));
                 }
-                out.rename = Some(parse_wire_name(&meta)?);
+                let lit = meta.value()?.parse::<syn::LitStr>()?;
+                out.rename = Some(lit);
             } else if meta.path.is_ident("tag") {
                 if out.tag.is_some() {
                     return Err(meta.error("duplicate `tag` option"));
                 }
                 out.tag = Some(parse_wire_name(&meta)?);
+            } else if meta.path.is_ident("keys") {
+                if out.keys.is_some() {
+                    return Err(meta.error("duplicate `keys` option"));
+                }
+                let lit = meta.value()?.parse::<syn::LitStr>()?;
+                match lit.value().as_str() {
+                    "atom" => out.keys = Some(MapKeyKind::Atom),
+                    "binary" => out.keys = Some(MapKeyKind::Binary),
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            lit,
+                            "`keys` must be \"atom\" or \"binary\"",
+                        ));
+                    }
+                }
             } else {
                 return Err(meta.error(
                     "unknown `#[term(...)]` option; recognized options are `tuple`, \
-                     `tag = \"...\"`, `rename = \"...\"`, `default`, and `byte_list`, \
-                     each valid only where the derive supports it",
+                     `tag = \"...\"`, `rename = \"...\"`, `keys = \"...\"`, `default`, \
+                     and `byte_list`, each valid only where the derive supports it",
                 ));
             }
             Ok(())
@@ -207,15 +230,13 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
 
 fn validate_unique_map_fields(
     fields: &syn::punctuated::Punctuated<syn::Field, Token![,]>,
+    binary_keys: bool,
 ) -> syn::Result<()> {
     let mut names = std::collections::HashSet::new();
     for field in fields {
         let ident = field.ident.as_ref().expect("named field has an identifier");
         let attrs = parse_term_attrs(&field.attrs)?;
-        let name = match attrs.rename {
-            Some(name) => name,
-            None => checked_wire_name(ident)?,
-        };
+        let name = wire_name_for_key(&attrs, ident, binary_keys)?;
         if !names.insert(name.clone()) {
             return Err(syn::Error::new_spanned(
                 field,
@@ -235,8 +256,12 @@ fn validate_unique_variant_tags(
     let mut tuples = std::collections::HashSet::new();
     for variant in variants {
         let attrs = parse_term_attrs(&variant.attrs)?;
-        let tag = match attrs.rename {
-            Some(tag) => tag,
+        let tag = match &attrs.rename {
+            Some(lit) => {
+                let name = lit.value();
+                check_atom_length(&name, lit)?;
+                name
+            }
             None => checked_wire_name(&variant.ident)?,
         };
         let names = if matches!(variant.fields, Fields::Unit) {
@@ -268,13 +293,23 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
             if container.rename.is_some() || container.default || container.byte_list {
                 return Err(syn::Error::new_spanned(
                     input,
-                    "a struct supports `#[term(tuple)]` or `#[term(tag = \"...\")]`; `rename`, `default`, and `byte_list` belong on fields",
+                    "a struct supports `#[term(tuple)]`, `#[term(tag = \"...\")]`, or `#[term(keys = \"...\")]`; `rename`, `default`, and `byte_list` belong on fields",
                 ));
             }
-            validate_field_attribute_locations(
-                &data.fields,
-                is_tuple_shaped(&container, &data.fields),
-            )?;
+            let tuple_shaped = is_tuple_shaped(&container, &data.fields);
+            if container.keys.is_some() && tuple_shaped {
+                return Err(syn::Error::new_spanned(
+                    input,
+                    "`#[term(keys = \"...\")]` applies only to map-shaped structs, not tuple-shaped structs",
+                ));
+            }
+            if container.keys.is_some() && !matches!(data.fields, Fields::Named(_)) {
+                return Err(syn::Error::new_spanned(
+                    input,
+                    "`#[term(keys = \"...\")]` applies only to structs with named fields",
+                ));
+            }
+            validate_field_attribute_locations(&data.fields, tuple_shaped)?;
         }
         Data::Enum(data) => {
             if container.rename.is_some()
@@ -285,21 +320,45 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
             {
                 return Err(syn::Error::new_spanned(
                     input,
-                    "an enum container takes no `#[term(...)]` options; put `rename` or `tuple` on individual variants",
+                    "an enum container supports only `#[term(keys = \"...\")]`; put `rename` or `tuple` on individual variants",
                 ));
+            }
+            if container.keys.is_some() {
+                let has_map_variant = data.variants.iter().any(|v| {
+                    let v_attrs = parse_term_attrs(&v.attrs).unwrap_or_default();
+                    matches!(v.fields, Fields::Named(_)) && !v_attrs.tuple
+                });
+                if !has_map_variant {
+                    return Err(syn::Error::new_spanned(
+                        input,
+                        "`#[term(keys = \"...\")]` on an enum requires at least one map-shaped named variant (not `#[term(tuple)]`)",
+                    ));
+                }
             }
             for variant in &data.variants {
                 let attrs = parse_term_attrs(&variant.attrs)?;
                 if attrs.tag.is_some() || attrs.default || attrs.byte_list {
                     return Err(syn::Error::new_spanned(
                         variant,
-                        "an enum variant supports `#[term(rename = \"...\")]` and, for a named variant, `#[term(tuple)]`",
+                        "an enum variant supports `#[term(rename = \"...\")]`, `#[term(keys = \"...\")]`, and, for a named variant, `#[term(tuple)]`",
                     ));
                 }
                 if attrs.tuple && !matches!(variant.fields, Fields::Named(_)) {
                     return Err(syn::Error::new_spanned(
                         variant,
                         "`#[term(tuple)]` is only needed on a named enum variant; a unit variant encodes as a bare atom and an unnamed variant is already a tagged tuple",
+                    ));
+                }
+                if attrs.keys.is_some() && !matches!(variant.fields, Fields::Named(_)) {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "`#[term(keys = \"...\")]` applies only to named enum variants with map-shaped fields",
+                    ));
+                }
+                if attrs.keys.is_some() && attrs.tuple {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "`#[term(keys = \"...\")]` and `#[term(tuple)]` are mutually exclusive on a variant",
                     ));
                 }
                 validate_field_attribute_locations(
@@ -316,6 +375,12 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
 fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> syn::Result<()> {
     for field in fields {
         let attrs = parse_term_attrs(&field.attrs)?;
+        if attrs.keys.is_some() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "`#[term(keys = \"...\")]` belongs on the struct or enum container, not on a field",
+            ));
+        }
         let has_vec_u8 = contains_vec_u8(&field.ty);
         if has_vec_u8 && !attrs.byte_list {
             return Err(syn::Error::new_spanned(
@@ -426,6 +491,25 @@ fn checked_wire_name(ident: &Ident) -> syn::Result<String> {
     let name = inferred_wire_name(ident);
     check_atom_length(&name, ident)?;
     Ok(name)
+}
+
+fn wire_name_for_key(attrs: &TermAttrs, ident: &Ident, binary_keys: bool) -> syn::Result<String> {
+    match &attrs.rename {
+        Some(lit) => {
+            let name = lit.value();
+            if !binary_keys {
+                check_atom_length(&name, lit)?;
+            }
+            Ok(name)
+        }
+        None => {
+            let name = inferred_wire_name(ident);
+            if !binary_keys {
+                check_atom_length(&name, ident)?;
+            }
+            Ok(name)
+        }
+    }
 }
 
 /// The `T` of a field spelled `Option<T>`. Only the spelling is recognized: an

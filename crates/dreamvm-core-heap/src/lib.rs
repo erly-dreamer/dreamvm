@@ -607,9 +607,12 @@ pub mod term_size;
 #[forbid(unsafe_code)]
 pub mod term_printer;
 
+pub use binary::{MapLookupErr, binary_eq_bytes};
 pub use compare::{beam_eq_exact, beam_eq_exact_in_heap};
 pub use ets_full::hash_term_exact;
-pub use hamt::{hamt_get, hamt_get_in_heap, hamt_insert_raw, hamt_remove_raw};
+pub use hamt::{
+    hamt_get, hamt_get_in_heap, hamt_insert_raw, hamt_remove_raw, map_get_binary_in_turn,
+};
 pub use term_cmp::term_eq_exact;
 
 pub use match_spec::{

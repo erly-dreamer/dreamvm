@@ -1,0 +1,6 @@
+error: `#[term(keys = "...")]` applies only to map-shaped structs, not tuple-shaped structs
+ --> tests/ui-selected/term_keys_on_tuple_struct.rs:4:1
+  |
+4 | / #[term(keys = "binary")]
+5 | | struct Pair(i32, i32);
+  | |______________________^

@@ -1119,6 +1119,174 @@ pub fn hamt_get_in_heap_with_hash(
 }
 
 // ============================================================================
+// Binary-Key Map Lookup (`map_get_binary_in_turn`)
+// ============================================================================
+
+use crate::binary::{MapLookupErr, binary_eq_bytes};
+
+/// Looks up a binary key `key` in the map at `map_raw`, returning the associated
+/// value or `Ok(None)` when absent.
+pub fn map_get_binary_in_turn(
+    read: &TurnRead<'_, '_>,
+    map_raw: RawWord,
+    key: &[u8],
+) -> Result<Option<RawWord>, MapLookupErr> {
+    let Some(tail) = read.object_slice(map_raw, TAG_BOXED) else {
+        if map_raw.tag() == TAG_BOXED
+            || map_raw
+                .as_overflow_ref()
+                .is_some_and(|(t, _)| t == TAG_BOXED)
+        {
+            return Err(MapLookupErr::Corrupt);
+        }
+        return Err(MapLookupErr::NotAMap);
+    };
+    let hdr = tail.first().ok_or(MapLookupErr::Corrupt)?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => map_get_binary_flatmap(read, tail, key),
+        HDR_HAMT_NODE => map_get_binary_hamt(read, tail, hdr, key),
+        _ => Err(MapLookupErr::NotAMap),
+    }
+}
+
+fn map_get_binary_flatmap(
+    read: &TurnRead<'_, '_>,
+    tail: &[RawWord],
+    key: &[u8],
+) -> Result<Option<RawWord>, MapLookupErr> {
+    let hdr = tail[0].0;
+    let arity = RawWord::header_payload(hdr);
+    if arity == 0 {
+        let keys_word = *tail.get(1).ok_or(MapLookupErr::Corrupt)?;
+        if keys_word != RawWord::EMPTY_TUPLE {
+            return Err(MapLookupErr::Corrupt);
+        }
+        return Ok(None);
+    }
+    if arity > MAX_FLATMAP_ARITY {
+        return Err(MapLookupErr::Corrupt);
+    }
+    let keys_word = *tail.get(1).ok_or(MapLookupErr::Corrupt)?;
+    let keys_tail = read
+        .object_slice(keys_word, TAG_TUPLE)
+        .ok_or(MapLookupErr::Corrupt)?;
+    let keys_hdr = keys_tail.first().ok_or(MapLookupErr::Corrupt)?.0;
+    if (keys_hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(keys_hdr) != arity {
+        return Err(MapLookupErr::Corrupt);
+    }
+    let keys = keys_tail.get(1..1 + arity).ok_or(MapLookupErr::Corrupt)?;
+    let vals = tail.get(2..2 + arity).ok_or(MapLookupErr::Corrupt)?;
+    for (idx, &k) in keys.iter().enumerate() {
+        if binary_eq_bytes(read, k, key)? {
+            return Ok(Some(vals[idx]));
+        }
+    }
+    Ok(None)
+}
+
+fn map_get_binary_hamt(
+    read: &TurnRead<'_, '_>,
+    head_tail: &[RawWord],
+    head_hdr: u64,
+    key: &[u8],
+) -> Result<Option<RawWord>, MapLookupErr> {
+    if (head_hdr & 0x1FF) != CHAMP_HEAD_LOW9 {
+        return Err(MapLookupErr::Corrupt);
+    }
+    if hamt_head_size(head_tail).is_none() {
+        return Err(MapLookupErr::Corrupt);
+    }
+    let view = decode_hamt_node(head_tail).ok_or(MapLookupErr::Corrupt)?;
+    let HamtNodeView::Champ {
+        datamap,
+        nodemap,
+        inline_kvs,
+        subnodes,
+        ..
+    } = view
+    else {
+        return Err(MapLookupErr::Corrupt);
+    };
+    let hash = binary_key_hash(key);
+    let bit = 1u32 << (hash & HAMT_MASK);
+    if (datamap & bit) != 0 {
+        let slot = (datamap & (bit - 1)).count_ones() as usize;
+        let pair = inline_kvs
+            .get(2 * slot..2 * slot + 2)
+            .ok_or(MapLookupErr::Corrupt)?;
+        return if binary_eq_bytes(read, pair[0], key)? {
+            Ok(Some(pair[1]))
+        } else {
+            Ok(None)
+        };
+    }
+    if (nodemap & bit) == 0 {
+        return Ok(None);
+    }
+    let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+    let subnode = *subnodes.get(node_slot).ok_or(MapLookupErr::Corrupt)?;
+    map_get_binary_hamt_deeper(read, subnode, key, hash, HAMT_BITS)
+}
+
+fn map_get_binary_hamt_deeper(
+    read: &TurnRead<'_, '_>,
+    mut node: RawWord,
+    key: &[u8],
+    hash: u64,
+    mut shift: u32,
+) -> Result<Option<RawWord>, MapLookupErr> {
+    loop {
+        let tail = read
+            .object_slice(node, TAG_BOXED)
+            .ok_or(MapLookupErr::Corrupt)?;
+        let view = decode_hamt_node(tail).ok_or(MapLookupErr::Corrupt)?;
+        match view {
+            HamtNodeView::Collision { inline_kvs, .. } => {
+                if shift < HAMT_MAX_SHIFT {
+                    return Err(MapLookupErr::Corrupt);
+                }
+                let (pairs, _) = inline_kvs.as_chunks::<2>();
+                for &[k, v] in pairs {
+                    if binary_eq_bytes(read, k, key)? {
+                        return Ok(Some(v));
+                    }
+                }
+                return Ok(None);
+            }
+            HamtNodeView::Champ {
+                datamap,
+                nodemap,
+                inline_kvs,
+                subnodes,
+                ..
+            } => {
+                if shift >= HAMT_MAX_SHIFT {
+                    return Err(MapLookupErr::Corrupt);
+                }
+                let bit = 1u32 << (hash.unbounded_shr(shift) & HAMT_MASK);
+                if (datamap & bit) != 0 {
+                    let slot = (datamap & (bit - 1)).count_ones() as usize;
+                    let pair = inline_kvs
+                        .get(2 * slot..2 * slot + 2)
+                        .ok_or(MapLookupErr::Corrupt)?;
+                    return if binary_eq_bytes(read, pair[0], key)? {
+                        Ok(Some(pair[1]))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                if (nodemap & bit) == 0 {
+                    return Ok(None);
+                }
+                let node_slot = (nodemap & (bit - 1)).count_ones() as usize;
+                node = *subnodes.get(node_slot).ok_or(MapLookupErr::Corrupt)?;
+                shift += HAMT_BITS;
+            }
+        }
+    }
+}
+
+// ============================================================================
 // 32-Way CHAMP `HamtWalk` (`erts_internal:map_next/3` & `maps:keys`/`maps:values`)
 // ============================================================================
 

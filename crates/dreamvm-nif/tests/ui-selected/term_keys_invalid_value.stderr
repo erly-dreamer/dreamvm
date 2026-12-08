@@ -1,0 +1,5 @@
+error: `keys` must be "atom" or "binary"
+ --> tests/ui-selected/term_keys_invalid_value.rs:4:15
+  |
+4 | #[term(keys = "integer")]
+  |               ^^^^^^^^^

@@ -1,0 +1,11 @@
+error: `#[term(keys = "...")]` on an enum requires at least one map-shaped named variant (not `#[term(tuple)]`)
+  --> tests/ui-selected/term_keys_all_tuple_named_variants.rs:4:1
+   |
+ 4 | / #[term(keys = "binary")]
+ 5 | | enum AllTupleNamed {
+ 6 | |     #[term(tuple)]
+ 7 | |     A { x: u32, y: u32 },
+ 8 | |     #[term(tuple)]
+ 9 | |     B { z: i64 },
+10 | | }
+   | |_^

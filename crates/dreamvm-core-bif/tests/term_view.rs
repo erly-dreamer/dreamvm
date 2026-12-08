@@ -659,3 +659,105 @@ fn turn_read_sees_terms_this_call_spilled_or_pinned() {
         assert_eq!(read.tuple_arity(read.brand(keys)), Some(3));
     });
 }
+
+// ===========================================================================
+// MapView::get_binary and get_str
+// ===========================================================================
+
+#[test]
+fn map_view_get_binary_flatmap() {
+    let vm = Vm::new();
+    vm.in_each_space(
+        |env| {
+            let k = env.alloc_binary(b"name").unwrap();
+            let v = BifVal::small(42);
+            env.alloc_map_from_pairs_val(&[(k, v)]).unwrap()
+        },
+        |env, map_val| {
+            let TermView::Map(mv) = env.view(map_val) else {
+                panic!("expected map");
+            };
+            assert_eq!(mv.get_binary(b"name").map(|v| v.as_small()), Some(Some(42)));
+            assert!(mv.get_binary(b"nope").is_none());
+            assert_eq!(mv.get_str("name").map(|v| v.as_small()), Some(Some(42)));
+        },
+    );
+}
+
+#[test]
+fn map_view_get_binary_hamt() {
+    let vm = Vm::new();
+    let mut owner = RegionOwner::with_capacity(65_536, 4096);
+    vm.call(&mut owner, |env| {
+        let mut pairs = Vec::new();
+        for i in 0..40u32 {
+            let key = env.alloc_binary(format!("k{i}").as_bytes()).unwrap();
+            pairs.push((key, BifVal::small(i as i64)));
+        }
+        let map = env.alloc_map_from_pairs_val(&pairs).unwrap();
+        let TermView::Map(mv) = env.view(map) else {
+            panic!("expected map");
+        };
+        for i in 0..40u32 {
+            let found = mv.get_binary(format!("k{i}").as_bytes());
+            assert!(
+                found.is_some_and(|v| v.as_small() == Some(i as i64)),
+                "k{i} not found"
+            );
+        }
+        assert!(mv.get_binary(b"missing").is_none());
+    });
+}
+
+#[test]
+fn map_view_get_binary_overflow() {
+    let vm = Vm::new();
+    vm.call(&mut RegionOwner::with_capacity(1, 0), |env| {
+        env.ctx.heap.young_top = 1;
+        let k = env.alloc_binary(b"x").unwrap();
+        assert_eq!(k.raw().tag(), TAG_OVERFLOW);
+        let v = BifVal::small(7);
+        let map = env.alloc_map_from_pairs_val(&[(k, v)]).unwrap();
+        assert_eq!(map.raw().tag(), TAG_OVERFLOW);
+        let TermView::Map(mv) = env.view(map) else {
+            panic!("expected map");
+        };
+        assert_eq!(mv.get_binary(b"x").map(|v| v.as_small()), Some(Some(7)));
+    });
+}
+
+#[test]
+fn map_view_get_binary_shifted_sub_bin() {
+    let vm = Vm::new();
+    vm.call(&mut RegionOwner::with_capacity(4096, 256), |env| {
+        let root = env.alloc_binary(&[0xFF, 0x0F, 0xF0]).unwrap();
+        let sub_raw = alloc_sub_bin_raw(&mut env.ctx.heap, 0, 4, root.raw(), 0, 2).unwrap();
+        let sub = BifVal::from_raw_unchecked_call(sub_raw);
+        let v = BifVal::small(99);
+        let map = env.alloc_map_from_pairs_val(&[(sub, v)]).unwrap();
+        let TermView::Map(mv) = env.view(map) else {
+            panic!("expected map");
+        };
+        let expected = [0xFFu8 << 4, (0x0Fu8 << 4) | (0xF0u8 >> 4)];
+        assert_eq!(
+            mv.get_binary(&expected).map(|v| v.as_small()),
+            Some(Some(99))
+        );
+    });
+}
+
+#[test]
+fn map_view_get_binary_non_byte_bitstring_key() {
+    let vm = Vm::new();
+    vm.call(&mut RegionOwner::with_capacity(4096, 256), |env| {
+        let root = env.alloc_binary(b"abc").unwrap();
+        let sub_raw = alloc_sub_bin_raw(&mut env.ctx.heap, 4, 0, root.raw(), 0, 2).unwrap();
+        let sub = BifVal::from_raw_unchecked_call(sub_raw);
+        let v = BifVal::small(1);
+        let map = env.alloc_map_from_pairs_val(&[(sub, v)]).unwrap();
+        let TermView::Map(mv) = env.view(map) else {
+            panic!("expected map");
+        };
+        assert!(mv.get_binary(b"ab").is_none());
+    });
+}

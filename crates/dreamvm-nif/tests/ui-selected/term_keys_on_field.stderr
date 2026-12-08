@@ -1,0 +1,6 @@
+error: `#[term(keys = "...")]` belongs on the struct or enum container, not on a field
+ --> tests/ui-selected/term_keys_on_field.rs:5:5
+  |
+5 | /     #[term(keys = "binary")]
+6 | |     host: String,
+  | |________________^

@@ -1,4 +1,4 @@
-error: unknown `#[term(...)]` option; recognized options are `tuple`, `tag = "..."`, `rename = "..."`, `default`, and `byte_list`, each valid only where the derive supports it
+error: unknown `#[term(...)]` option; recognized options are `tuple`, `tag = "..."`, `rename = "..."`, `keys = "..."`, `default`, and `byte_list`, each valid only where the derive supports it
  --> tests/ui-selected/term_untagged_removed.rs:4:8
   |
 4 | #[term(untagged)]
