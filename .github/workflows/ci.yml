@@ -1,7 +1,8 @@
 ---
 # DREAM CI -- v0.1
 #
-# Jobs on every push, pull request against main, and manual dispatch:
+# Manual-only dispatch to control GitHub Actions minutes. Choose which suites
+# to run from the Actions "Run workflow" menu:
 #
 #   preflight                 `just preflight`: the full local CI sweep (build,
 #                             clippy -D warnings, nextest, doctest, SDK
@@ -14,11 +15,9 @@
 #   core JIT and ordinary CLI clippy and interpreter/JIT differential tests
 #                             for dreamvm-core-jit, then the ordinary CLI
 #                             scalar-binary differential against pinned OTP.
-#
-# The acceptance job runs only on the nightly schedule and manual dispatch:
-# it boots a 3-node DREAM cluster of real OS processes over TLS dist plus the
-# wider Phoenix / LiveView assembly and CLI build differentials, which is too
-# heavy for the per-push gate.
+#   acceptance                3-node DREAM cluster over TLS dist plus Phoenix
+#                             / LiveView assembly and CLI build differentials
+#                             (unchecked by default; enable when qualifying).
 #
 # Toolchain contract: every plain `cargo` step resolves through
 # rust-toolchain.toml, which pins the exact compiler (1.100.0) used to develop
@@ -40,15 +39,20 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - "**"
-  pull_request:
-    branches:
-      - main
-  schedule:
-    - cron: "0 4 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      run_preflight:
+        description: "Run full preflight sweep (just preflight)"
+        type: boolean
+        default: true
+      run_alloc_and_jit:
+        description: "Run allocation-origin safety and core JIT / CLI jobs"
+        type: boolean
+        default: true
+      run_acceptance:
+        description: "Run gated acceptance suite (just acceptance)"
+        type: boolean
+        default: false
 
 # These jobs build and test checked-out code; nothing here publishes.
 permissions:
@@ -67,9 +71,7 @@ concurrency:
 jobs:
   preflight:
     name: preflight
-    # Push / PR / dispatch run the full sweep. The nightly schedule carries
-    # only the acceptance job below; it does not re-run preflight.
-    if: github.event_name != 'schedule'
+    if: ${{ inputs.run_preflight }}
     runs-on: ubuntu-latest
 
     steps:
@@ -110,7 +112,7 @@ jobs:
   # checks live in .github/workflows/miri.yml for manual pre-release runs.
   allocation-origin-evidence:
     name: allocation-origin safety (dreamvm-alloc)
-    if: github.event_name != 'schedule'
+    if: ${{ inputs.run_alloc_and_jit }}
     runs-on: ubuntu-latest
 
     steps:
@@ -137,7 +139,7 @@ jobs:
   # installation is available.
   unsafe-jit:
     name: core JIT and ordinary CLI
-    if: github.event_name != 'schedule'
+    if: ${{ inputs.run_alloc_and_jit }}
     runs-on: ubuntu-latest
     # Direct cargo steps on crates that drive BEAM execution share the
     # production interpreter thread stack (see CONTRIBUTING.md).
@@ -182,7 +184,7 @@ jobs:
   # than self-skipping green.
   acceptance:
     name: acceptance (cluster + Phoenix assembly differentials)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: ${{ inputs.run_acceptance }}
     runs-on: ubuntu-latest
 
     steps:

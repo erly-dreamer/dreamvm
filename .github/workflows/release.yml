@@ -1,11 +1,13 @@
 ---
 # Actions use full commit pins. Resolve annotated version tags to their
 # commits with git ls-remote ("refs/tags/<ref>^{}") when updating a pin.
+# Manual-only dispatch to avoid automatic runner usage on pushes/tags.
+# Leave create_draft_release unchecked for a dry run (uploads release-bundle
+# artifact), or check it after pushing tag v<version> to create/update the
+# draft GitHub Release.
 name: Draft release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
@@ -13,6 +15,11 @@ on:
         type: string
         required: false
         default: ""
+      create_draft_release:
+        description: "Create/update draft GitHub Release for tag v<version> (leave off for dry-run artifact)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -29,6 +36,8 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify release version
+        id: verify
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
@@ -63,16 +73,13 @@ jobs:
             exit 1
           fi
 
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            version="${GITHUB_REF_NAME#v}"
-          else
-            version="${INPUT_VERSION:-$workspace_version}"
-            version="${version#v}"
-          fi
+          version="${INPUT_VERSION:-$workspace_version}"
+          version="${version#v}"
           if [[ "$version" != "$workspace_version" ]]; then
             printf '::error::Release version %q must match Cargo.toml (%s)\n' "$version" "$workspace_version"
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           {
             echo "VERSION=$version"
             echo "ARCHIVE=dreamvm-v${version}-${TARGET}"
@@ -149,12 +156,12 @@ jobs:
           sha256sum -c SHA256SUMS
 
       - name: Create or update draft release
-        if: github.event_name == 'push'
+        if: ${{ inputs.create_draft_release }}
         working-directory: release-bundle
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.build.outputs.version }}
         run: |
           if draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"; then
             if [[ "$draft" != true ]]; then
@@ -168,7 +175,7 @@ jobs:
           fi
 
       - name: Upload dry-run release bundle
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ !inputs.create_draft_release }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-bundle
