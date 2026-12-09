@@ -21,13 +21,14 @@ use super::placement::{
     tcache_flag,
 };
 use crate::account;
+use spin::Mutex;
 use std::{
     alloc::Layout,
     cell::Cell,
     ffi::{c_int, c_uint, c_void},
     ptr,
     sync::{
-        Mutex, OnceLock,
+        OnceLock,
         atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering},
     },
 };
@@ -96,9 +97,7 @@ fn ready() -> bool {
 
 #[cold]
 fn initialize() -> bool {
-    let _serial = INIT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = INIT.lock();
     match STATE.load(Ordering::Acquire) {
         READY => return true,
         FAILED => return false,
@@ -279,9 +278,7 @@ pub(super) fn arena_count() -> Option<usize> {
 
 #[cold]
 fn create_arena(slot: u16) -> u32 {
-    let _serial = ARENAS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = ARENAS.lock();
     let placement = account::placement(slot);
     if placement != 0 {
         return placement;

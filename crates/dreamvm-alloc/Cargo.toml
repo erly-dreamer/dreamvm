@@ -32,6 +32,7 @@ count-allocations = []
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"] }
 allocator-api2 = { version = "0.2.21" }
+spin = { version = "0.9", default-features = false, features = ["spin_mutex"] }
 
 [target.'cfg(all(unix, target_pointer_width = "64"))'.dependencies]
 tikv-jemalloc-sys = { version = "0.6.1", optional = true }

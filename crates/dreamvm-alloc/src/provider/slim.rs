@@ -9,10 +9,8 @@
 
 use allocator_api2::alloc::System;
 use hashbrown::{HashTable, hash_table};
-use std::sync::{
-    Mutex, MutexGuard,
-    atomic::{AtomicU16, Ordering},
-};
+use spin::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 // Splitting the index across shards lets threads freeing unrelated blocks
 // take different locks.
@@ -53,6 +51,10 @@ type Entries = HashTable<Entry, System>;
 // Each shard gets its own cache lines, so threads locking neighbouring shards
 // do not contend on the same line. 128 bytes covers CPUs that fetch adjacent
 // line pairs.
+//
+// `spin::Mutex` never allocates on first lock: on macOS `std::sync::Mutex`
+// boxes its pthread mutex through the global allocator, which would re-enter
+// `Allocator::alloc` while the tracked origin is active.
 #[repr(align(128))]
 struct Shard(Mutex<Entries>);
 
@@ -71,12 +73,7 @@ impl SlimIndex {
     }
 
     fn shard(&self, hash: u64) -> MutexGuard<'_, Entries> {
-        // A panic while holding a shard lock would mean unwinding out of the
-        // allocator, so a poisoned lock cannot happen in a working process.
-        match self.shards[shard_of(hash)].0.lock() {
-            Ok(guard) => guard,
-            Err(_) => std::process::abort(),
-        }
+        self.shards[shard_of(hash)].0.lock()
     }
 
     fn may_track(&self, hash: u64) -> bool {

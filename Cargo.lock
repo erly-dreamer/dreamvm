@@ -1235,6 +1235,7 @@ dependencies = [
  "allocator-api2",
  "hashbrown 0.17.1",
  "libc",
+ "spin",
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
 ]

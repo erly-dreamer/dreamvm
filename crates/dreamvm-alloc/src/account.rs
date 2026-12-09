@@ -11,12 +11,13 @@
 //! handles keep the account alive themselves. A recycled slot keeps whatever
 //! placement state the provider attached to it.
 
+use spin::{Mutex, MutexGuard};
 #[cfg(all(feature = "jemalloc", unix, target_pointer_width = "64"))]
 use std::sync::atomic::AtomicU32;
 use std::{
     cell::Cell,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -306,10 +307,8 @@ pub(crate) fn set_placement(slot: u16, word: u32) {
         .store(word, Ordering::Release);
 }
 
-fn lock() -> std::sync::MutexGuard<'static, Table> {
-    TABLE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock() -> MutexGuard<'static, Table> {
+    TABLE.lock()
 }
 
 /// The slot table has no free slot left.
