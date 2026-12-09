@@ -781,7 +781,8 @@ fn metadata_to_file_info(meta: &std::fs::Metadata, time_format: FileTimeFormat) 
 /// `st_gid` against the process's effective UID/GID, matching
 /// `efile_read_handle_info` in `erts/emulator/nifs/unix/unix_prim_file.c`.
 #[cfg(unix)]
-pub(crate) fn unix_mode_access(mode: u32, uid: u32, gid: u32) -> Access {
+pub(crate) fn unix_mode_access(mode: impl Into<u32>, uid: u32, gid: u32) -> Access {
+    let mode = mode.into();
     let (read_bit, write_bit) = if uid == rustix::process::geteuid().as_raw() {
         (0o400, 0o200)
     } else if gid == rustix::process::getegid().as_raw() {
@@ -807,12 +808,16 @@ pub(crate) const fn otp_u32_field(value: u64) -> u32 {
 /// Build a [`FileInfo`] directly from a `rustix::fs::Stat` record (e.g. from
 /// `statat` or `fstat` against a confined capability directory descriptor),
 /// matching [`metadata_to_file_info`] on Unix.
+// `rustix::fs::Stat` field widths vary across Unix targets (`st_nlink` is `u64`
+// on x86_64-linux, `u32` on aarch64-linux, `u16` on macOS; `st_mode` is `u16`
+// and `st_dev`/`st_rdev` are `i32` on macOS).
 #[cfg(unix)]
+#[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
 pub(crate) fn unix_stat_to_file_info(
     st: &rustix::fs::Stat,
     time_format: FileTimeFormat,
 ) -> FileInfo {
-    let mode = st.st_mode;
+    let mode = u32::from(st.st_mode);
     let file_type = match rustix::fs::FileType::from_raw_mode(st.st_mode) {
         rustix::fs::FileType::Symlink => FileType::Symlink,
         rustix::fs::FileType::Directory => FileType::Directory,
@@ -836,9 +841,9 @@ pub(crate) fn unix_stat_to_file_info(
         mtime: Some(mtime),
         ctime: Some(ctime),
         mode: Some(mode),
-        links: Some(otp_u32_field(st.st_nlink)),
-        major_device: Some(u64::from(otp_u32_field(st.st_dev))),
-        minor_device: Some(u64::from(otp_u32_field(st.st_rdev))),
+        links: Some(otp_u32_field(u64::from(st.st_nlink))),
+        major_device: Some(u64::from(otp_u32_field(st.st_dev as u64))),
+        minor_device: Some(u64::from(otp_u32_field(st.st_rdev as u64))),
         inode: Some(u64::from(otp_u32_field(st.st_ino))),
         uid: Some(st.st_uid),
         gid: Some(st.st_gid),
