@@ -21,7 +21,7 @@ and link it once.
 
 ```sh
 plugin_checkout="$HOME/.local/share/dreamvm-plugin"
-git clone --filter=blob:none --sparse https://github.com/erly-dreamer/dreamvm.git "$plugin_checkout"
+git clone --depth=1 --filter=blob:none --sparse https://github.com/erly-dreamer/dreamvm.git "$plugin_checkout"
 git -C "$plugin_checkout" sparse-checkout set mise-dream
 mise plugins link dream "$plugin_checkout/mise-dream"
 ```
