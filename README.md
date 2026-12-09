@@ -1,4 +1,4 @@
-# DREAM
+# DreamVM
 
 **DREAM** (Daniel's Rusty Erlang Abstract Machine) is a BEAM virtual machine
 written in safe Rust that runs Erlang, Elixir, and Gleam applications
