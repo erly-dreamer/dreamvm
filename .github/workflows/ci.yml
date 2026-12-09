@@ -73,8 +73,17 @@ jobs:
     name: preflight
     if: ${{ inputs.run_preflight }}
     runs-on: ubuntu-latest
+    env:
+      # Keep target/ within GitHub-hosted runner disk limits during trybuild/nextest.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Check out dreamvm
         # actions/checkout v4
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -186,8 +195,16 @@ jobs:
     name: acceptance (cluster + Phoenix assembly differentials)
     if: ${{ inputs.run_acceptance }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Check out dreamvm
         # actions/checkout v4
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

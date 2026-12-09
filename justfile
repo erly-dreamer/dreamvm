@@ -409,6 +409,7 @@ _acceptance-dev-runtime: _guard-cargo-target
     # the harness serving an old beam -- e.g. a new `handle_event` clause is
     # absent, so the LV crashes FunctionClauseError and the test times out.
     rm -f acceptance/phoenix_app/.mix/compile.lock
+    test -d acceptance/phoenix_app/deps/phoenix || (cd acceptance/phoenix_app && MIX_ENV=prod HEX_OFFLINE=1 mise exec -- mix deps.get)
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
     rm -f acceptance/phoenix_app/.mix/compile.lock
     test -f acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app
