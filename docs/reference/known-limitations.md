@@ -86,6 +86,9 @@ memory the socket uses. Use `inet:getstat/1,2` for traffic counters. The
 averages can differ from OTP's, as described in the
 [implementation differences](otp-implementation-differences.md).
 
+On macOS, `inet:getifaddrs/0` and `net:getifaddrs/0` use the host's interface
+list. The modern `socket:ioctl/*` interface request table is available on Linux.
+
 ### Network namespace paths
 
 On Linux, a `netns` option makes the runtime open the namespace path. `gen_tcp`,

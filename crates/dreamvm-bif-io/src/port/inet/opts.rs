@@ -53,6 +53,7 @@ const NETNS: u8 = 38;
 const SHOW_ECONNRESET: u8 = 39;
 const LINE_DELIM: u8 = 40;
 pub(super) const TCLASS: u8 = 41;
+#[cfg(target_os = "linux")]
 const BIND_TO_DEVICE: u8 = 42;
 const RECVTOS: u8 = 43;
 const RECVTCLASS: u8 = 44;

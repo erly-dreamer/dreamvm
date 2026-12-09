@@ -760,10 +760,9 @@ mod tests {
             .expect("write include");
 
         let gate = tmp.path().join("gate.config");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
+        nix::unistd::mkfifo(
             &gate,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         )
         .expect("mkfifo gate");
 

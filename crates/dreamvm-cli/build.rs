@@ -24,10 +24,12 @@ fn main() {
     // `dreamvm dev`, `run`, and `test` load leaf `cdylib`s into this executable.
     // Leaves receive all host callbacks via `DreamDevHostVtable` in
     // `__dreamvm_dev_register`; the only symbol resolved via `dlsym(RTLD_DEFAULT, ...)`
-    // is `__DREAMVM_DEV_HOST_ALLOC`. Export only that symbol via `--dynamic-list`
-    // instead of `--export-dynamic` to keep `.dynstr` lean.
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if std::env::var_os("CARGO_CFG_UNIX").is_some() && target_os != "macos" && target_os != "ios" {
+    // is `__DREAMVM_DEV_HOST_ALLOC`. Mach-O adds a leading underscore to
+    // the linker spelling of the symbol.
+    let target_vendor = std::env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
+    if target_vendor == "apple" {
+        println!("cargo:rustc-link-arg-bin=dreamvm=-Wl,-exported_symbol,___DREAMVM_DEV_HOST_ALLOC");
+    } else if std::env::var_os("CARGO_CFG_UNIX").is_some() {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
         let exports_path = out_dir.join("dreamvm_host_exports.syms");
         write_if_changed(&exports_path, b"{\n  __DREAMVM_DEV_HOST_ALLOC;\n};\n");

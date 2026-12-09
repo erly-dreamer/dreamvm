@@ -117,7 +117,7 @@ fn reopen_log_on_sighup() {
             };
             tracing::info!(
                 "SIGHUP received -- stderr {}; fd reopen skipped \
-                 (fd 2 is not a named file, or not on Linux)",
+                 (fd 2 has no supported log path)",
                 if flushed {
                     "flushed"
                 } else {
@@ -132,32 +132,37 @@ fn reopen_log_on_sighup() {
 }
 
 /// Reopen stderr (fd 2) on the same path it currently points to.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
     use rustix::fs::{Mode, OFlags, open};
     use rustix::stdio::dup2_stderr;
+    use std::io::Write as _;
 
     #[cfg(target_os = "linux")]
     let log_path = {
-        let link = std::fs::read_link("/proc/self/fd/2")?;
-        // Sockets, pipes, and anon inodes resolve to non-absolute
-        // `kind:[id]` strings, so the absolute check below already excludes
-        // every unnamed stderr target; what survives names a file path.
-        if !link.is_absolute() {
+        let path = std::fs::read_link("/proc/self/fd/2")?;
+        // Pipes, sockets, and anonymous inodes resolve to non-absolute strings.
+        if !path.is_absolute() {
             return Ok(false);
         }
-        link
+        path
     };
-    #[cfg(not(target_os = "linux"))]
-    {
-        return Ok(false);
-    }
+    #[cfg(target_vendor = "apple")]
+    let log_path = {
+        use std::os::unix::ffi::OsStrExt as _;
 
-    {
-        use std::io::Write as _;
-        let _ = std::io::stderr().flush();
-    }
+        use rustix::fs::{FileType, fstat, getpath};
+        use rustix::stdio::stderr;
 
+        let fd = stderr();
+        if FileType::from_raw_mode(fstat(fd)?.st_mode) != FileType::RegularFile {
+            return Ok(false);
+        }
+        let path = getpath(fd)?;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()))
+    };
+
+    let _ = std::io::stderr().flush();
     let new_fd = open(
         log_path.as_os_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
@@ -166,6 +171,11 @@ pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
 
     dup2_stderr(new_fd).map_err(std::io::Error::from)?;
     Ok(true)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// How a launcher's VM routes a handled SIGTERM, during its boot and after.

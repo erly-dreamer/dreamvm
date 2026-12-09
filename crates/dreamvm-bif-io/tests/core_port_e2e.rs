@@ -863,6 +863,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
                 },
             )
             .expect("spawn /bin/sleep 60");
+        #[cfg(target_os = "linux")]
         let os_pid = host
             .port_name_and_os_pid(sleep_port)
             .and_then(|(_, pid)| pid)
@@ -1028,11 +1029,14 @@ fn inet_option_replies_match_the_pinned_drivers() {
     use dreamvm_bif_io::InetProto;
     use inet_req::{BIND, GETOPTS, MAGIC, OPEN, SETOPTS};
 
+    #[cfg(target_os = "linux")]
     const MULTICAST_IF: u8 = 11;
     const ACTIVE: u8 = 22;
+    #[cfg(target_os = "linux")]
     const MODE: u8 = 24;
     const UNKNOWN: u8 = 200;
     let rec = |code: u8, value: i32| [&[code][..], &value.to_be_bytes()].concat();
+    #[cfg(target_os = "linux")]
     let raw = |level: i32, name: i32| {
         let header = [34];
         let len = 4i32.to_be_bytes();

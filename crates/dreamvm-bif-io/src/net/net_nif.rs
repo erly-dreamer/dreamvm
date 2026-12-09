@@ -16,6 +16,14 @@ pub(crate) fn errno_name(errno: i32) -> &'static str {
     }
 }
 
+fn last_errno_name() -> &'static str {
+    errno_name(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO),
+    )
+}
+
 /// Read the full OS hostname using `gethostname(2)`.
 pub(crate) fn hostname_bytes() -> Result<([u8; 256], usize), &'static str> {
     let mut buf = [0u8; 256];
@@ -23,8 +31,7 @@ pub(crate) fn hostname_bytes() -> Result<([u8; 256], usize), &'static str> {
     // NUL-terminates when there is room. The buffer outlives the call.
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if rc != 0 {
-        // SAFETY: reading the thread-local errno is always sound.
-        return Err(errno_name(unsafe { *libc::__errno_location() }));
+        return Err(last_errno_name());
     }
     let nul = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
     Ok((buf, nul))
@@ -402,8 +409,7 @@ pub(crate) fn host_if_name2index(name: &std::ffi::CStr) -> Result<u32, &'static 
     // SAFETY: `name` is a valid NUL-terminated C string.
     let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if idx == 0 {
-        // SAFETY: reading thread-local errno immediately after failure.
-        Err(errno_name(unsafe { *libc::__errno_location() }))
+        Err(last_errno_name())
     } else {
         Ok(idx)
     }
@@ -443,8 +449,7 @@ pub(crate) fn selected_if_names_host() -> SelectedIfNamesHost {
     // SAFETY: `if_nameindex` allocates a NUL-sentinel-terminated array guarded by `IfNameIndexArray`.
     let head = unsafe { libc::if_nameindex() };
     if head.is_null() {
-        // SAFETY: reading thread-local errno is always sound.
-        return SelectedIfNamesHost::Error(errno_name(unsafe { *libc::__errno_location() }));
+        return SelectedIfNamesHost::Error(last_errno_name());
     }
     let owner = IfNameIndexArray(head);
     let mut entries = Vec::new();
@@ -631,26 +636,47 @@ pub(crate) fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
 
 pub(crate) fn selected_hatype_name(value: u16) -> Option<&'static str> {
     match value {
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_NETROM => Some("netrom"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_ETHER => Some("ether"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_EETHER => Some("eether"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_AX25 => Some("ax25"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_PRONET => Some("pronet"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_CHAOS => Some("chaos"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_IEEE802 => Some("ieee802"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_ARCNET => Some("arcnet"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_APPLETLK => Some("appletlk"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_DLCI => Some("dlci"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_ATM => Some("atm"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_METRICOM => Some("metricom"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_IEEE1394 => Some("ieee1394"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_EUI64 => Some("eui64"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_INFINIBAND => Some("infiniband"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_TUNNEL => Some("tunnel"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_TUNNEL6 => Some("tunnel6"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_LOOPBACK => Some("loopback"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_LOCALTLK => Some("localtlk"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_NONE => Some("none"),
+        #[cfg(target_os = "linux")]
         libc::ARPHRD_VOID => Some("void"),
         _ => None,
     }
@@ -658,13 +684,21 @@ pub(crate) fn selected_hatype_name(value: u16) -> Option<&'static str> {
 
 pub(crate) fn selected_pkttype_name(value: u8) -> Option<&'static str> {
     match value {
+        #[cfg(target_os = "linux")]
         libc::PACKET_HOST => Some("host"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_BROADCAST => Some("broadcast"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_MULTICAST => Some("multicast"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_OTHERHOST => Some("otherhost"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_OUTGOING => Some("outgoing"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_LOOPBACK => Some("loopback"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_USER => Some("user"),
+        #[cfg(target_os = "linux")]
         libc::PACKET_KERNEL => Some("kernel"),
         _ => None,
     }
@@ -700,7 +734,7 @@ pub(crate) fn canonical_hostname(host: &str) -> Option<String> {
     canonical.filter(|name| !name.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::selected_hatype_name;
 

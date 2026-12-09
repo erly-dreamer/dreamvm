@@ -5,6 +5,8 @@
 # Leave create_draft_release unchecked for a dry run (uploads release-bundle
 # artifact), or check it after pushing tag v<version> to create/update the
 # draft GitHub Release.
+# Select individual targets to rebuild only their archives. Draft updates
+# retain the checksums of archives produced by earlier runs.
 name: Draft release
 
 on:
@@ -20,6 +22,18 @@ on:
         type: boolean
         required: false
         default: false
+      build_linux_x86_64:
+        description: "Build Linux x86_64 (x86_64-unknown-linux-gnu)"
+        type: boolean
+        default: true
+      build_linux_aarch64:
+        description: "Build Linux ARM64 (aarch64-unknown-linux-gnu)"
+        type: boolean
+        default: true
+      build_macos_aarch64:
+        description: "Build macOS Apple Silicon (aarch64-apple-darwin)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -33,21 +47,46 @@ defaults:
     shell: bash
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Select release targets
+        id: matrix
+        env:
+          BUILD_LINUX_X86_64: ${{ inputs.build_linux_x86_64 }}
+          BUILD_LINUX_AARCH64: ${{ inputs.build_linux_aarch64 }}
+          BUILD_MACOS_AARCH64: ${{ inputs.build_macos_aarch64 }}
+        run: |
+          matrix="$(jq -cn '{
+            include: [
+              if env.BUILD_LINUX_X86_64 == "true" then
+                {target: "x86_64-unknown-linux-gnu", runner: "ubuntu-latest"}
+              else empty end,
+              if env.BUILD_LINUX_AARCH64 == "true" then
+                {target: "aarch64-unknown-linux-gnu", runner: "ubuntu-24.04-arm"}
+              else empty end,
+              if env.BUILD_MACOS_AARCH64 == "true" then
+                {target: "aarch64-apple-darwin", runner: "macos-15"}
+              else empty end
+            ]
+          }')"
+          if [[ "$(jq '.include | length' <<< "$matrix")" == 0 ]]; then
+            echo "::error::Select at least one target to build"
+            exit 1
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     outputs:
       version: ${{ steps.verify.outputs.version }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            runner: macos-14
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       ERL_CRASH_DUMP: /dev/null
       TARGET: ${{ matrix.target }}
@@ -140,6 +179,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: draft-release-v${{ needs.build.outputs.version }}
+      cancel-in-progress: false
+    env:
+      TAG: v${{ needs.build.outputs.version }}
 
     steps:
       - name: Download release tarballs
@@ -149,11 +193,53 @@ jobs:
           path: release-bundle
           merge-multiple: true
 
+      - name: Read existing draft checksums
+        id: draft
+        if: ${{ inputs.create_draft_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          releases="$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]')"
+          if jq -e 'any(.[]; .draft == false)' <<< "$releases" > /dev/null; then
+            echo "::error::Release $TAG is already published"
+            exit 1
+          fi
+          case "$(jq 'length' <<< "$releases")" in
+            0) echo "exists=false" >> "$GITHUB_OUTPUT" ;;
+            1)
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              if jq -e 'any(.[0].assets[]; .name == "SHA256SUMS")' <<< "$releases" > /dev/null; then
+                gh release download "$TAG" --pattern SHA256SUMS --output "$RUNNER_TEMP/existing-SHA256SUMS"
+              fi
+              ;;
+            *)
+              echo "::error::Multiple draft releases match $TAG"
+              exit 1
+              ;;
+          esac
+
       - name: Generate and verify checksums
         working-directory: release-bundle
         run: |
-          sha256sum dreamvm-v*.tar.gz > SHA256SUMS
-          sha256sum -c SHA256SUMS
+          existing="$RUNNER_TEMP/existing-SHA256SUMS"
+          if [[ -f "$existing" ]]; then
+            current="$RUNNER_TEMP/current-SHA256SUMS"
+            sha256sum dreamvm-v*.tar.gz > "$current"
+            awk -v prefix="dreamvm-$TAG-" '
+              NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ ||
+              index($2, prefix) != 1 || $2 !~ /^[A-Za-z0-9._+-]+[.]tar[.]gz$/ {
+                print "::error::Invalid SHA256SUMS entry" > "/dev/stderr"
+                exit 1
+              }
+              { sums[$2] = $1 "  " $2 }
+              END { for (archive in sums) print sums[archive] }
+            ' "$existing" "$current" | LC_ALL=C sort -k2,2 > SHA256SUMS
+          else
+            sha256sum dreamvm-v*.tar.gz > SHA256SUMS
+          fi
+          sha256sum -c --strict --ignore-missing SHA256SUMS
 
       - name: Create or update draft release
         if: ${{ inputs.create_draft_release }}
@@ -161,13 +247,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: v${{ needs.build.outputs.version }}
+          DRAFT_EXISTS: ${{ steps.draft.outputs.exists }}
         run: |
-          if draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft')"; then
-            if [[ "$draft" != true ]]; then
-              echo "::error::Release $TAG is already published"
-              exit 1
-            fi
+          if [[ "$DRAFT_EXISTS" == true ]]; then
             gh release upload "$TAG" --clobber dreamvm-v*.tar.gz SHA256SUMS
           else
             gh release create "$TAG" --draft --verify-tag --title "DREAM $TAG" \

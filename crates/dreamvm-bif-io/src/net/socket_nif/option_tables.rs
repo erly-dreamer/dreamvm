@@ -23,12 +23,14 @@ pub(crate) enum OptShape {
     Int,
     /// An `unsigned int`, as `GET_UINT` accepts it. `TCP_USER_TIMEOUT` is the
     /// only option OTP reads this way.
+    #[cfg(target_os = "linux")]
     Uint,
     /// A NUL-padded string written from a charlist or a binary of at most
     /// `write_max - 1` bytes and read back as a charlist from a `read_max`-byte
     /// buffer. OTP gives `SO_BINDTODEVICE` one more byte to read than to write.
     /// `strip_nul` drops a trailing NUL the kernel reported, which OTP does for
     /// `TCP_CONGESTION` and not for `SO_BINDTODEVICE`.
+    #[cfg(target_os = "linux")]
     Str {
         write_max: usize,
         read_max: usize,
@@ -128,6 +130,7 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
         libc::SO_ACCEPTCONN,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "bindtodevice",
         libc::SOL_SOCKET,
@@ -164,6 +167,7 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
         libc::SO_OOBINLINE,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "passcred",
         libc::SOL_SOCKET,
@@ -174,12 +178,14 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
     // `prim_socket.erl` itself reports `{socket, peek_off}` unsupported on
     // every host, because `recv` with the `peek` flag can loop forever while
     // a peek offset is set. The option still reads and writes.
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "peek_off",
         libc::SOL_SOCKET,
         libc::SO_PEEK_OFF,
         OptShape::Int
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "priority",
         libc::SOL_SOCKET,
@@ -219,6 +225,7 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
         libc::SO_TIMESTAMP,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "timestampns",
         libc::SOL_SOCKET,
@@ -229,6 +236,7 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
 
 /// `IPPROTO_IP` options with a plain value.
 pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "freebind",
         libc::IPPROTO_IP,
@@ -241,7 +249,9 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         libc::IP_HDRINCL,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!("minttl", libc::IPPROTO_IP, libc::IP_MINTTL, OptShape::Int),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "mtu",
         libc::IPPROTO_IP,
@@ -249,6 +259,7 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         OptShape::Int,
         read_only
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "multicast_all",
         libc::IPPROTO_IP,
@@ -267,6 +278,7 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         libc::IP_MULTICAST_TTL,
         OptShape::Int
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "nodefrag",
         libc::IPPROTO_IP,
@@ -279,18 +291,21 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         libc::IP_PKTINFO,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "recverr",
         libc::IPPROTO_IP,
         libc::IP_RECVERR,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "recvopts",
         libc::IPPROTO_IP,
         libc::IP_RECVOPTS,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "recvorigdstaddr",
         libc::IPPROTO_IP,
@@ -309,18 +324,21 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         libc::IP_RECVTTL,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "retopts",
         libc::IPPROTO_IP,
         libc::IP_RETOPTS,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "router_alert",
         libc::IPPROTO_IP,
         libc::IP_ROUTER_ALERT,
         OptShape::Int
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "transparent",
         libc::IPPROTO_IP,
@@ -336,18 +354,21 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
 /// atom `default` for the route default, which `esock_setopt_hops` decodes and
 /// a plain integer codec cannot.
 pub(super) const PLAIN_IPV6_OPTIONS: &[PlainOpt] = &[
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "authhdr",
         libc::IPPROTO_IPV6,
         libc::IPV6_AUTHHDR,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "dstopts",
         libc::IPPROTO_IPV6,
         libc::IPV6_DSTOPTS,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "flowinfo",
         libc::IPPROTO_IPV6,
@@ -360,12 +381,14 @@ pub(super) const PLAIN_IPV6_OPTIONS: &[PlainOpt] = &[
         libc::IPV6_HOPLIMIT,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "hopopts",
         libc::IPPROTO_IPV6,
         libc::IPV6_HOPOPTS,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!("mtu", libc::IPPROTO_IPV6, libc::IPV6_MTU, OptShape::Int),
     plain_opt!(
         "multicast_if",
@@ -379,6 +402,7 @@ pub(super) const PLAIN_IPV6_OPTIONS: &[PlainOpt] = &[
         libc::IPV6_MULTICAST_LOOP,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "recverr",
         libc::IPPROTO_IPV6,
@@ -403,12 +427,14 @@ pub(super) const PLAIN_IPV6_OPTIONS: &[PlainOpt] = &[
         libc::IPV6_RECVTCLASS,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "router_alert",
         libc::IPPROTO_IPV6,
         libc::IPV6_ROUTER_ALERT,
         OptShape::Int
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "rthdr",
         libc::IPPROTO_IPV6,
@@ -431,6 +457,7 @@ pub(super) const PLAIN_IPV6_OPTIONS: &[PlainOpt] = &[
 
 /// `IPPROTO_TCP` options with a plain value.
 pub(super) const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "congestion",
         libc::IPPROTO_TCP,
@@ -441,6 +468,7 @@ pub(super) const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
             strip_nul: true
         }
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!("cork", libc::IPPROTO_TCP, libc::TCP_CORK, OptShape::Bool),
     plain_opt!(
         "keepcnt",
@@ -448,6 +476,7 @@ pub(super) const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
         libc::TCP_KEEPCNT,
         OptShape::Int
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "keepidle",
         libc::IPPROTO_TCP,
@@ -467,6 +496,7 @@ pub(super) const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
         libc::TCP_NODELAY,
         OptShape::Bool
     ),
+    #[cfg(target_os = "linux")]
     plain_opt!(
         "user_timeout",
         libc::IPPROTO_TCP,
@@ -476,12 +506,10 @@ pub(super) const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
 ];
 
 /// `IPPROTO_UDP` options with a plain value.
-pub(super) const PLAIN_UDP_OPTIONS: &[PlainOpt] = &[plain_opt!(
-    "cork",
-    libc::IPPROTO_UDP,
-    libc::UDP_CORK,
-    OptShape::Bool
-)];
+pub(super) const PLAIN_UDP_OPTIONS: &[PlainOpt] = &[
+    #[cfg(target_os = "linux")]
+    plain_opt!("cork", libc::IPPROTO_UDP, libc::UDP_CORK, OptShape::Bool),
+];
 
 /// `IPPROTO_SCTP` options with a plain value.
 pub(super) const PLAIN_SCTP_OPTIONS: &[PlainOpt] = &[
@@ -554,6 +582,7 @@ pub(crate) const UNIMPLEMENTED_SCTP_OPTIONS: &[&str] = &[
 /// OTP's `ESOCK_OPT_TCP_CONGESTION_NAME_MAX`: 256, because `TCP_CA_NAME_MAX` (16) is in
 /// `linux/tcp.h`, which `prim_socket_nif.c` does not include. The kernel reads only the
 /// first 15 bytes of a longer name.
+#[cfg(target_os = "linux")]
 pub(super) const TCP_CONGESTION_NAME_MAX: usize = 256;
 
 /// Every option level the modern host serves, and the plain options at each.
@@ -578,6 +607,12 @@ pub(crate) struct StructuredOpt {
 }
 
 macro_rules! structured_opt {
+    ($name:literal, $opt:expr, unix) => {
+        StructuredOpt {
+            name: $name,
+            sys_opt: Some($opt),
+        }
+    };
     ($name:literal, $linux_opt:expr) => {
         StructuredOpt {
             name: $name,
@@ -599,9 +634,9 @@ macro_rules! structured_opt {
 /// handler carries the same target guard the constant does.
 pub(super) const STRUCTURED_SOCKET_OPTIONS: &[StructuredOpt] = &[
     structured_opt!("domain", libc::SO_DOMAIN),
-    structured_opt!("linger", libc::SO_LINGER),
+    structured_opt!("linger", libc::SO_LINGER, unix),
     structured_opt!("protocol", libc::SO_PROTOCOL),
-    structured_opt!("type", libc::SO_TYPE),
+    structured_opt!("type", libc::SO_TYPE, unix),
 ];
 
 #[cfg(not(any(
@@ -612,16 +647,16 @@ pub(super) const STRUCTURED_SOCKET_OPTIONS: &[StructuredOpt] = &[
     target_os = "haiku"
 )))]
 pub(super) const STRUCTURED_IP_OPTIONS: &[StructuredOpt] = &[
-    structured_opt!("add_membership", libc::IP_ADD_MEMBERSHIP),
+    structured_opt!("add_membership", libc::IP_ADD_MEMBERSHIP, unix),
     structured_opt!("add_source_membership", libc::IP_ADD_SOURCE_MEMBERSHIP),
     structured_opt!("block_source", libc::IP_BLOCK_SOURCE),
-    structured_opt!("drop_membership", libc::IP_DROP_MEMBERSHIP),
+    structured_opt!("drop_membership", libc::IP_DROP_MEMBERSHIP, unix),
     structured_opt!("drop_source_membership", libc::IP_DROP_SOURCE_MEMBERSHIP),
     structured_opt!("msfilter", libc::IP_MSFILTER),
     structured_opt!("mtu_discover", libc::IP_MTU_DISCOVER),
-    structured_opt!("multicast_if", libc::IP_MULTICAST_IF),
+    structured_opt!("multicast_if", libc::IP_MULTICAST_IF, unix),
     structured_opt!("pktoptions", libc::IP_PKTOPTIONS),
-    structured_opt!("tos", libc::IP_TOS),
+    structured_opt!("tos", libc::IP_TOS, unix),
     structured_opt!("unblock_source", libc::IP_UNBLOCK_SOURCE),
 ];
 
@@ -633,25 +668,31 @@ pub(super) const STRUCTURED_IP_OPTIONS: &[StructuredOpt] = &[
     target_os = "haiku"
 ))]
 const STRUCTURED_IP_OPTIONS: &[StructuredOpt] = &[
-    structured_opt!("add_membership", libc::IP_ADD_MEMBERSHIP),
+    structured_opt!("add_membership", libc::IP_ADD_MEMBERSHIP, unix),
     structured_opt!("add_source_membership", libc::IP_ADD_SOURCE_MEMBERSHIP),
     structured_opt!("block_source", libc::IP_BLOCK_SOURCE),
-    structured_opt!("drop_membership", libc::IP_DROP_MEMBERSHIP),
+    structured_opt!("drop_membership", libc::IP_DROP_MEMBERSHIP, unix),
     structured_opt!("drop_source_membership", libc::IP_DROP_SOURCE_MEMBERSHIP),
     structured_opt!("msfilter", libc::IP_MSFILTER),
     structured_opt!("mtu_discover", libc::IP_MTU_DISCOVER),
-    structured_opt!("multicast_if", libc::IP_MULTICAST_IF),
+    structured_opt!("multicast_if", libc::IP_MULTICAST_IF, unix),
     structured_opt!("pktoptions", libc::IP_PKTOPTIONS),
     structured_opt!("unblock_source", libc::IP_UNBLOCK_SOURCE),
 ];
 
 pub(super) const STRUCTURED_IPV6_OPTIONS: &[StructuredOpt] = &[
-    structured_opt!("add_membership", libc::IPV6_ADD_MEMBERSHIP),
+    #[cfg(target_vendor = "apple")]
+    structured_opt!("add_membership", libc::IPV6_JOIN_GROUP, unix),
+    #[cfg(not(target_vendor = "apple"))]
+    structured_opt!("add_membership", libc::IPV6_ADD_MEMBERSHIP, unix),
     structured_opt!("addrform", libc::IPV6_ADDRFORM),
-    structured_opt!("drop_membership", libc::IPV6_DROP_MEMBERSHIP),
+    #[cfg(target_vendor = "apple")]
+    structured_opt!("drop_membership", libc::IPV6_LEAVE_GROUP, unix),
+    #[cfg(not(target_vendor = "apple"))]
+    structured_opt!("drop_membership", libc::IPV6_DROP_MEMBERSHIP, unix),
     structured_opt!("mtu_discover", libc::IPV6_MTU_DISCOVER),
-    structured_opt!("multicast_hops", libc::IPV6_MULTICAST_HOPS),
-    structured_opt!("unicast_hops", libc::IPV6_UNICAST_HOPS),
+    structured_opt!("multicast_hops", libc::IPV6_MULTICAST_HOPS, unix),
+    structured_opt!("unicast_hops", libc::IPV6_UNICAST_HOPS, unix),
 ];
 
 pub(crate) const STRUCTURED_OPTIONS: &[(&str, &[StructuredOpt])] = &[
@@ -701,9 +742,13 @@ pub(crate) fn find_plain_option_by_numbers(
 
 /// OTP's `mtu_discover` names and their `IPV6_PMTUDISC_*` values.
 pub(crate) const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
+    #[cfg(target_os = "linux")]
     ("want", libc::IPV6_PMTUDISC_WANT),
+    #[cfg(target_os = "linux")]
     ("dont", libc::IPV6_PMTUDISC_DONT),
+    #[cfg(target_os = "linux")]
     ("do", libc::IPV6_PMTUDISC_DO),
+    #[cfg(target_os = "linux")]
     ("probe", libc::IPV6_PMTUDISC_PROBE),
 ];
 
@@ -713,9 +758,13 @@ pub(crate) const IPV6_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
 /// The IPv4 and IPv6 constants happen to share their numeric values on Linux,
 /// but they are distinct option namespaces, so each level names its own.
 pub(crate) const IP_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
+    #[cfg(target_os = "linux")]
     ("want", libc::IP_PMTUDISC_WANT),
+    #[cfg(target_os = "linux")]
     ("dont", libc::IP_PMTUDISC_DONT),
+    #[cfg(target_os = "linux")]
     ("do", libc::IP_PMTUDISC_DO),
+    #[cfg(target_os = "linux")]
     ("probe", libc::IP_PMTUDISC_PROBE),
 ];
 
@@ -783,7 +832,7 @@ pub(crate) fn ip_tos_name(
         .find_map(|(name, candidate)| (*candidate == value).then_some(*name))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

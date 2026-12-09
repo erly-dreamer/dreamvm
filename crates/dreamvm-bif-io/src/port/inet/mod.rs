@@ -2887,11 +2887,13 @@ fn deadline_after(ms: u32) -> Option<Instant> {
 mod tests {
     use std::os::fd::AsRawFd;
     use std::sync::Arc;
+    #[cfg(target_os = "linux")]
     use std::sync::atomic::AtomicUsize;
 
     use super::testing::{CALLER, Harness, connected};
     use super::*;
     use crate::net::fd_custody::ReactorWaker;
+    #[cfg(target_os = "linux")]
     use dreamvm_core_actor::io_port_driver::PortControlStart;
     use rustix::net::{AddressFamily, SocketType};
 
@@ -5685,6 +5687,7 @@ mod tests {
     }
 
     /// A connected port in passive mode, polled by the host's reactor.
+    #[cfg(target_os = "linux")]
     fn polled_port(
         harness: &Harness,
     ) -> (
@@ -5772,6 +5775,7 @@ mod tests {
 
     /// A VM that can park callers, with a `netns` path that is a FIFO: a dirty
     /// worker opening it waits until [`Self::release`].
+    #[cfg(target_os = "linux")]
     struct Netns {
         harness: Harness,
         _realtime: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
@@ -5783,6 +5787,7 @@ mod tests {
         slot: Arc<dreamvm_core_actor::PidSlot>,
     }
 
+    #[cfg(target_os = "linux")]
     impl Netns {
         fn new() -> Self {
             let harness = Harness::new();
@@ -5916,8 +5921,10 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     const OPEN_TCP: &[u8] = &[1, 1, 0];
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_open_runs_on_a_dirty_worker() {
         let vm = Netns::new();
@@ -5941,6 +5948,7 @@ mod tests {
 
     /// `setns(2)` needs `CAP_SYS_ADMIN` even for the namespace the thread is
     /// in, so without it both ways to open fail alike.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_open_answers_as_the_inline_one_does() {
         let vm = Netns::new();
@@ -5956,6 +5964,7 @@ mod tests {
         vm.harness.host.stop();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn closing_a_port_fails_its_netns_request_at_once() {
         let vm = Netns::new();
@@ -5969,6 +5978,7 @@ mod tests {
         assert_eq!(vm.replies(), []);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_flushing_close_fails_a_netns_request_at_once() {
         let vm = Netns::new();
@@ -5990,6 +6000,7 @@ mod tests {
         let _writer = vm.unblock();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fdopen_supersedes_a_netns_open() {
         let vm = Netns::new();
@@ -6015,6 +6026,7 @@ mod tests {
         vm.harness.host.stop();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_exited_caller_cancels_only_its_own_netns_requests() {
         let vm = Netns::new();
@@ -6030,6 +6042,7 @@ mod tests {
         assert_eq!(vm.replies(), []);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_cancelled_netns_request_never_starts() {
         type Cancel = fn(&Netns, RawWord);
@@ -6062,6 +6075,7 @@ mod tests {
     }
 
     /// The job stays queued until the replies are out, where a worker finds it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_retired_netns_request_never_starts_before_its_reply() {
         type Retire = fn(&Arc<InetPort>);
@@ -6106,6 +6120,7 @@ mod tests {
 
     /// What a worker brings after the port started to close is dropped, also
     /// before the table gets to tell the callers.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_worker_commits_nothing_to_a_closing_port() {
         let vm = Netns::new();
@@ -6133,6 +6148,7 @@ mod tests {
         assert_eq!(vm.replies(), []);
     }
 
+    #[cfg(target_os = "linux")]
     fn kill(harness: &Harness, port: RawWord) {
         let (table, trap) = (&harness.host.table, harness.host.trap.as_ref());
         let killed = DetachedTerm::immediate(RawWord::atom(harness.host.atom("killed")));
@@ -6142,6 +6158,7 @@ mod tests {
 
     /// `exit(Port, kill)` and a stopping VM do not flush. The table retires the
     /// driver before its slot, so nothing is committed in between.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_request_commits_nothing_to_a_killed_port() {
         type Late = fn(&Arc<InetPort>, u64);
@@ -6180,6 +6197,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_reply_committed_before_the_close_arrives_once() {
         let vm = Netns::new();
@@ -6197,6 +6215,7 @@ mod tests {
     }
 
     /// The FIFO would block an `OPEN` that enters it on this thread.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_set_during_an_open_never_blocks_the_caller() {
         let vm = Netns::new();
@@ -6224,6 +6243,7 @@ mod tests {
         vm.harness.host.stop();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_netns_job_that_never_ran_or_panicked_still_answers() {
         for (started, outcome) in [(false, Ok(error("system_limit"))), (true, Err(ATOM_BADARG))] {
@@ -6243,6 +6263,7 @@ mod tests {
     }
 
     /// Without a waker for parked callers the request is answered in place.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_stepped_vm_answers_a_netns_open_in_place() {
         let harness = Harness::new();

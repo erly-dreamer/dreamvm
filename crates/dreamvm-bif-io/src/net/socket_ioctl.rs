@@ -309,6 +309,7 @@ pub(crate) fn ioctl_set(
 
 /// `ioctl/4` `sifflags`: read the current flags, then apply `decode`'s
 /// `(mask, set)` changes in order, keeping OTP's get-before-validate order.
+#[cfg(target_os = "linux")]
 pub(crate) fn ioctl_set_flags<E>(
     fd: i32,
     request: libc::c_ulong,
@@ -332,6 +333,16 @@ pub(crate) fn ioctl_set_flags<E>(
     req.data[..2].copy_from_slice(&(flags as i16).to_ne_bytes());
     ioctl_ifreq(fd, request, &mut req)?;
     Ok(Ok(()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ioctl_set_flags<E>(
+    _fd: i32,
+    _request: libc::c_ulong,
+    _interface: &[u8],
+    _decode: impl FnOnce() -> Result<Vec<(i32, bool)>, E>,
+) -> io::Result<Result<(), E>> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
 /// The OTP name of a hardware address family, `esock_encode_hwsockaddr`.

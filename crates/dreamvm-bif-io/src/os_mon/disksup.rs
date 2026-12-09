@@ -261,6 +261,11 @@ fn stat_mount(_path: &Path) -> io::Result<(u64, DiskUsage)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Filesystem usage on targets without the Linux disksup implementation.
+///
+/// # Errors
+///
+/// Returns `Unsupported` on this target.
 #[cfg(not(target_os = "linux"))]
 pub fn statvfs_usage(_path: &Path) -> io::Result<DiskUsage> {
     Err(io::Error::new(

@@ -282,6 +282,7 @@ impl FdCustodyInner {
         self.nif_dirty.insert(key);
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn mark_nif_dirty(&mut self, key: FdKey) {
         self.nif_dirty.insert(key);
     }
@@ -290,7 +291,7 @@ impl FdCustodyInner {
         std::mem::take(&mut self.nif_dirty)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn nif_dirty_is_empty(&self) -> bool {
         self.nif_dirty.is_empty()
     }
@@ -757,7 +758,7 @@ mod unix {
             self.tx.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         pub(crate) fn is_started(&self) -> bool {
             self.started.load(Ordering::Acquire)
         }

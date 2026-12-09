@@ -70,6 +70,7 @@ struct FdSlot {
 }
 
 impl FdSlot {
+    #[cfg(target_os = "linux")]
     fn watches(&self) -> ClassicWatches {
         ClassicWatches {
             read: self.read.as_ref().map(|d| d.watch),

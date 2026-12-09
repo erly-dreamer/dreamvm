@@ -36,19 +36,14 @@ pub(crate) enum NonBlockingOpen {
     Punt,
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) enum NonBlockingOpen {
-    Regular { file: std::fs::File, size: u64 },
-    Err(PosixError),
-    Punt,
-}
-
 /// Result of a non-blocking Linux whole-file read attempt.
 pub(crate) enum NonBlockingReadFile {
     /// Full file read (or definitive error) completed inline without blocking.
+    #[cfg(target_os = "linux")]
     Done(Result<TrackedBinVec, PosixError>),
     /// Opened a regular file and read `partial` bytes before hitting `EAGAIN`/`EOPNOTSUPP`;
     /// finish on the dirty I/O pool without re-opening.
+    #[cfg(target_os = "linux")]
     Continue {
         file: std::fs::File,
         partial: TrackedBinVec,
@@ -167,11 +162,6 @@ pub(crate) fn try_open_regular_nonblocking(path: &Path) -> NonBlockingOpen {
         file: std::fs::File::from(file_fd),
         size,
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn try_open_regular_nonblocking(_path: &Path) -> NonBlockingOpen {
-    NonBlockingOpen::Punt
 }
 
 /// Attempts a full non-blocking Linux regular-file read via `openat2(RESOLVE_CACHED)`

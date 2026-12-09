@@ -827,9 +827,7 @@ fn install_cached_unix_self_tool_shims(
         return false;
     };
 
-    let Some(expected_uid) = current_process_uid_fallback(home.as_deref()) else {
-        return false;
-    };
+    let expected_uid = rustix::process::geteuid().as_raw();
 
     install_cached_unix_self_tool_shims_at(
         environment,
@@ -838,15 +836,6 @@ fn install_cached_unix_self_tool_shims(
         &dreamvm_cache_dir,
         expected_uid,
     )
-}
-
-#[cfg(unix)]
-fn current_process_uid_fallback(home: Option<&Path>) -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    if let Ok(meta) = std::fs::metadata("/proc/self") {
-        return Some(meta.uid());
-    }
-    home.and_then(|h| std::fs::symlink_metadata(h).ok().map(|m| m.uid()))
 }
 
 #[cfg(unix)]
@@ -1202,7 +1191,7 @@ mod shim_cache_tests {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .expect("current_exe");
-        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let uid = rustix::process::geteuid().as_raw();
         let cache_dir = temp.path().join(".cache/dreamvm");
         let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
 
@@ -1310,7 +1299,7 @@ mod shim_cache_tests {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .expect("current_exe");
-        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let uid = rustix::process::geteuid().as_raw();
         let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
         let stage = temp.path().join("stage");
         std::fs::create_dir(&stage).expect("incumbent stage");
@@ -1326,7 +1315,7 @@ mod shim_cache_tests {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .expect("current_exe");
-        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let uid = rustix::process::geteuid().as_raw();
         let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
         let parent = temp.path().join("shared");
         std::fs::create_dir(&parent).expect("parent");
@@ -1365,7 +1354,7 @@ mod shim_cache_tests {
         let exe = std::env::current_exe()
             .and_then(std::fs::canonicalize)
             .expect("current_exe");
-        let uid = current_process_uid_fallback(Some(temp.path())).expect("uid");
+        let uid = rustix::process::geteuid().as_raw();
         let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
         let cache_dir = temp.path().join(".cache/dreamvm");
         let env =

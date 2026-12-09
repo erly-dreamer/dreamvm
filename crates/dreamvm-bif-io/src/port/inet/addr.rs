@@ -299,17 +299,15 @@ mod tests {
 
     #[test]
     fn local_paths_abstract_names_and_the_unnamed_address_round_trip() {
-        for request in [
-            &b"\x05\x04/tmp"[..],
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            b"\x05\x00",
-        ] {
+        let round_trip = |request: &[u8]| {
             let (addr, used) = decode(Some(Family::Local), request).unwrap();
             assert_eq!(used, request.len());
             assert_eq!(encoded(&addr), request);
-        }
+        };
+        round_trip(b"\x05\x04/tmp");
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
+            round_trip(b"\x05\x00");
             let request = b"\x05\x03\x00ab";
             let (abstract_name, used) = decode(Some(Family::Local), request).unwrap();
             assert_eq!(used, request.len());

@@ -3,7 +3,7 @@
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
-use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
+use rustix::fs::{Mode, OFlags, open};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, setsid};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use signal_hook::consts::signal::{SIGINT, SIGTERM, SIGWINCH};
@@ -2266,10 +2266,17 @@ fn create_named_pipe_pair(base: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((read, write))
 }
 
+fn make_private_fifo(path: impl AsRef<Path>) -> rustix::io::Result<()> {
+    use nix::sys::stat::Mode;
+
+    nix::unistd::mkfifo(path.as_ref(), Mode::S_IRUSR | Mode::S_IWUSR)
+        .map_err(|error| rustix::io::Errno::from_raw_os_error(error as i32))
+}
+
 /// Create the FIFO at `path`, or reuse an existing one as run_erl's
 /// `create_fifo` does. Returns whether this call created it.
 fn create_or_reuse_fifo(path: &Path, direction: &str) -> Result<bool, String> {
-    match mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR) {
+    match make_private_fifo(path) {
         Ok(()) => Ok(true),
         Err(rustix::io::Errno::EXIST) => require_fifo_entry(path, direction).map(|()| false),
         Err(error) => Err(format!(
@@ -2330,7 +2337,7 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
     loop {
         let read = pipe_dir.join(format!("erlang.pipe.{number}.r"));
         let write = pipe_dir.join(format!("erlang.pipe.{number}.w"));
-        match mkfifoat(CWD, &read, Mode::RUSR | Mode::WUSR) {
+        match make_private_fifo(&read) {
             Ok(()) => {}
             Err(rustix::io::Errno::EXIST) => {
                 number = number.checked_add(1).ok_or_else(|| {
@@ -2344,7 +2351,7 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
             Err(error) => return Err(format!("cannot create {}: {error}", read.display())),
         }
         let read_id = fifo_identity(&read);
-        if let Err(error) = mkfifoat(CWD, &write, Mode::RUSR | Mode::WUSR) {
+        if let Err(error) = make_private_fifo(&write) {
             if let Ok(id) = read_id {
                 let _ = unlink_if_owned(&read, id);
             }
@@ -3127,15 +3134,15 @@ mod tests {
     fn the_opened_input_descriptor_must_be_the_recorded_fifo() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("input");
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        make_private_fifo(&path).unwrap();
         let recorded = fifo_identity(&path).unwrap();
         assert!(open_input(&path, recorded).is_ok());
 
         // A different FIFO now carries the name.
         std::fs::remove_file(&path).unwrap();
         let spacer = directory.path().join("spacer");
-        mkfifoat(CWD, &spacer, Mode::RUSR | Mode::WUSR).unwrap();
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        make_private_fifo(&spacer).unwrap();
+        make_private_fifo(&path).unwrap();
         assert_ne!(fifo_identity(&path).unwrap(), recorded);
         let error = open_input(&path, recorded).unwrap_err();
         assert!(error.contains("replaced while"), "{error}");
@@ -3149,7 +3156,7 @@ mod tests {
     fn unlink_refuses_what_is_not_the_recorded_fifo_and_reports_inspection_errors() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("endpoint");
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        make_private_fifo(&path).unwrap();
         let recorded = fifo_identity(&path).unwrap();
 
         assert_eq!(
@@ -3181,7 +3188,7 @@ mod tests {
     fn a_fifo_at_the_status_log_name_is_refused_without_blocking() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("run_erl.log");
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        make_private_fifo(&path).unwrap();
 
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3656,7 +3663,7 @@ mod tests {
         let read = temp.path().join("node.r");
         let write = temp.path().join("node.w");
         let elsewhere = temp.path().join("other.r");
-        mkfifoat(CWD, &elsewhere, Mode::RUSR | Mode::WUSR).unwrap();
+        make_private_fifo(&elsewhere).unwrap();
 
         // A regular file, and a symlink to another session's FIFO, at `.r`.
         std::fs::write(&read, []).unwrap();
@@ -3678,12 +3685,7 @@ mod tests {
     #[test]
     fn a_fifo_at_a_log_name_is_refused_without_blocking() {
         let temp = tempfile::tempdir().unwrap();
-        mkfifoat(
-            CWD,
-            temp.path().join("erlang.log.1"),
-            Mode::RUSR | Mode::WUSR,
-        )
-        .unwrap();
+        make_private_fifo(temp.path().join("erlang.log.1")).unwrap();
         let config = LogConfig {
             generations: 3,
             max_size: 1000,
@@ -3706,7 +3708,7 @@ mod tests {
         create_pipe_pair(&PipeTarget::Named(base.clone())).unwrap_err();
         assert!(!read.exists(), "a FIFO this run created must be removed");
 
-        mkfifoat(CWD, &read, Mode::RUSR | Mode::WUSR).unwrap();
+        make_private_fifo(&read).unwrap();
         create_pipe_pair(&PipeTarget::Named(base)).unwrap_err();
         assert!(read.exists(), "a reused FIFO must be left in place");
     }

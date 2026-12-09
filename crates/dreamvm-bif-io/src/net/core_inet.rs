@@ -34,6 +34,9 @@ use dreamvm_core_bif::{
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap, to_u64_in_heap};
 use dreamvm_core_heap::binary::{
     BinView, alloc_binary_raw, read_binary_any_offset_capped, read_binary_bytes_any_offset,
+};
+#[cfg(target_os = "linux")]
+use dreamvm_core_heap::binary::{
     read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
@@ -2351,7 +2354,7 @@ pub struct CoreSocketRegistry {
     waker: Arc<ReactorWaker>,
     #[cfg(all(test, target_os = "linux"))]
     reactor_poll_wakeups: AtomicU64,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     test_hooks: ReactorTestHooks,
 }
 
@@ -2366,7 +2369,7 @@ struct PausePoint {
 
 /// Test-only pause points and pass counters, so a test can order a select,
 /// cancel or close against the reactor without relying on timing.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[derive(Default)]
 struct ReactorTestHooks {
     /// Before the reactor applies select changes.
@@ -2388,7 +2391,7 @@ struct ReactorTestHooks {
     last_completed_pass: AtomicU64,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl ReactorTestHooks {
     fn pause_at(&self, point: &PausePoint) {
         point.arrivals.fetch_add(1, Ordering::SeqCst);
@@ -2445,7 +2448,7 @@ impl CoreSocketRegistry {
             waker,
             #[cfg(all(test, target_os = "linux"))]
             reactor_poll_wakeups: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             test_hooks: ReactorTestHooks::default(),
         }
     }
@@ -3157,7 +3160,7 @@ impl CoreSocketRegistry {
     ) -> Option<(ColdHandleId, Arc<CoreSocketResource>, R)> {
         loop {
             let id = find(&self.armed.lock())?;
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             self.test_hooks.pause_at(&self.test_hooks.lookup);
             let Some(arc) = self.get_socket(id) else {
                 // A retired owner gave the descriptor up when it closed; another
@@ -3888,12 +3891,13 @@ fn run_core_socket_reactor(
     let mut poll_fds: Vec<libc::pollfd> = Vec::new();
     // `(polled handle and watch, descriptor, donor, revents)` for each sampled
     // descriptor. Only a donor can turn invalid.
-    let mut ready: Vec<(
+    type PollSample = (
         (ColdHandleId, WatchId),
         FdKey,
         Option<PollTargetFd>,
         libc::c_short,
-    )> = Vec::new();
+    );
+    let mut ready: Vec<PollSample> = Vec::new();
     loop {
         if waker.is_stopped() {
             break;
@@ -4299,6 +4303,7 @@ fn truncate_at_nul(bytes: &mut Vec<u8>) {
 ///
 /// OTP looks for that NUL past the end of a shorter binary; here the binary's
 /// end ends the value.
+#[cfg(target_os = "linux")]
 fn str_opt_value(ctx: &BifCtx<'_>, w: RawWord, max: usize) -> Option<Vec<u8>> {
     if let Some(string) = latin1_string(ctx, w, max) {
         return Some(string);
@@ -5017,15 +5022,20 @@ fn finish_open_4<'call>(
             let debug = option("debug").unwrap_or_else(|| reg.socket_debug.load(Ordering::Acquire));
             // OTP `essio_open4`: a default protocol is read back from the
             // kernel, so an inet stream reports `tcp`; a local socket keeps 0.
-            let mut protocol = proto_raw;
-            if protocol == 0 {
+            let protocol = proto_raw;
+            #[cfg(target_os = "linux")]
+            let protocol = if protocol == 0 {
                 let mut buf = [0u8; 4];
                 if let Ok(4) =
                     raw_getsockopt_into(sock.as_fd(), libc::SOL_SOCKET, libc::SO_PROTOCOL, &mut buf)
                 {
-                    protocol = i32::from_ne_bytes(buf);
+                    i32::from_ne_bytes(buf)
+                } else {
+                    protocol
                 }
-            }
+            } else {
+                protocol
+            };
             let cold = reg.insert_socket_with_init(
                 CoreSocketBacking::Owned(sock),
                 CoreSocketInit {
@@ -5131,7 +5141,11 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
     };
     let option_atom =
         |name: &str| map_field(env, opts_w, name).and_then(|w| atom_name_owned(env.meta.atoms, w));
-    let domain = host(libc::SO_DOMAIN)
+    #[cfg(not(target_os = "linux"))]
+    let domain: Option<i32> = None;
+    #[cfg(target_os = "linux")]
+    let domain = host(libc::SO_DOMAIN);
+    let domain = domain
         .filter(|d| matches!(*d, libc::AF_INET | libc::AF_INET6 | libc::AF_UNIX))
         .or_else(|| match option_atom("domain").as_deref() {
             Some("inet") => Some(libc::AF_INET),
@@ -5159,7 +5173,11 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
     let Some(socktype) = socktype else {
         return alloc_nif_invalid(env.ctx, env.meta.atoms, "type");
     };
-    let protocol = host(libc::SO_PROTOCOL)
+    #[cfg(not(target_os = "linux"))]
+    let protocol: Option<i32> = None;
+    #[cfg(target_os = "linux")]
+    let protocol = host(libc::SO_PROTOCOL);
+    let protocol = protocol
         .or_else(|| {
             map_field(env, opts_w, "protocol")
                 .and_then(|w| read_int_i64(&env.ctx.heap, w))
@@ -7529,8 +7547,10 @@ pub fn cbif_prim_socket_nif_peernames_2<'ctx, 'call, 'vm>(
 enum ResolvedOptTarget {
     Plain(&'static crate::net::socket_nif::option_tables::PlainOpt),
     SocketLinger,
+    #[cfg(target_os = "linux")]
     SocketDomain,
     SocketType,
+    #[cfg(target_os = "linux")]
     SocketProtocol,
     Otp(i32),
     Raw {
@@ -7602,8 +7622,10 @@ fn resolve_host_opt(level: i32, opt: i32, native_value: bool) -> Option<Resolved
     if level == libc::SOL_SOCKET {
         match opt {
             libc::SO_LINGER => return Some(ResolvedOptTarget::SocketLinger),
+            #[cfg(target_os = "linux")]
             libc::SO_DOMAIN => return Some(ResolvedOptTarget::SocketDomain),
             libc::SO_TYPE => return Some(ResolvedOptTarget::SocketType),
+            #[cfg(target_os = "linux")]
             libc::SO_PROTOCOL => return Some(ResolvedOptTarget::SocketProtocol),
             _ => {}
         }
@@ -7849,9 +7871,11 @@ fn execute_setopt_target<'call>(
     val_w: RawWord,
 ) -> BifRet<'call> {
     match target {
-        ResolvedOptTarget::SocketDomain
-        | ResolvedOptTarget::SocketType
-        | ResolvedOptTarget::SocketProtocol => {
+        #[cfg(target_os = "linux")]
+        ResolvedOptTarget::SocketDomain | ResolvedOptTarget::SocketProtocol => {
+            alloc_nif_invalid(env.ctx, env.meta.atoms, "socket_option")
+        }
+        ResolvedOptTarget::SocketType => {
             alloc_nif_invalid(env.ctx, env.meta.atoms, "socket_option")
         }
         ResolvedOptTarget::SocketLinger => {
@@ -7912,6 +7936,7 @@ fn execute_setopt_target<'call>(
                     };
                     n.to_ne_bytes().to_vec()
                 }
+                #[cfg(target_os = "linux")]
                 OptShape::Uint => {
                     let Some(n) =
                         read_int_i64(&env.ctx.heap, val_w).and_then(|x| u32::try_from(x).ok())
@@ -7920,6 +7945,7 @@ fn execute_setopt_target<'call>(
                     };
                     n.to_ne_bytes().to_vec()
                 }
+                #[cfg(target_os = "linux")]
                 OptShape::Str { write_max, .. } => {
                     let Some(value) = str_opt_value(env.ctx, val_w, write_max) else {
                         return alloc_nif_invalid(env.ctx, env.meta.atoms, "value");
@@ -8131,6 +8157,29 @@ fn leading_i32(buf: &[u8]) -> i32 {
     i32::from_ne_bytes(int)
 }
 
+fn read_socket_int_option<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreSocketResource,
+    opt: i32,
+    encode: fn(&AtomTable, i32) -> RawWord,
+) -> BifRet<'call> {
+    let mut buf = [0u8; 4];
+    {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
+        };
+        if let Err(e) = sock.getsockopt_into(libc::SOL_SOCKET, opt, &mut buf) {
+            return alloc_io_error(env.ctx, env.meta.atoms, &e);
+        }
+    }
+    let value = encode(env.meta.atoms, leading_i32(&buf));
+    alloc_ok_tuple(env.ctx, value)
+}
+
 fn execute_getopt_target<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     res: &CoreSocketResource,
@@ -8139,29 +8188,12 @@ fn execute_getopt_target<'call>(
 ) -> BifRet<'call> {
     match target {
         // OTP `esock_getopt_sock_domain` and `_type` ask the kernel.
-        ResolvedOptTarget::SocketDomain | ResolvedOptTarget::SocketType => {
-            let (opt, encode): (i32, fn(&AtomTable, i32) -> RawWord) =
-                if matches!(target, ResolvedOptTarget::SocketDomain) {
-                    (libc::SO_DOMAIN, domain_term)
-                } else {
-                    (libc::SO_TYPE, type_term)
-                };
-            let mut buf = [0u8; 4];
-            {
-                let guard = res
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(sock) = guard.as_ref() else {
-                    return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
-                };
-                if let Err(e) = sock.getsockopt_into(libc::SOL_SOCKET, opt, &mut buf) {
-                    return alloc_io_error(env.ctx, env.meta.atoms, &e);
-                }
-            }
-            let value = encode(env.meta.atoms, leading_i32(&buf));
-            alloc_ok_tuple(env.ctx, value)
+        ResolvedOptTarget::SocketType => read_socket_int_option(env, res, libc::SO_TYPE, type_term),
+        #[cfg(target_os = "linux")]
+        ResolvedOptTarget::SocketDomain => {
+            read_socket_int_option(env, res, libc::SO_DOMAIN, domain_term)
         }
+        #[cfg(target_os = "linux")]
         ResolvedOptTarget::SocketProtocol => {
             // OTP `esock_getopt_sock_protocol` answers the number, or
             // `default` for AF_LOCAL's zero; `prim_socket` names the number
@@ -8278,7 +8310,10 @@ fn execute_getopt_target<'call>(
                 return alloc_error_atom(env.ctx, env.meta.atoms, "einval");
             }
             let max_len = match opt.shape {
-                OptShape::Bool | OptShape::Int | OptShape::Uint => 4,
+                OptShape::Bool | OptShape::Int => 4,
+                #[cfg(target_os = "linux")]
+                OptShape::Uint => 4,
+                #[cfg(target_os = "linux")]
                 OptShape::Str { read_max, .. } => read_max,
             };
             let mut buf = vec![0u8; max_len];
@@ -8295,6 +8330,7 @@ fn execute_getopt_target<'call>(
                     Err(e) => return alloc_io_error(env.ctx, env.meta.atoms, &e),
                 }
             };
+            buf.truncate(got_len);
             let val_w = match opt.shape {
                 OptShape::Bool => RawWord::atom(if leading_i32(&buf) != 0 {
                     ATOM_TRUE
@@ -8302,12 +8338,14 @@ fn execute_getopt_target<'call>(
                     ATOM_FALSE
                 }),
                 OptShape::Int => alloc_i64_word(&mut env.ctx.heap, i64::from(leading_i32(&buf))),
+                #[cfg(target_os = "linux")]
                 OptShape::Uint => {
                     let v = u32::from_ne_bytes(leading_i32(&buf).to_ne_bytes());
                     alloc_u64_word(&mut env.ctx.heap, u64::from(v))
                 }
+                #[cfg(target_os = "linux")]
                 OptShape::Str { strip_nul, .. } => {
-                    let mut slice = buf.get(..got_len).unwrap_or(&[]);
+                    let mut slice = buf.as_slice();
                     if strip_nul && slice.last() == Some(&0) {
                         slice = slice.get(..slice.len() - 1).unwrap_or(&[]);
                     }
@@ -10083,11 +10121,16 @@ fn encode_ifaddr_flags(ctx: &mut BifCtx<'_>, atoms: &AtomTable, bits: libc::c_ui
         (libc::IFF_RUNNING, "running"),
         (libc::IFF_NOARP, "noarp"),
         (libc::IFF_PROMISC, "promisc"),
+        #[cfg(target_os = "linux")]
         (libc::IFF_MASTER, "master"),
+        #[cfg(target_os = "linux")]
         (libc::IFF_SLAVE, "slave"),
         (libc::IFF_MULTICAST, "multicast"),
+        #[cfg(target_os = "linux")]
         (libc::IFF_PORTSEL, "portsel"),
+        #[cfg(target_os = "linux")]
         (libc::IFF_AUTOMEDIA, "automedia"),
+        #[cfg(target_os = "linux")]
         (libc::IFF_DYNAMIC, "dynamic"),
     ];
     let mut words = Vec::new();
@@ -10810,6 +10853,7 @@ mod tests {
         assert_eq!(CoreSocketRcvBuf::default().plan(), (1, 8192));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_native_sctp_option_reaches_the_kernel_by_number() {
         // Native numeric `getopt_native(S, {132, 0}, Spec)` routes directly to the kernel.
@@ -13861,6 +13905,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     fn is_nonblocking(fd: impl std::os::fd::AsFd) -> bool {
         rustix::fs::fcntl_getfl(fd)
             .unwrap()
@@ -14112,6 +14157,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn default_protocol_reads_back_from_the_kernel_and_counts_by_protocol() {
         with_socket_env(|env, _reg| {
@@ -14302,6 +14348,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn native_getopt_sizes_follow_otp_and_pktoptions_stays_bounded() {
         with_socket_env(|env, reg| {
@@ -14838,6 +14885,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_restricted_policy_refuses_a_native_raw_type_with_modifier_bits() {
         with_socket_env(|env, reg| {
@@ -14866,6 +14914,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn info_keeps_a_type_without_a_name_as_its_number() {
         with_socket_env(|env, _reg| {
@@ -15403,6 +15452,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn numeric_socktype_with_modifier_bits_matches_stream_semantics() {
         with_socket_env(|env, reg| {

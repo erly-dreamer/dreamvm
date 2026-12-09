@@ -12,14 +12,56 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
 
+use crate::net::net_nif::SelectedIfaddrEntry;
 use crate::net::net_nif::{
     SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned, getservbyname_lookup, getservbyport_lookup,
     selected_getifaddrs_host,
 };
-use crate::net::raw_sockopt::{IF_REQ_UNION_SIZE, ioctl_ifconf, ioctl_ifreq};
+#[cfg(target_os = "linux")]
+use crate::net::raw_sockopt::ioctl_ifconf;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use crate::net::raw_sockopt::{IF_REQ_UNION_SIZE, ioctl_ifreq};
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use crate::net::socket_ioctl::named_request;
+
+#[cfg(target_os = "linux")]
+use libc::{
+    SIOCGIFADDR, SIOCGIFBRDADDR, SIOCGIFDSTADDR, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFNETMASK,
+    SIOCSIFADDR, SIOCSIFBRDADDR, SIOCSIFDSTADDR, SIOCSIFFLAGS, SIOCSIFMTU, SIOCSIFNETMASK,
+};
+
+#[cfg(target_vendor = "apple")]
+use darwin_ifreq::*;
+
+// Darwin <sys/sockio.h>. The request numbers encode the native ifreq size.
+// The existing ioctl adapter provides enough storage for its sockaddr union.
+#[cfg(target_vendor = "apple")]
+mod darwin_ifreq {
+    const IFREQ_SIZE: usize = std::mem::size_of::<libc::ifreq>();
+    const _: () = assert!(IFREQ_SIZE <= std::mem::size_of::<crate::net::raw_sockopt::IfReq>());
+
+    pub(super) const SIOCGIFADDR: libc::c_ulong =
+        nix::request_code_readwrite!(b'i', 33, IFREQ_SIZE);
+    pub(super) const SIOCGIFBRDADDR: libc::c_ulong =
+        nix::request_code_readwrite!(b'i', 35, IFREQ_SIZE);
+    pub(super) const SIOCGIFDSTADDR: libc::c_ulong =
+        nix::request_code_readwrite!(b'i', 34, IFREQ_SIZE);
+    pub(super) const SIOCGIFFLAGS: libc::c_ulong =
+        nix::request_code_readwrite!(b'i', 17, IFREQ_SIZE);
+    pub(super) const SIOCGIFMTU: libc::c_ulong = nix::request_code_readwrite!(b'i', 51, IFREQ_SIZE);
+    pub(super) const SIOCGIFNETMASK: libc::c_ulong =
+        nix::request_code_readwrite!(b'i', 37, IFREQ_SIZE);
+    pub(super) const SIOCSIFADDR: libc::c_ulong = nix::request_code_write!(b'i', 12, IFREQ_SIZE);
+    pub(super) const SIOCSIFBRDADDR: libc::c_ulong = nix::request_code_write!(b'i', 19, IFREQ_SIZE);
+    pub(super) const SIOCSIFDSTADDR: libc::c_ulong = nix::request_code_write!(b'i', 14, IFREQ_SIZE);
+    pub(super) const SIOCSIFFLAGS: libc::c_ulong = nix::request_code_write!(b'i', 16, IFREQ_SIZE);
+    pub(super) const SIOCSIFMTU: libc::c_ulong = nix::request_code_write!(b'i', 52, IFREQ_SIZE);
+    pub(super) const SIOCSIFNETMASK: libc::c_ulong = nix::request_code_write!(b'i', 22, IFREQ_SIZE);
+}
 
 const INET_AF_INET: u8 = 1;
 const INET_AF_INET6: u8 = 2;
@@ -27,6 +69,7 @@ const INET_AF_INET6: u8 = 2;
 const INET_IFOPT_ADDR: u8 = 1;
 const INET_IFOPT_BROADADDR: u8 = 2;
 const INET_IFOPT_DSTADDR: u8 = 3;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const INET_IFOPT_MTU: u8 = 4;
 const INET_IFOPT_NETMASK: u8 = 5;
 const INET_IFOPT_FLAGS: u8 = 6;
@@ -38,13 +81,18 @@ const INET_IFF_LOOPBACK: u32 = 0x0004;
 const INET_IFF_POINTTOPOINT: u32 = 0x0008;
 const INET_IFF_RUNNING: u32 = 0x0010;
 const INET_IFF_MULTICAST: u32 = 0x0020;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const INET_IFF_DOWN: u32 = 0x0100;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const INET_IFF_NBROADCAST: u32 = 0x0200;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const INET_IFF_NPOINTTOPOINT: u32 = 0x0800;
 
 /// `BUFSIZ`: the fixed reply buffer `inet_ctl_ifget` fills.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const IFGET_BUFSIZ: usize = 8192;
 
+#[cfg(target_os = "linux")]
 /// `IFHWADDRLEN`: the hardware address length `SIOCGIFHWADDR` reports.
 const IFHWADDRLEN: u16 = 6;
 
@@ -102,6 +150,7 @@ pub fn getservbyport(data: &[u8]) -> io::Result<Vec<u8>> {
 /// # Errors
 ///
 /// The `SIOCGIFCONF` failure.
+#[cfg(target_os = "linux")]
 pub fn getiflist(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     for (name, sockaddr) in ioctl_ifconf(fd.as_raw_fd())? {
@@ -114,7 +163,24 @@ pub fn getiflist(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `INET_REQ_GETIFLIST`: NUL-terminated names of interfaces with IP addresses.
+///
+/// # Errors
+/// A host interface enumeration error.
+#[cfg(not(target_os = "linux"))]
+pub fn getiflist(_fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for entry in interface_entries()? {
+        if matches!(entry.addr, Some(SelectedIfaddr::Inet(_))) {
+            out.extend_from_slice(&entry.name);
+            out.push(0);
+        }
+    }
+    Ok(out)
+}
+
 /// Split `[NameLen, Name, Rest]`, the head of an `IFGET` or `IFSET` request.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn split_ifname(data: &[u8]) -> io::Result<(&[u8], &[u8])> {
     let [name_len, rest @ ..] = data else {
         return Err(einval());
@@ -151,8 +217,13 @@ fn ifget_flags(flags: i32) -> u32 {
 /// `sockaddr_to_buf` for the `struct sockaddr` at the start of an `ifreq`
 /// union. The address requests only report IPv4 addresses (family zero
 /// included) and IPv6 addresses; any other family adds nothing.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn push_ifreq_sockaddr(out: &mut Vec<u8>, data: &[u8; IF_REQ_UNION_SIZE]) {
-    match i32::from(u16::from_ne_bytes([data[0], data[1]])) {
+    #[cfg(target_os = "linux")]
+    let family = i32::from(u16::from_ne_bytes([data[0], data[1]]));
+    #[cfg(target_vendor = "apple")]
+    let family = i32::from(data[1]);
+    match family {
         libc::AF_INET | 0 => {
             out.push(INET_AF_INET);
             out.extend_from_slice(&data[4..8]);
@@ -165,6 +236,7 @@ fn push_ifreq_sockaddr(out: &mut Vec<u8>, data: &[u8; IF_REQ_UNION_SIZE]) {
     }
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn ifreq_short(data: &[u8; IF_REQ_UNION_SIZE]) -> i16 {
     i16::from_ne_bytes([data[0], data[1]])
 }
@@ -177,6 +249,7 @@ fn ifreq_short(data: &[u8; IF_REQ_UNION_SIZE]) -> i16 {
 ///
 /// `EINVAL` for a malformed request, an unknown option, or a reply past OTP's
 /// fixed buffer.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
     let fd = fd.as_raw_fd();
     let (name, opts) = split_ifname(data)?;
@@ -186,17 +259,18 @@ pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
         match opt {
             INET_IFOPT_ADDR | INET_IFOPT_BROADADDR | INET_IFOPT_DSTADDR | INET_IFOPT_NETMASK => {
                 let request = match opt {
-                    INET_IFOPT_ADDR => libc::SIOCGIFADDR,
-                    INET_IFOPT_BROADADDR => libc::SIOCGIFBRDADDR,
-                    INET_IFOPT_DSTADDR => libc::SIOCGIFDSTADDR,
-                    _ => libc::SIOCGIFNETMASK,
+                    INET_IFOPT_ADDR => SIOCGIFADDR,
+                    INET_IFOPT_BROADADDR => SIOCGIFBRDADDR,
+                    INET_IFOPT_DSTADDR => SIOCGIFDSTADDR,
+                    _ => SIOCGIFNETMASK,
                 };
-                if ioctl_ifreq(fd, request as libc::c_ulong, &mut req).is_ok() {
+                if ioctl_ifreq(fd, request, &mut req).is_ok() {
                     out.push(opt);
                     push_ifreq_sockaddr(&mut out, &req.data);
                 }
             }
             INET_IFOPT_HWADDR => {
+                #[cfg(target_os = "linux")]
                 if ioctl_ifreq(fd, libc::SIOCGIFHWADDR as libc::c_ulong, &mut req).is_ok() {
                     out.push(opt);
                     out.extend_from_slice(&IFHWADDRLEN.to_be_bytes());
@@ -204,7 +278,7 @@ pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
                 }
             }
             INET_IFOPT_MTU => {
-                if ioctl_ifreq(fd, libc::SIOCGIFMTU as libc::c_ulong, &mut req).is_ok() {
+                if ioctl_ifreq(fd, SIOCGIFMTU, &mut req).is_ok() {
                     let mtu =
                         i32::from_ne_bytes([req.data[0], req.data[1], req.data[2], req.data[3]]);
                     out.push(opt);
@@ -212,7 +286,7 @@ pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
                 }
             }
             INET_IFOPT_FLAGS => {
-                let flags = match ioctl_ifreq(fd, libc::SIOCGIFFLAGS as libc::c_ulong, &mut req) {
+                let flags = match ioctl_ifreq(fd, SIOCGIFFLAGS, &mut req) {
                     Ok(()) => i32::from(ifreq_short(&req.data)),
                     Err(_) => 0,
                 };
@@ -228,7 +302,17 @@ pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Interface option read on hosts without a supported interface ioctl ABI.
+///
+/// # Errors
+/// Returns `ENOTSUP` on this host.
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub fn ifget(_fd: BorrowedFd<'_>, _data: &[u8]) -> io::Result<Vec<u8>> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+}
+
 /// Split `n` bytes off the front of `buf`.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn take(buf: &[u8], n: usize) -> io::Result<(&[u8], &[u8])> {
     if buf.len() < n {
         return Err(einval());
@@ -238,6 +322,7 @@ fn take(buf: &[u8], n: usize) -> io::Result<(&[u8], &[u8])> {
 
 /// `buf_to_sockaddr`: decode `[Family, Address]` into the `struct sockaddr`
 /// at the start of an `ifreq` union, returning the bytes after it.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn sockaddr_from_buf<'a>(
     buf: &'a [u8],
     data: &mut [u8; IF_REQ_UNION_SIZE],
@@ -252,7 +337,13 @@ fn sockaddr_from_buf<'a>(
     };
     let (addr, rest) = take(rest, len)?;
     data[offset..offset + len].copy_from_slice(addr);
+    #[cfg(target_os = "linux")]
     data[..2].copy_from_slice(&(host_family as u16).to_ne_bytes());
+    #[cfg(target_vendor = "apple")]
+    {
+        data[0] = if *family == INET_AF_INET { 16 } else { 28 };
+        data[1] = host_family as u8;
+    }
     Ok(rest)
 }
 
@@ -263,6 +354,7 @@ fn sockaddr_from_buf<'a>(
 /// # Errors
 ///
 /// `EINVAL` for a malformed request or an unknown option.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub fn ifset(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<()> {
     let fd = fd.as_raw_fd();
     let (name, mut buf) = split_ifname(data)?;
@@ -273,36 +365,41 @@ pub fn ifset(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<()> {
             INET_IFOPT_ADDR | INET_IFOPT_BROADADDR | INET_IFOPT_DSTADDR | INET_IFOPT_NETMASK => {
                 buf = sockaddr_from_buf(buf, &mut req.data)?;
                 let request = match *opt {
-                    INET_IFOPT_ADDR => libc::SIOCSIFADDR,
-                    INET_IFOPT_BROADADDR => libc::SIOCSIFBRDADDR,
-                    INET_IFOPT_DSTADDR => libc::SIOCSIFDSTADDR,
-                    _ => libc::SIOCSIFNETMASK,
+                    INET_IFOPT_ADDR => SIOCSIFADDR,
+                    INET_IFOPT_BROADADDR => SIOCSIFBRDADDR,
+                    INET_IFOPT_DSTADDR => SIOCSIFDSTADDR,
+                    _ => SIOCSIFNETMASK,
                 };
-                let _ = ioctl_ifreq(fd, request as libc::c_ulong, &mut req);
+                let _ = ioctl_ifreq(fd, request, &mut req);
             }
             INET_IFOPT_HWADDR => {
                 let (len, rest) = take(buf, 2)?;
-                let (hwaddr, rest) = take(rest, usize::from(u16::from_be_bytes([len[0], len[1]])))?;
+                let (_hwaddr, rest) =
+                    take(rest, usize::from(u16::from_be_bytes([len[0], len[1]])))?;
                 buf = rest;
-                // `ifr_hwaddr.sa_data` follows the two family bytes. OTP's
-                // `memcpy` is unbounded; the copy stops at the union's end.
-                req.data[2..16].fill(0);
-                let copied = hwaddr.len().min(IF_REQ_UNION_SIZE - 2);
-                req.data[2..2 + copied].copy_from_slice(&hwaddr[..copied]);
-                let _ = ioctl_ifreq(fd, libc::SIOCSIFHWADDR as libc::c_ulong, &mut req);
+                #[cfg(target_os = "linux")]
+                {
+                    let hwaddr = _hwaddr;
+                    // `ifr_hwaddr.sa_data` follows the two family bytes. OTP's
+                    // `memcpy` is unbounded; the copy stops at the union's end.
+                    req.data[2..16].fill(0);
+                    let copied = hwaddr.len().min(IF_REQ_UNION_SIZE - 2);
+                    req.data[2..2 + copied].copy_from_slice(&hwaddr[..copied]);
+                    let _ = ioctl_ifreq(fd, libc::SIOCSIFHWADDR as libc::c_ulong, &mut req);
+                }
             }
             INET_IFOPT_MTU => {
                 let (mtu, rest) = take(buf, 4)?;
                 buf = rest;
                 let mtu = i32::from_be_bytes([mtu[0], mtu[1], mtu[2], mtu[3]]);
                 req.data[..4].copy_from_slice(&mtu.to_ne_bytes());
-                let _ = ioctl_ifreq(fd, libc::SIOCSIFMTU as libc::c_ulong, &mut req);
+                let _ = ioctl_ifreq(fd, SIOCSIFMTU, &mut req);
             }
             INET_IFOPT_FLAGS => {
                 let (eflags, rest) = take(buf, 4)?;
                 buf = rest;
                 let eflags = u32::from_be_bytes([eflags[0], eflags[1], eflags[2], eflags[3]]);
-                let flags0 = match ioctl_ifreq(fd, libc::SIOCGIFFLAGS as libc::c_ulong, &mut req) {
+                let flags0 = match ioctl_ifreq(fd, SIOCGIFFLAGS, &mut req) {
                     Ok(()) => i32::from(ifreq_short(&req.data)),
                     Err(_) => 0,
                 };
@@ -325,13 +422,22 @@ pub fn ifset(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<()> {
                 }
                 if flags != flags0 {
                     req.data[..2].copy_from_slice(&(flags as i16).to_ne_bytes());
-                    let _ = ioctl_ifreq(fd, libc::SIOCSIFFLAGS as libc::c_ulong, &mut req);
+                    let _ = ioctl_ifreq(fd, SIOCSIFFLAGS, &mut req);
                 }
             }
             _ => return Err(einval()),
         }
     }
     Ok(())
+}
+
+/// Interface option write on hosts without a supported interface ioctl ABI.
+///
+/// # Errors
+/// Returns `ENOTSUP` on this host.
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub fn ifset(_fd: BorrowedFd<'_>, _data: &[u8]) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
 /// `SOCKADDR_TO_BUF`: `Opt` and the encoded address, or nothing for an
@@ -364,11 +470,7 @@ fn push_ifaddr(out: &mut Vec<u8>, opt: u8, addr: &SelectedIfaddr) {
 ///
 /// The `getifaddrs(3)` failure.
 pub fn getifaddrs() -> io::Result<Vec<u8>> {
-    let entries = match selected_getifaddrs_host() {
-        SelectedIfaddrsHost::Entries(entries) => entries,
-        SelectedIfaddrsHost::Error(error) => return Err(error),
-        SelectedIfaddrsHost::SystemLimit => return Err(io::Error::from_raw_os_error(libc::ENOMEM)),
-    };
+    let entries = interface_entries()?;
     let mut out = Vec::new();
     for entry in entries {
         // `utf8_encode`: the name's Latin-1 bytes as UTF-8.
@@ -407,11 +509,24 @@ pub fn getifaddrs() -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn interface_entries() -> io::Result<Vec<SelectedIfaddrEntry>> {
+    match selected_getifaddrs_host() {
+        SelectedIfaddrsHost::Entries(entries) => Ok(entries),
+        SelectedIfaddrsHost::Error(error) => Err(error),
+        SelectedIfaddrsHost::SystemLimit => Err(io::Error::from_raw_os_error(libc::ENOMEM)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsFd;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    const LOOPBACK: &[u8] = b"lo";
+    #[cfg(not(target_os = "linux"))]
+    const LOOPBACK: &[u8] = b"lo0";
 
     fn udp_socket() -> socket2::Socket {
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
@@ -448,10 +563,13 @@ mod tests {
     #[test]
     fn interface_requests_report_loopback() {
         let socket = udp_socket();
-        let names = getiflist(socket.as_fd()).expect("SIOCGIFCONF");
-        assert!(names.split(|&b| b == 0).any(|name| name == b"lo"));
+        let names = getiflist(socket.as_fd()).expect("getiflist");
+        assert!(names.split(|&b| b == 0).any(|name| name == LOOPBACK));
 
-        let reply = ifget(socket.as_fd(), b"\x02lo\x06\x01").expect("ifget lo");
+        let mut request = vec![LOOPBACK.len() as u8];
+        request.extend_from_slice(LOOPBACK);
+        request.extend_from_slice(&[INET_IFOPT_FLAGS, INET_IFOPT_ADDR]);
+        let reply = ifget(socket.as_fd(), &request).expect("ifget loopback");
         assert_ne!(loopback_flags(&reply, 0) & INET_IFF_LOOPBACK, 0);
         assert_eq!(reply[5..], [INET_IFOPT_ADDR, INET_AF_INET, 127, 0, 0, 1]);
         assert!(ifget(socket.as_fd(), b"\x02lo\x09").is_err());
@@ -471,11 +589,15 @@ mod tests {
     #[test]
     fn getifaddrs_lists_loopback_with_its_address() {
         let reply = getifaddrs().expect("getifaddrs(3)");
+        let name = [LOOPBACK, b"\0"].concat();
         let at = reply
-            .windows(3)
-            .position(|window| window == b"lo\0")
-            .expect("a record for lo");
-        assert_ne!(loopback_flags(&reply, at + 3) & INET_IFF_LOOPBACK, 0);
+            .windows(name.len())
+            .position(|window| window == name)
+            .expect("a record for loopback");
+        assert_ne!(
+            loopback_flags(&reply, at + name.len()) & INET_IFF_LOOPBACK,
+            0
+        );
         let address = [INET_IFOPT_ADDR, INET_AF_INET, 127, 0, 0, 1];
         assert!(reply.windows(address.len()).any(|window| window == address));
     }

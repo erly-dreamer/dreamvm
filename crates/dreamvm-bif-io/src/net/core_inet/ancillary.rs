@@ -20,8 +20,10 @@ fn control_name(level: i32, kind: i32) -> Option<&'static str> {
             libc::IP_TTL => Some("ttl"),
             libc::IP_RECVTTL => Some("recvttl"),
             libc::IP_PKTINFO => Some("pktinfo"),
+            #[cfg(target_os = "linux")]
             libc::IP_ORIGDSTADDR => Some("origdstaddr"),
             libc::IP_RECVTOS => Some("recvtos"),
+            #[cfg(target_os = "linux")]
             libc::IP_RECVERR => Some("recverr"),
             _ => None,
         },
@@ -30,14 +32,18 @@ fn control_name(level: i32, kind: i32) -> Option<&'static str> {
             libc::IPV6_HOPLIMIT => Some("hoplimit"),
             libc::IPV6_TCLASS => Some("tclass"),
             libc::IPV6_RECVTCLASS => Some("recvtclass"),
+            #[cfg(target_os = "linux")]
             libc::IPV6_RECVERR => Some("recverr"),
+            #[cfg(target_os = "linux")]
             libc::IPV6_FLOWINFO => Some("flowinfo"),
             _ => None,
         },
         libc::SOL_SOCKET => match kind {
+            #[cfg(target_os = "linux")]
             libc::SCM_CREDENTIALS => Some("credentials"),
             libc::SCM_RIGHTS => Some("rights"),
             libc::SCM_TIMESTAMP => Some("timestamp"),
+            #[cfg(target_os = "linux")]
             libc::SCM_TIMESTAMPNS => Some("timestampns"),
             _ => None,
         },
@@ -49,9 +55,11 @@ fn control_name(level: i32, kind: i32) -> Option<&'static str> {
 fn control_kind(level: i32, name: &str) -> Option<i32> {
     let kinds: &[i32] = match level {
         libc::SOL_SOCKET => &[
+            #[cfg(target_os = "linux")]
             libc::SCM_CREDENTIALS,
             libc::SCM_RIGHTS,
             libc::SCM_TIMESTAMP,
+            #[cfg(target_os = "linux")]
             libc::SCM_TIMESTAMPNS,
         ],
         libc::IPPROTO_IP => &[
@@ -59,8 +67,10 @@ fn control_kind(level: i32, name: &str) -> Option<i32> {
             libc::IP_TTL,
             libc::IP_RECVTTL,
             libc::IP_PKTINFO,
+            #[cfg(target_os = "linux")]
             libc::IP_ORIGDSTADDR,
             libc::IP_RECVTOS,
+            #[cfg(target_os = "linux")]
             libc::IP_RECVERR,
         ],
         libc::IPPROTO_IPV6 => &[
@@ -68,7 +78,9 @@ fn control_kind(level: i32, name: &str) -> Option<i32> {
             libc::IPV6_HOPLIMIT,
             libc::IPV6_TCLASS,
             libc::IPV6_RECVTCLASS,
+            #[cfg(target_os = "linux")]
             libc::IPV6_RECVERR,
+            #[cfg(target_os = "linux")]
             libc::IPV6_FLOWINFO,
         ],
         _ => &[],

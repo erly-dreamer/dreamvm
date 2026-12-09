@@ -2636,29 +2636,28 @@ fn accept_error_is_recoverable(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{
         ConnectionAborted, ConnectionReset, Interrupted, TimedOut, WouldBlock,
     };
-    if matches!(
+    let recoverable = matches!(
         err.kind(),
         Interrupted | ConnectionAborted | ConnectionReset | TimedOut | WouldBlock
-    ) {
-        return true;
-    }
+    );
     #[cfg(target_os = "linux")]
-    if let Some(raw) = err.raw_os_error() {
-        use rustix::io::Errno;
-        return [
-            Errno::PROTO,
-            Errno::NOPROTOOPT,
-            Errno::HOSTDOWN,
-            Errno::NONET,
-            Errno::HOSTUNREACH,
-            Errno::OPNOTSUPP,
-            Errno::NETUNREACH,
-            Errno::NETDOWN,
-        ]
-        .iter()
-        .any(|errno| errno.raw_os_error() == raw);
-    }
-    false
+    let recoverable = recoverable
+        || err.raw_os_error().is_some_and(|raw| {
+            use rustix::io::Errno;
+            [
+                Errno::PROTO,
+                Errno::NOPROTOOPT,
+                Errno::HOSTDOWN,
+                Errno::NONET,
+                Errno::HOSTUNREACH,
+                Errno::OPNOTSUPP,
+                Errno::NETUNREACH,
+                Errno::NETDOWN,
+            ]
+            .iter()
+            .any(|errno| errno.raw_os_error() == raw)
+        });
+    recoverable
 }
 
 /// Whether a socket error is the call timing out rather than failing.

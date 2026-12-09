@@ -3649,6 +3649,7 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
     match open_file_without_host(&reg, &path, modes) {
         Some(opened) => reply_open(env, modes, opened, false),
         None => {
+            #[cfg(target_os = "linux")]
             if modes.read
                 && !modes.write
                 && !modes.append
@@ -4803,21 +4804,21 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
             Err(posix) => return alloc_posix_error(env.ctx, env.meta.atoms, posix),
         };
         use rustix::fs::{AtFlags, CWD, Mode, OFlags, chmodat, fchmod, openat};
+
+        #[allow(clippy::cast_possible_truncation, clippy::unnecessary_cast)]
+        fn mode_from_u32(bits: u32) -> Mode {
+            Mode::from_bits_truncate(bits as _)
+        }
         let masked = mode & 0o6777;
         let res = match target {
             AttrWriteTarget::HostPath(p) => {
-                chmodat(CWD, &p, Mode::from_bits_truncate(masked), AtFlags::empty()).or_else(|_| {
-                    chmodat(
-                        CWD,
-                        &p,
-                        Mode::from_bits_truncate(masked & !0o6000),
-                        AtFlags::empty(),
-                    )
+                chmodat(CWD, &p, mode_from_u32(masked), AtFlags::empty()).or_else(|_| {
+                    chmodat(CWD, &p, mode_from_u32(masked & !0o6000), AtFlags::empty())
                 })
             }
             AttrWriteTarget::Preopen(PreopenTarget::Dir(dir_fd)) => {
-                fchmod(&dir_fd, Mode::from_bits_truncate(masked))
-                    .or_else(|_| fchmod(&dir_fd, Mode::from_bits_truncate(masked & !0o6000)))
+                fchmod(&dir_fd, mode_from_u32(masked))
+                    .or_else(|_| fchmod(&dir_fd, mode_from_u32(masked & !0o6000)))
             }
             // Open with `O_NOFOLLOW` before `fchmod` so a concurrent symlink
             // swap at `leaf` cannot escape the preopen capability root.
@@ -4835,8 +4836,8 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
                 }
             })
             .and_then(|fd| {
-                fchmod(&fd, Mode::from_bits_truncate(masked))
-                    .or_else(|_| fchmod(&fd, Mode::from_bits_truncate(masked & !0o6000)))
+                fchmod(&fd, mode_from_u32(masked))
+                    .or_else(|_| fchmod(&fd, mode_from_u32(masked & !0o6000)))
             }),
         };
         match res {
@@ -5781,7 +5782,9 @@ fn read_file_reply<'call>(
     match read_file_without_host(&reg, &path) {
         Some(result) => reply_read_file(env, args, result),
         None => match fs_ops::try_read_file_nonblocking(&path, MAX_FILE_IO_BYTES) {
+            #[cfg(target_os = "linux")]
             fs_ops::NonBlockingReadFile::Done(result) => reply_read_file_tracked(env, args, result),
+            #[cfg(target_os = "linux")]
             fs_ops::NonBlockingReadFile::Continue { file, partial } => run_dirty_job(
                 env,
                 args,

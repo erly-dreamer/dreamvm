@@ -101,8 +101,10 @@ pub(crate) fn local_sun_path(address: &socket2::SockAddr) -> &[u8] {
 /// restores the namespace, so an unwinding closure cannot leave the thread
 /// behind; the normal path calls [`NamespaceRestore::finish`] to see the error.
 /// A dirty worker that cannot move back runs no further job.
+#[cfg(target_os = "linux")]
 struct NamespaceRestore(Option<std::os::fd::OwnedFd>);
 
+#[cfg(target_os = "linux")]
 impl NamespaceRestore {
     fn finish(mut self) -> io::Result<()> {
         self.0
@@ -111,6 +113,7 @@ impl NamespaceRestore {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for NamespaceRestore {
     fn drop(&mut self) {
         if let Some(original) = self.0.take() {
@@ -119,6 +122,7 @@ impl Drop for NamespaceRestore {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn restore_namespace(original: &std::os::fd::OwnedFd) -> io::Result<()> {
     use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
     move_into_link_name_space(original.as_fd(), Some(LinkNameSpaceType::Network))
@@ -142,6 +146,7 @@ fn restore_namespace(original: &std::os::fd::OwnedFd) -> io::Result<()> {
 ///
 /// # Panics
 /// If `f` panics.
+#[cfg(target_os = "linux")]
 pub fn in_network_namespace<T: Send>(
     path: &[u8],
     f: impl FnOnce() -> io::Result<T> + Send,
@@ -158,6 +163,19 @@ pub fn in_network_namespace<T: Send>(
     })
 }
 
+/// Runs a network namespace operation on hosts that support `setns(2)`.
+///
+/// # Errors
+/// Returns `ENOSYS` when network namespaces are unavailable.
+#[cfg(not(target_os = "linux"))]
+pub fn in_network_namespace<T: Send>(
+    _path: &[u8],
+    _f: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+#[cfg(target_os = "linux")]
 fn on_this_thread_in_namespace<T>(path: &[u8], f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -732,6 +750,7 @@ pub(crate) fn sendmsg_ordinal(
 }
 
 /// One message of a `sendmmsg(2)` batch, borrowed for the synchronous call.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) struct SendMmsgMessage<'a> {
     pub data: &'a [u8],
     pub address: Option<&'a socket2::SockAddr>,
@@ -811,9 +830,8 @@ pub(crate) struct IfReq {
 
 /// One `ioctl(2)` whose argument is a `struct ifreq`.
 pub(crate) fn ioctl_ifreq(fd: i32, request: libc::c_ulong, req: &mut IfReq) -> io::Result<()> {
-    // SAFETY: `IfReq` has the platform ifreq size and alignment, and the
-    // exclusive borrow covers the whole synchronous call. The kernel validates
-    // the descriptor and writes at most the structure.
+    // SAFETY: IfReq holds the platform's ifreq prefix and at least the storage
+    // encoded by the request. The exclusive borrow covers the synchronous call.
     let ret = unsafe { libc::ioctl(fd, request as _, std::ptr::from_mut(req)) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
@@ -834,6 +852,7 @@ pub(crate) fn ioctl_int(fd: i32, request: libc::c_ulong) -> io::Result<libc::c_i
 
 /// `struct ifconf`: the interface-list buffer descriptor for `SIOCGIFCONF`.
 #[repr(C)]
+#[cfg(target_os = "linux")]
 struct IfConf {
     len: libc::c_int,
     buf: *mut libc::c_char,
@@ -841,6 +860,7 @@ struct IfConf {
 
 /// The largest `SIOCGIFCONF` buffer requested, about 25,000 interfaces. A
 /// request that would need more fails with `InvalidInput`.
+#[cfg(target_os = "linux")]
 const MAX_IFCONF_BYTES: usize = 1 << 20;
 
 /// Calls `query` with a zeroed buffer, doubling it until the reported length
@@ -848,6 +868,7 @@ const MAX_IFCONF_BYTES: usize = 1 << 20;
 /// `EINVAL` also grows it, as it does there. The buffer never exceeds
 /// [`MAX_IFCONF_BYTES`], so a host that keeps refusing costs a handful of
 /// requests. Returns the bytes the kernel reported.
+#[cfg(target_os = "linux")]
 fn grow_ifconf(
     record: usize,
     mut query: impl FnMut(&mut [u8]) -> io::Result<usize>,
@@ -873,6 +894,7 @@ fn grow_ifconf(
 }
 
 /// The kernel's interface list as `(name, sockaddr)` records.
+#[cfg(target_os = "linux")]
 pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
     let record = std::mem::size_of::<IfReq>();
     let buffer = grow_ifconf(record, |buffer| {
@@ -900,6 +922,11 @@ pub(crate) fn ioctl_ifconf(fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
             (name[..end].to_vec(), sockaddr)
         })
         .collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ioctl_ifconf(_fd: i32) -> io::Result<Vec<(Vec<u8>, [u8; 16])>> {
+    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
 /// Read an `int` socket option from a caller-supplied descriptor number.

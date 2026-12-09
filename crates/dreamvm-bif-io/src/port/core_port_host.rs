@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
 #[cfg(unix)]
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
@@ -824,11 +824,10 @@ fn write_chunk_cancellable(
             InheritedIoMode::SocketDontWait => {
                 use rustix::io::Errno;
                 use rustix::net::SendFlags;
-                match rustix::net::send(
-                    &*file,
-                    &chunk[offset..],
-                    SendFlags::DONTWAIT | SendFlags::NOSIGNAL,
-                ) {
+                let flags = SendFlags::DONTWAIT;
+                #[cfg(not(target_vendor = "apple"))]
+                let flags = flags | SendFlags::NOSIGNAL;
+                match rustix::net::send(&*file, &chunk[offset..], flags) {
                     Ok(0) => {
                         return Err(std::io::Error::new(
                             ErrorKind::WriteZero,
@@ -2136,8 +2135,7 @@ impl CorePortHost {
                     #[cfg(unix)]
                     {
                         let (parent_out, child_out) =
-                            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-                                .map_err(std::io::Error::from)?;
+                            pipe_cloexec().map_err(std::io::Error::from)?;
                         let child_err = child_out.as_fd().try_clone_to_owned()?;
                         cmd.stdout(Stdio::null()).stderr(Stdio::null());
                         cmd.fd_mappings(vec![
@@ -2178,9 +2176,7 @@ impl CorePortHost {
                     .stderr(Stdio::inherit());
                 let mut mappings = Vec::with_capacity(2);
                 if opts.write {
-                    let (child_in, parent_in) =
-                        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-                            .map_err(std::io::Error::from)?;
+                    let (child_in, parent_in) = pipe_cloexec().map_err(std::io::Error::from)?;
                     mappings.push(FdMapping {
                         parent_fd: child_in,
                         child_fd: 3,
@@ -2188,9 +2184,7 @@ impl CorePortHost {
                     custom_stdin = Some(std::fs::File::from(parent_in));
                 }
                 if opts.read {
-                    let (parent_out, child_out) =
-                        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-                            .map_err(std::io::Error::from)?;
+                    let (parent_out, child_out) = pipe_cloexec().map_err(std::io::Error::from)?;
                     mappings.push(FdMapping {
                         parent_fd: child_out,
                         child_fd: 4,
@@ -2810,9 +2804,53 @@ impl PortDriver for OsSpawnDriverRef {
 }
 
 #[cfg(unix)]
-fn make_cancel_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)
-        .map_err(std::io::Error::from)
+fn pipe_cloexec() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
+    pipe_with_cloexec(false)
+}
+
+#[cfg(unix)]
+fn make_cancel_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    pipe_with_cloexec(true).map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn pipe_with_cloexec(nonblocking: bool) -> rustix::io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "aix",
+        target_os = "espidf",
+        target_os = "haiku",
+        target_os = "horizon",
+        target_os = "nto"
+    )))]
+    {
+        use rustix::pipe::{PipeFlags, pipe_with};
+
+        let mut flags = PipeFlags::CLOEXEC;
+        flags.set(PipeFlags::NONBLOCK, nonblocking);
+        pipe_with(flags)
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "aix",
+        target_os = "espidf",
+        target_os = "haiku",
+        target_os = "horizon",
+        target_os = "nto"
+    ))]
+    {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use rustix::io::{FdFlags, fcntl_setfd};
+
+        let (rx, tx) = rustix::pipe::pipe()?;
+        for fd in [&rx, &tx] {
+            fcntl_setfd(fd, FdFlags::CLOEXEC)?;
+            if nonblocking {
+                fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+            }
+        }
+        Ok((rx, tx))
+    }
 }
 
 #[cfg(unix)]
@@ -3004,7 +3042,6 @@ fn admit_inherited_fd(
     write: bool,
 ) -> std::io::Result<(std::fs::File, InheritedIoMode)> {
     use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
-    use std::os::fd::AsFd;
 
     let orig_flags = fcntl_getfl(&file).map_err(std::io::Error::from)?;
     check_fd_access_mode(orig_flags, write)?;
@@ -3012,6 +3049,10 @@ fn admit_inherited_fd(
     let st = fstat(&file).map_err(std::io::Error::from)?;
     let kind = FileType::from_raw_mode(st.st_mode);
     if kind == FileType::Socket {
+        #[cfg(target_vendor = "apple")]
+        if write {
+            rustix::net::sockopt::set_socket_nosigpipe(&file, true)?;
+        }
         return Ok((file, InheritedIoMode::SocketDontWait));
     }
     if kind == FileType::RegularFile || orig_flags.contains(OFlags::NONBLOCK) {
@@ -3067,7 +3108,7 @@ fn open_child_pidfd(os_pid: u32) -> Option<std::os::fd::OwnedFd> {
 fn wait_for_natural_exit(
     child: &mut Option<Child>,
     closed: &AtomicBool,
-    #[cfg(unix)] cancel_rx: Option<&std::os::fd::OwnedFd>,
+    #[cfg(target_os = "linux")] cancel_rx: Option<&OwnedFd>,
 ) -> Option<ExitStatus> {
     if closed.load(Ordering::Acquire) {
         return None;
@@ -3512,7 +3553,7 @@ fn run_os_port_reader_loop(
                 let code = wait_for_natural_exit(
                     &mut child,
                     &driver.closed,
-                    #[cfg(unix)]
+                    #[cfg(target_os = "linux")]
                     cancel_rx.as_ref(),
                 )
                 .map(exit_status_code)
@@ -3551,7 +3592,7 @@ fn run_os_port_reader_loop(
         let exit_opt = wait_for_natural_exit(
             &mut child,
             &driver.closed,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             cancel_rx.as_ref(),
         );
         if driver.closed.load(Ordering::Acquire) || !table.lookup_probe(port).is_alive() {
@@ -4445,8 +4486,7 @@ mod tests {
     #[test]
     fn closing_inherited_input_fd_port_cancels_blocked_reader_and_releases_fd() {
         let (host, owner_pid, _dir) = test_host(8);
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let reader = std::fs::File::from(read_fd);
         let opts = CorePortOpenOpts {
             read: true,
@@ -4494,8 +4534,7 @@ mod tests {
     #[test]
     fn inherited_fd_output_port_writes_without_blocking_caller_and_without_mutating_o_nonblock() {
         let (host, owner_pid, _dir) = test_host(8);
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         // Confirm the pipe starts blocking.
         let flags_before = rustix::fs::fcntl_getfl(&write_fd).expect("getfl");
         assert!(!flags_before.contains(rustix::fs::OFlags::NONBLOCK));
@@ -4613,8 +4652,7 @@ mod tests {
         // 1. Direct stolen-readiness probe on an empty blocking pipe:
         //    admission opens a private nonblocking fd whose read returns
         //    WouldBlock immediately without setting O_NONBLOCK on the caller fd.
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let caller_read = read_fd.as_fd().try_clone_to_owned().expect("dup read");
         let flags_before = rustix::fs::fcntl_getfl(&caller_read).expect("getfl");
         assert!(!flags_before.contains(rustix::fs::OFlags::NONBLOCK));
@@ -4643,8 +4681,7 @@ mod tests {
         //    a competing reader steals bytes from a dup'd read fd while the port
         //    reader races on poll/read, then port_close must still exit promptly.
         let (host, owner_pid, _dir) = test_host(8);
-        let (r_fd, w_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
+        let (r_fd, w_fd) = pipe_cloexec().expect("pipe2");
         let competing_r = r_fd.as_fd().try_clone_to_owned().expect("dup read fd");
         let opts = CorePortOpenOpts {
             read: true,
@@ -4713,8 +4750,7 @@ mod tests {
     #[test]
     fn inherited_fd_writer_closes_port_with_epipe_on_first_broken_pipe_write() {
         let (host, owner_pid, dir) = test_host(8);
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         // Drop the read end before the first write so the first write fails with EPIPE.
         drop(read_fd);
 
@@ -4787,8 +4823,7 @@ mod tests {
             1 << 20,
         );
         let (_, owner_pid, _) = dir.reserve_pid_on(0);
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let opts = CorePortOpenOpts {
             read: false,
             write: true,
@@ -4859,8 +4894,7 @@ mod tests {
     #[test]
     fn failed_drain_thread_spawn_closes_port_instead_of_stranding_busy_queue() {
         let (host, owner_pid, dir) = test_host(8);
-        let (_read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (_read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let write_file = std::fs::File::from(write_fd);
         set_nonblocking_fd(&write_file).expect("nonblock");
 
@@ -4955,26 +4989,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn inherited_pty_and_socket_stolen_readiness_do_not_block_and_cancel_promptly() {
-        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-
-        // 1. Direct stolen-readiness probe on an empty blocking Unix stream socket:
-        //    admission chooses `SocketDontWait` (`MSG_DONTWAIT`) and returns
-        //    WouldBlock without setting O_NONBLOCK.
-        let (sock_a, sock_b) = rustix::net::socketpair(
-            rustix::net::AddressFamily::UNIX,
-            rustix::net::SocketType::STREAM,
-            rustix::net::SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("unix socketpair");
+    fn inherited_socket_stolen_readiness_does_not_block() {
+        // Admission uses MSG_DONTWAIT without changing the open file description.
+        let (sock_a, sock_b) = std::os::unix::net::UnixStream::pair().expect("unix socketpair");
         assert!(
             !rustix::fs::fcntl_getfl(&sock_a)
                 .expect("sock getfl")
                 .contains(rustix::fs::OFlags::NONBLOCK)
         );
         let (mut sock_file, sock_mode) =
-            admit_inherited_fd(std::fs::File::from(sock_a), false).expect("admit unix socket");
+            admit_inherited_fd(std::fs::File::from(OwnedFd::from(sock_a)), false)
+                .expect("admit unix socket");
         assert_eq!(sock_mode, InheritedIoMode::SocketDontWait);
         let (tx, rx) = std::sync::mpsc::channel();
         let sock_probe = std::thread::spawn(move || {
@@ -4990,8 +5015,14 @@ mod tests {
         assert_eq!(sock_res, Err(ErrorKind::WouldBlock));
         sock_probe.join().expect("sock probe joined");
         drop(sock_b);
+    }
 
-        // 2. Real Linux PTY slave stolen-readiness probe + competing-reader cancellation test:
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_pty_stolen_readiness_does_not_block_and_cancels_promptly() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+        // Real Linux PTY slave stolen-readiness probe + competing-reader cancellation test:
         //    admission reopens `/dev/pts/N` privately with `O_NONBLOCK` so stolen
         //    readiness returns `WouldBlock` without blocking or mutating `O_NONBLOCK`.
         let Ok(master) = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
@@ -5280,8 +5311,7 @@ mod tests {
             1 << 20,
         );
         let (_, owner_pid, _) = dir.reserve_pid_on(0);
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let caller_write = write_fd.as_fd().try_clone_to_owned().expect("dup write_fd");
         assert!(
             !rustix::fs::fcntl_getfl(&caller_write)
@@ -5356,8 +5386,7 @@ mod tests {
         // 2. Dropping `CorePortHost` with an idle `AsyncFdWriter` parked in `cv.wait`
         //    must wake the writer so it exits and drops its write fd (`POLLHUP`).
         let (host2, owner_pid2, _dir2) = test_host(8);
-        let (read_fd2, write_fd2) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
+        let (read_fd2, write_fd2) = pipe_cloexec().expect("pipe2");
         let _idle_port = host2
             .open_fd_port_with_files(
                 "0/1".into(),
@@ -5438,8 +5467,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     #[test]
     fn open_private_nonblocking_rejects_wrong_direction_pipe_with_ebadf() {
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
 
         // A read-only pipe end must never be reopened writable, and a
         // write-only pipe end must never be reopened readable.
@@ -5656,10 +5684,8 @@ mod tests {
         //    output is blocked/flushing transitions the port to `closing`, and
         //    `port_name_and_os_pid` must keep reporting `"0/1"` until output
         //    finishes draining and retires the generation.
-        let (in_read_fd, in_write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("in pipe");
-        let (out_read_fd, out_write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("out pipe");
+        let (in_read_fd, in_write_fd) = pipe_cloexec().expect("in pipe");
+        let (out_read_fd, out_write_fd) = pipe_cloexec().expect("out pipe");
         let opts = CorePortOpenOpts {
             read: true,
             write: true,
@@ -5765,10 +5791,8 @@ mod tests {
             1 << 20,
         );
         let (_, owner_pid, owner_slot_idx) = dir.reserve_pid_on(0);
-        let (in_read_fd, in_write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("in pipe");
-        let (out_read_fd, out_write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("out pipe");
+        let (in_read_fd, in_write_fd) = pipe_cloexec().expect("in pipe");
+        let (out_read_fd, out_write_fd) = pipe_cloexec().expect("out pipe");
         let opts = CorePortOpenOpts {
             read: true,
             write: true,
@@ -5893,8 +5917,7 @@ mod tests {
             1 << 20,
         );
         let (_, owner_pid, owner_slot_idx) = dir.reserve_pid_on(0);
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let write_file = std::fs::File::from(write_fd);
         // Simulate an already-O_NONBLOCK descriptor inherited from the host.
         set_nonblocking_fd(&write_file).expect("set O_NONBLOCK");
@@ -5989,8 +6012,7 @@ mod tests {
 
         // 1. Open a `{packet, 2}` pipe writer port and verify `port_command` frames
         //    output using the lock-free `slot_packets` table without touching `metas`.
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe");
+        let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
         let opts = CorePortOpenOpts {
             framing: CorePortFraming::Packet(2),
             read: false,
@@ -6211,6 +6233,7 @@ mod tests {
                 CorePortOpenOpts::default(),
             )
             .expect("spawn sleep");
+        #[cfg(target_os = "linux")]
         let os_pid = host
             .port_name_and_os_pid(sleeper)
             .and_then(|(_, p)| p)
