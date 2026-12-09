@@ -109,7 +109,7 @@ verify that the endpoint becomes reachable.
 | `SIGTERM` | Goes to `erl_signal_server`, where kernel's handler calls `init:stop/0`: applications stop, the node leaves EPMD and distribution, and DREAM exits `0`. A daemon that booted no kernel stops the same way without it. |
 | `SIGINT` | Starts the same graceful shutdown when no interactive break menu owns Ctrl-C. |
 | `SIGUSR1` | Writes a best-effort live crashdump without stopping the VM. |
-| `SIGHUP` | Flushes stderr and, on Linux when stderr names a file, reopens it for log rotation. Configuration is not reloaded. |
+| `SIGHUP` | Flushes stderr. On Linux and macOS, when stderr points to a file, reopens it for log rotation. Configuration is not reloaded. |
 | `SIGUSR2` | Logged and ignored by `dreamvm daemon` (Unix `-heart` supervision uses its own `{packet, 2}` watchdog protocol). |
 | `SIGQUIT` | Goes to `erl_signal_server`, where kernel's handler halts the node. |
 

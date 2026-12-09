@@ -1,5 +1,14 @@
 //! Declarative option tables and option-name lookup.
 
+#[cfg(target_os = "linux")]
+use libc::{IP_RECVOPTS, IP_RETOPTS};
+
+// Darwin's <netinet/in.h>. The pinned Rust libc omits these constants.
+#[cfg(target_vendor = "apple")]
+const IP_RECVOPTS: libc::c_int = 5;
+#[cfg(target_vendor = "apple")]
+const IP_RETOPTS: libc::c_int = 8;
+
 // ---------------------------------------------------------------------------
 // prim_socket:setopt/3, getopt/2
 // ---------------------------------------------------------------------------
@@ -298,13 +307,8 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         libc::IP_RECVERR,
         OptShape::Bool
     ),
-    #[cfg(target_os = "linux")]
-    plain_opt!(
-        "recvopts",
-        libc::IPPROTO_IP,
-        libc::IP_RECVOPTS,
-        OptShape::Bool
-    ),
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    plain_opt!("recvopts", libc::IPPROTO_IP, IP_RECVOPTS, OptShape::Bool),
     #[cfg(target_os = "linux")]
     plain_opt!(
         "recvorigdstaddr",
@@ -324,13 +328,8 @@ pub(super) const PLAIN_IP_OPTIONS: &[PlainOpt] = &[
         libc::IP_RECVTTL,
         OptShape::Bool
     ),
-    #[cfg(target_os = "linux")]
-    plain_opt!(
-        "retopts",
-        libc::IPPROTO_IP,
-        libc::IP_RETOPTS,
-        OptShape::Bool
-    ),
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    plain_opt!("retopts", libc::IPPROTO_IP, IP_RETOPTS, OptShape::Bool),
     #[cfg(target_os = "linux")]
     plain_opt!(
         "router_alert",

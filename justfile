@@ -402,14 +402,10 @@ _acceptance-runtime: _guard-cargo-target
 _acceptance-dev-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
     target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dreamvm.toml --locked --eject "$target_dir/acceptance-phoenix-dev" --output "$target_dir/release/dreamvm-phoenix-dev"
-    # Recompile the acceptance app's prod ebin so the harness never boots a
-    # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
-    # `mix compile` is fast when up-to-date and needs no network). Without it,
-    # editing `phoenix_app/lib` without re-running `acceptance-fixtures` leaves
-    # the harness serving an old beam -- e.g. a new `handle_event` clause is
-    # absent, so the LV crashes FunctionClauseError and the test times out.
+    # Restore locked prod dependencies from the seeded Hex cache and compile
+    # the latest acceptance app sources before the harness boots.
     rm -f acceptance/phoenix_app/.mix/compile.lock
-    test -d acceptance/phoenix_app/deps/phoenix || (cd acceptance/phoenix_app && MIX_ENV=prod HEX_OFFLINE=1 mise exec -- mix deps.get)
+    cd acceptance/phoenix_app && HEX_OFFLINE=true MIX_ENV=prod mise exec -- mix deps.get --only prod --check-locked
     cd acceptance/phoenix_app && MIX_ENV=prod mise exec -- mix compile
     rm -f acceptance/phoenix_app/.mix/compile.lock
     test -f acceptance/phoenix_app/_build/prod/lib/dream_acceptance/ebin/dream_acceptance.app

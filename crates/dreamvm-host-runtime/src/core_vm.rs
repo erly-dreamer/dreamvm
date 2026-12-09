@@ -5864,8 +5864,52 @@ struct CoreOsMonService {
     /// Whether the `disksup` worker has taken its first check, which it does
     /// on its first turn, before any request.
     disk_check_started: bool,
+    #[cfg(target_vendor = "apple")]
+    disk_work: Option<DiskWork>,
     /// While `sys:suspend` is in effect the worker takes only system messages.
     suspended: bool,
+}
+
+#[cfg(feature = "os-mon")]
+struct OsMonReplyTo {
+    client: RawWord,
+    tag: DetachedTerm,
+    alias_ref: Option<u64>,
+}
+
+#[cfg(feature = "os-mon")]
+impl OsMonReplyTo {
+    fn send(
+        self,
+        reply: &EtfTerm,
+        atoms: &AtomTable,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) {
+        let reply = etf_to_raw_word_on_owner(heap, atoms, reply);
+        let tag = self.tag.materialize_into(heap);
+        heap.reserve_young(3);
+        let tuple = heap
+            .try_alloc_tuple2(tag, reply)
+            .expect("reserved 3 young words for 2-tuple reply");
+        let payload = DetachedTerm::from_owner(heap, tuple);
+        if let Some(alias) = self
+            .alias_ref
+            .filter(|r| (r & dreamvm_core_actor::ALIAS_REF_FLAG) != 0)
+        {
+            alias_outbound.push((alias, payload));
+        } else {
+            outbound.push((self.client, payload));
+        }
+    }
+}
+
+#[cfg(all(feature = "os-mon", target_vendor = "apple"))]
+struct DiskWork {
+    sample: std::sync::mpsc::Receiver<Vec<dreamvm_bif_io::os_mon::DiskUsage>>,
+    request: Option<(OsMonReplyTo, Option<String>)>,
+    _cancel: dreamvm_resources::cancel::CancelOnDrop,
 }
 
 /// Why a native worker stops: an atom reason it interned, or the reason term
@@ -5944,6 +5988,8 @@ impl CoreOsMonService {
             observer: None,
             disk_data: EtfTerm::Nil,
             disk_check_started: false,
+            #[cfg(target_vendor = "apple")]
+            disk_work: None,
             suspended: false,
         }
     }
@@ -5970,6 +6016,107 @@ impl CoreOsMonService {
                 self_pid,
                 timeout,
             );
+        }
+    }
+
+    fn start_disk_check(&mut self, self_pid: RawWord) {
+        #[cfg(not(target_vendor = "apple"))]
+        self.check_disk_space(self_pid, dreamvm_bif_io::os_mon::disksup_disk_data);
+        #[cfg(target_vendor = "apple")]
+        if self.disk_work.is_none() {
+            self.disk_check_started = true;
+            self.start_disk_work(self_pid, None);
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn disk_ready_atom(&self) -> RawWord {
+        RawWord::atom(self.atoms.intern("$dreamvm_disksup_ready"))
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn start_disk_work(
+        &mut self,
+        self_pid: RawWord,
+        request: Option<(OsMonReplyTo, Option<String>)>,
+    ) {
+        use dreamvm_bif_io::os_mon::disksup;
+        use dreamvm_core_actor::SignalEnvelope;
+        use dreamvm_resources::cancel::{CancelOnDrop, CancelToken};
+
+        let cancel = CancelToken::new();
+        let guard = CancelOnDrop::new(cancel.clone());
+        let (tx, sample) = std::sync::mpsc::channel();
+        let path = request.as_ref().and_then(|(_, path)| path.clone());
+        let dir = self.dir.clone();
+        let ready = self.disk_ready_atom();
+        let wake = move || {
+            if let Some(dir) = dir.upgrade() {
+                let _ = dir.send_signal(
+                    self_pid,
+                    SignalEnvelope::Message {
+                        from: self_pid,
+                        payload: DetachedTerm::immediate(ready),
+                    },
+                );
+            }
+        };
+        self.disk_work = Some(DiskWork {
+            sample,
+            request,
+            _cancel: guard,
+        });
+        let worker_wake = wake.clone();
+        if std::thread::Builder::new()
+            .name("dreamvm-disksup".into())
+            .spawn(move || {
+                let disks = match path {
+                    Some(path) => {
+                        disksup::disk_info_for_path_cancellable(Path::new(&path), &cancel)
+                            .into_iter()
+                            .collect()
+                    }
+                    None => disksup::enumerate_local_disks_cancellable(&cancel),
+                };
+                if tx.send(disks).is_ok() {
+                    worker_wake();
+                }
+            })
+            .is_err()
+        {
+            // The sender was dropped. Wake the service to deliver the fallback.
+            wake();
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn finish_disk_work(
+        &mut self,
+        self_pid: RawWord,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) {
+        use dreamvm_bif_io::os_mon;
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(work) = &self.disk_work else {
+            return;
+        };
+        let disks = match work.sample.try_recv() {
+            Ok(disks) => disks,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+            Err(TryRecvError::Empty) => return,
+        };
+        let work = self.disk_work.take().expect("completed disk work");
+        if let Some((reply_to, path)) = work.request {
+            let reply = match path {
+                Some(path) => os_mon::disksup_disk_info_path_from(&path, disks.first()),
+                None => os_mon::disksup_disk_info_from(&disks),
+            };
+            reply_to.send(&reply, &self.atoms, heap, outbound, alias_outbound);
+        } else {
+            self.check_disk_space(self_pid, || os_mon::disksup_disk_data_from(&disks));
         }
     }
 
@@ -6334,6 +6481,7 @@ impl CoreOsMonService {
             }
             CoreOsMonKind::Disk => match &request {
                 EtfTerm::Atom(a) if a.as_str() == "get_disk_data" => (self.disk_data.clone(), None),
+                #[cfg(not(target_vendor = "apple"))]
                 EtfTerm::Atom(a) if a.as_str() == "get_disk_info" => {
                     (dreamvm_bif_io::os_mon::disksup_disk_info(), None)
                 }
@@ -6346,6 +6494,7 @@ impl CoreOsMonService {
                     });
                     (Self::sint_etf(pct), None)
                 }
+                #[cfg(not(target_vendor = "apple"))]
                 EtfTerm::Tuple(parts)
                     if parts.len() == 2
                         && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "get_disk_info") =>
@@ -6570,8 +6719,13 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             self.forget_monitor(client, monitor_ref);
             return ServiceTurnStep::YieldMore;
         }
+        #[cfg(target_vendor = "apple")]
+        if self.kind == CoreOsMonKind::Disk && msg == self.disk_ready_atom() {
+            self.finish_disk_work(self_pid, heap, outbound, alias_outbound);
+            return ServiceTurnStep::YieldMore;
+        }
         if self.kind == CoreOsMonKind::Disk && msg == RawWord::atom(self.atoms.intern("timeout")) {
-            self.check_disk_space(self_pid, dreamvm_bif_io::os_mon::disksup_disk_data);
+            self.start_disk_check(self_pid);
             return ServiceTurnStep::YieldMore;
         }
         let atom_system = self.atoms.intern("system");
@@ -6616,7 +6770,44 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             return ServiceTurnStep::YieldMore;
         };
 
-        let raw_tag_det = DetachedTerm::from_owner(heap, raw_tag_w);
+        let reply_to = OsMonReplyTo {
+            client: client_pid,
+            tag: DetachedTerm::from_owner(heap, raw_tag_w),
+            alias_ref,
+        };
+        #[cfg(target_vendor = "apple")]
+        if !is_system && self.kind == CoreOsMonKind::Disk {
+            let path = match &req_etf {
+                EtfTerm::Atom(a) if a.as_str() == "get_disk_info" => Some(Ok(None)),
+                EtfTerm::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(&parts[0], EtfTerm::Atom(a) if a.as_str() == "get_disk_info") =>
+                {
+                    Some(
+                        erly_etf::decode_string(&parts[1])
+                            .map(|path| (!path.is_empty()).then_some(path)),
+                    )
+                }
+                _ => None,
+            };
+            match path {
+                Some(Ok(path)) => {
+                    self.start_disk_work(self_pid, Some((reply_to, path)));
+                    return ServiceTurnStep::YieldMore;
+                }
+                Some(Err(_)) => {
+                    reply_to.send(
+                        &Self::atom_etf("ok"),
+                        &self.atoms,
+                        heap,
+                        outbound,
+                        alias_outbound,
+                    );
+                    return ServiceTurnStep::stop_atom(self.atoms.intern("badarg"));
+                }
+                None => {}
+            }
+        }
         let (reply_etf, stop_reason) = if is_system {
             let (reply, stop) = self.system_reply(self_pid, &req_etf);
             (reply, stop.map(WorkerStop::Term))
@@ -6624,22 +6815,7 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             let (reply, stop) = self.handle_call(self_pid, client_pid, req_etf);
             (reply, stop.map(WorkerStop::Atom))
         };
-
-        let reply_w = etf_to_raw_word_on_owner(heap, &self.atoms, &reply_etf);
-        let tag_w = raw_tag_det.materialize_into(heap);
-        heap.reserve_young(3);
-        let tup = heap
-            .try_alloc_tuple2(tag_w, reply_w)
-            .expect("reserved 3 young words for 2-tuple reply");
-        let det = DetachedTerm::from_owner(heap, tup);
-
-        if let Some(ref_id) = alias_ref
-            && (ref_id & dreamvm_core_actor::ALIAS_REF_FLAG) != 0
-        {
-            alias_outbound.push((ref_id, det));
-        } else {
-            outbound.push((client_pid, det));
-        }
+        reply_to.send(&reply_etf, &self.atoms, heap, outbound, alias_outbound);
 
         match stop_reason {
             Some(WorkerStop::Atom(reason)) => ServiceTurnStep::stop_atom(reason),
@@ -6668,12 +6844,20 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
         if !self.has_pending_work() {
             return None;
         }
-        self.check_disk_space(self_pid, dreamvm_bif_io::os_mon::disksup_disk_data);
+        self.start_disk_check(self_pid);
         Some(dreamvm_core_actor::homes::ServiceTurnStep::YieldMore)
     }
 
     fn accepts_message(&self, heap: &RegionOwner, msg: RawWord) -> bool {
-        !self.suspended
+        #[cfg(target_vendor = "apple")]
+        let available = if self.disk_work.is_some() {
+            !self.suspended && msg == self.disk_ready_atom()
+        } else {
+            !self.suspended
+        };
+        #[cfg(not(target_vendor = "apple"))]
+        let available = !self.suspended;
+        available
             || dreamvm_core_actor::is_sys_or_parent_exit_word(
                 heap,
                 msg,
@@ -8293,6 +8477,23 @@ mod os_mon_caller_tests {
                 .step_pending(pid, &mut heap, &mut outbound, &mut alias_outbound)
                 .is_some()
         );
+        #[cfg(target_vendor = "apple")]
+        let finish_check = |service: &mut CoreOsMonService,
+                            heap: &mut RegionOwner,
+                            outbound: &mut Vec<_>,
+                            alias_outbound: &mut Vec<_>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while service.disk_work.is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "disk check did not finish"
+                );
+                service.finish_disk_work(pid, heap, outbound, alias_outbound);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        #[cfg(target_vendor = "apple")]
+        finish_check(&mut service, &mut heap, &mut outbound, &mut alias_outbound);
         assert!(!service.has_pending_work());
         assert!(inner.dir.earliest_bif_timer_deadline().is_some());
         let first = request(&mut service);
@@ -8313,6 +8514,8 @@ mod os_mon_caller_tests {
             &mut outbound,
             &mut alias_outbound,
         );
+        #[cfg(target_vendor = "apple")]
+        finish_check(&mut service, &mut heap, &mut outbound, &mut alias_outbound);
         let rescanned = request(&mut service);
         assert_ne!(
             rescanned,

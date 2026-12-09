@@ -5,7 +5,18 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+
+fn command_output(cmd: &mut Command) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(feature = "ports")]
+    let child = dreamvm_bif_io::port::spawn_command_cloexec(cmd)?;
+    #[cfg(not(feature = "ports"))]
+    let child = cmd.spawn()?;
+    child.wait_with_output()
+}
 
 /// Discovered native Rust crate inside a Mix, Gleam, rebar3, or Cargo workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,18 +164,18 @@ pub struct CargoWorkspace {
 /// parse error of the root manifest it names.
 pub fn cargo_workspace(manifest_path: &Path) -> Result<CargoWorkspace, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = std::process::Command::new(cargo)
-        .args(["locate-project", "--workspace", "--message-format", "plain"])
-        .arg("--manifest-path")
-        .arg(manifest_path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            format!(
-                "cannot run cargo to locate the workspace of {}: {e}",
-                manifest_path.display()
-            )
-        })?;
+    let output = command_output(
+        Command::new(cargo)
+            .args(["locate-project", "--workspace", "--message-format", "plain"])
+            .arg("--manifest-path")
+            .arg(manifest_path),
+    )
+    .map_err(|e| {
+        format!(
+            "cannot run cargo to locate the workspace of {}: {e}",
+            manifest_path.display()
+        )
+    })?;
     if !output.status.success() {
         return Err(format!(
             "cargo cannot locate the workspace of {}: {}",
@@ -506,19 +517,19 @@ fn run_cargo_metadata(
     options: &[&str],
     cargo: &mut Command,
 ) -> Result<serde_json::Value, String> {
-    let output = cargo
-        .args(["metadata", "--format-version", "1"])
-        .args(options)
-        .arg("--manifest-path")
-        .arg(manifest_path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            format!(
-                "cannot run `cargo metadata` for {}: {e}; install Rust from https://rustup.rs",
-                manifest_path.display()
-            )
-        })?;
+    let output = command_output(
+        cargo
+            .args(["metadata", "--format-version", "1"])
+            .args(options)
+            .arg("--manifest-path")
+            .arg(manifest_path),
+    )
+    .map_err(|e| {
+        format!(
+            "cannot run `cargo metadata` for {}: {e}; install Rust from https://rustup.rs",
+            manifest_path.display()
+        )
+    })?;
     if !output.status.success() {
         return Err(format!(
             "cargo cannot read {}: {}",
@@ -825,16 +836,16 @@ fn foreign_sdk_package(
 /// that are not a Git checkout of their own, such as the ones an installed
 /// `dreamvm` unpacks inside a user's project.
 fn checkout_revision(checkout: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
-        .args(["rev-parse", "--show-toplevel", "HEAD"])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
+    let output = command_output(
+        Command::new("git")
+            .arg("-C")
+            .arg(checkout)
+            .args(["rev-parse", "--show-toplevel", "HEAD"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE"),
+    )
+    .ok()
+    .filter(|output| output.status.success())?;
     let text = String::from_utf8(output.stdout).ok()?;
     let (toplevel, revision) = text.trim_end().rsplit_once('\n')?;
     (Path::new(toplevel).canonicalize().ok()? == checkout.canonicalize().ok()?)
@@ -1302,7 +1313,7 @@ pub extern "C" fn __dreamvm_dev_register(
         profile_spec.force_dev_reload,
     );
 
-    let output = cmd.output().map_err(|e| {
+    let output = command_output(&mut cmd).map_err(|e| {
         vec![DevCompileDiagnostic {
             file: leaf.manifest_path.display().to_string(),
             line: 1,
@@ -2167,14 +2178,15 @@ mod tests {
         let fork = dir.path().join("fork");
         package(&fork, "dreamvm", "");
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&fork)
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .output()
-                .expect("git runs");
+            let output = command_output(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&fork)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .args(args),
+            )
+            .expect("git runs");
             assert!(output.status.success(), "{output:?}");
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         };

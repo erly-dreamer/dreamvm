@@ -5,7 +5,9 @@
 //! and `esock_decode_cmsghdrs`; `prim_socket.erl` maps numeric levels.
 
 use super::*;
-use crate::net::raw_sockopt::{ReceivedMessage, SendControl, received_control_header};
+use crate::net::raw_sockopt::{
+    ReceivedMessage, SendControl, received_control_header, sockaddr_family,
+};
 use dreamvm_core_bif::BIF_RAW;
 
 fn atom(env: &CoreBifEnv<'_, '_, '_>, name: &str) -> RawWord {
@@ -112,10 +114,10 @@ fn ne_u32(bytes: &[u8]) -> u32 {
 
 /// A received native `sockaddr`, encoded as OTP's `esock_encode_sockaddr`.
 pub(super) fn alloc_native_sockaddr(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
-    if bytes.len() < 2 {
+    let Some(header) = bytes.first_chunk() else {
         return binary(env, bytes);
-    }
-    let family = i32::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
+    };
+    let family = i32::from(sockaddr_family(*header));
     let address = match family {
         libc::AF_INET if bytes.len() >= 16 => Some(SockAddr::from(SocketAddrV4::new(
             Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]),
@@ -145,6 +147,51 @@ pub(super) fn alloc_native_sockaddr(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u
     };
     let addr = binary(env, &bytes[2..]);
     map(env, &[("addr", addr), ("family", family)])
+}
+
+const TIMEVAL_SIZE: usize = std::mem::size_of::<libc::timeval>();
+const TIMEVAL_SEC: usize = std::mem::offset_of!(libc::timeval, tv_sec);
+const TIMEVAL_USEC: usize = std::mem::offset_of!(libc::timeval, tv_usec);
+
+const fn field_size<T, F>(_: fn(&T) -> &F) -> usize {
+    std::mem::size_of::<F>()
+}
+
+const TIMEVAL_SEC_SIZE: usize = field_size(|tv: &libc::timeval| &tv.tv_sec);
+const TIMEVAL_USEC_SIZE: usize = field_size(|tv: &libc::timeval| &tv.tv_usec);
+
+fn decode_timeval(data: &[u8]) -> Option<(i64, i64)> {
+    let data = data.get(..TIMEVAL_SIZE)?;
+    let signed = |field: &[u8]| match field.len() {
+        4 => Some(i64::from(i32::from_ne_bytes(field.try_into().ok()?))),
+        8 => Some(i64::from_ne_bytes(field.try_into().ok()?)),
+        _ => None,
+    };
+    Some((
+        signed(&data[TIMEVAL_SEC..TIMEVAL_SEC + TIMEVAL_SEC_SIZE])?,
+        signed(&data[TIMEVAL_USEC..TIMEVAL_USEC + TIMEVAL_USEC_SIZE])?,
+    ))
+}
+
+fn encode_timeval(seconds: i64, micros: i64) -> Option<Vec<u8>> {
+    let mut data = vec![0; TIMEVAL_SIZE];
+    let write = |field: &mut [u8], value: i64| {
+        match field.len() {
+            4 => field.copy_from_slice(&i32::try_from(value).ok()?.to_ne_bytes()),
+            8 => field.copy_from_slice(&value.to_ne_bytes()),
+            _ => return None,
+        }
+        Some(())
+    };
+    write(
+        &mut data[TIMEVAL_SEC..TIMEVAL_SEC + TIMEVAL_SEC_SIZE],
+        seconds,
+    )?;
+    write(
+        &mut data[TIMEVAL_USEC..TIMEVAL_USEC + TIMEVAL_USEC_SIZE],
+        micros,
+    )?;
+    Some(data)
 }
 
 fn alloc_recverr(env: &mut CoreBifEnv<'_, '_, '_>, data: &[u8]) -> RawWord {
@@ -256,7 +303,13 @@ fn control_value(
         (libc::IPPROTO_IP | libc::IPPROTO_IPV6, "recverr") if data.len() >= 16 => {
             alloc_recverr(env, data)
         }
-        (libc::SOL_SOCKET, name @ ("timestamp" | "timestampns"))
+        (libc::SOL_SOCKET, "timestamp") => {
+            let (seconds, micros) = decode_timeval(data)?;
+            let seconds = alloc_i64_word(&mut env.ctx.heap, seconds);
+            let micros = alloc_i64_word(&mut env.ctx.heap, micros);
+            map(env, &[("sec", seconds), ("usec", micros)])
+        }
+        (libc::SOL_SOCKET, "timestampns")
             if data.len() >= 2 * std::mem::size_of::<libc::c_long>() =>
         {
             let width = std::mem::size_of::<libc::c_long>();
@@ -269,8 +322,7 @@ fn control_value(
             };
             let seconds = alloc_i64_word(&mut env.ctx.heap, field(0));
             let fraction = alloc_i64_word(&mut env.ctx.heap, field(width));
-            let key = if name == "timestamp" { "usec" } else { "nsec" };
-            map(env, &[("sec", seconds), (key, fraction)])
+            map(env, &[("sec", seconds), ("nsec", fraction)])
         }
         _ => return None,
     })
@@ -409,8 +461,10 @@ fn send_payload(
                     let seconds = read_int_i64(&env.ctx.heap, map_field(env, value, "sec")?)?;
                     let fraction =
                         read_int_i64(&env.ctx.heap, map_field(env, value, fraction_key)?)?;
-                    // Linux `timeval` and `timespec` are two equal-width
-                    // signed fields with no padding.
+                    if name == "timestamp" {
+                        return encode_timeval(seconds, fraction);
+                    }
+                    // SCM_TIMESTAMPNS uses Linux's timespec layout.
                     let seconds = libc::time_t::try_from(seconds).ok()?;
                     let fraction = libc::c_long::try_from(fraction).ok()?;
                     let mut bytes = seconds.to_ne_bytes().to_vec();
@@ -456,4 +510,45 @@ pub(super) fn encode_send_controls(
         return None;
     }
     crate::net::raw_sockopt::sendmsg_control(&controls, capacity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    #[test]
+    fn sockaddr_family_uses_the_bsd_family_byte() {
+        assert_eq!(sockaddr_family([16, 2]), libc::AF_INET as u16);
+        assert_eq!(
+            sockaddr_family([28, libc::AF_INET6 as u8]),
+            libc::AF_INET6 as u16
+        );
+    }
+
+    #[test]
+    fn timeval_uses_native_field_widths_and_ignores_padding() {
+        let original = libc::timeval {
+            tv_sec: 123,
+            tv_usec: 456_789,
+        };
+        let seconds = original.tv_sec.to_ne_bytes();
+        let micros = original.tv_usec.to_ne_bytes();
+        let end = TIMEVAL_USEC + micros.len();
+        let mut data = vec![0xa5; TIMEVAL_SIZE];
+        data[TIMEVAL_SEC..TIMEVAL_SEC + seconds.len()].copy_from_slice(&seconds);
+        data[TIMEVAL_USEC..end].copy_from_slice(&micros);
+        assert_eq!(decode_timeval(&data), Some((123, 456_789)));
+        assert_eq!(decode_timeval(&data[..TIMEVAL_SIZE - 1]), None);
+
+        data[seconds.len()..TIMEVAL_USEC].fill(0);
+        data[end..].fill(0);
+        assert_eq!(encode_timeval(123, 456_789), Some(data));
+    }
 }

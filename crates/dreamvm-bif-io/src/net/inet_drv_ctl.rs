@@ -90,7 +90,7 @@ const INET_IFF_NPOINTTOPOINT: u32 = 0x0800;
 
 /// `BUFSIZ`: the fixed reply buffer `inet_ctl_ifget` fills.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-const IFGET_BUFSIZ: usize = 8192;
+const IFGET_BUFSIZ: usize = libc::BUFSIZ as usize;
 
 #[cfg(target_os = "linux")]
 /// `IFHWADDRLEN`: the hardware address length `SIOCGIFHWADDR` reports.
@@ -254,6 +254,8 @@ pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
     let fd = fd.as_raw_fd();
     let (name, opts) = split_ifname(data)?;
     let mut req = named_request(name);
+    #[cfg(target_vendor = "apple")]
+    let name = req.name;
     let mut out = Vec::new();
     for &opt in opts {
         match opt {
@@ -272,9 +274,21 @@ pub fn ifget(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<Vec<u8>> {
             INET_IFOPT_HWADDR => {
                 #[cfg(target_os = "linux")]
                 if ioctl_ifreq(fd, libc::SIOCGIFHWADDR as libc::c_ulong, &mut req).is_ok() {
-                    out.push(opt);
-                    out.extend_from_slice(&IFHWADDRLEN.to_be_bytes());
-                    out.extend_from_slice(&req.data[2..2 + usize::from(IFHWADDRLEN)]);
+                    push_hwaddr(&mut out, &req.data[2..2 + usize::from(IFHWADDRLEN)]);
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+                    let entries = interface_entries().map_err(|_| einval())?;
+                    if let Some(addr) = entries
+                        .iter()
+                        .filter(|entry| entry.name == name)
+                        .filter_map(|entry| entry.addr.as_ref())
+                        .filter_map(SelectedIfaddr::hardware_address)
+                        .find(|addr| !addr.is_empty())
+                    {
+                        push_hwaddr(&mut out, addr);
+                    }
                 }
             }
             INET_IFOPT_MTU => {
@@ -332,7 +346,9 @@ fn sockaddr_from_buf<'a>(
     };
     let (host_family, offset, len) = match *family {
         INET_AF_INET => (libc::AF_INET, 4, 4),
+        #[cfg(target_os = "linux")]
         INET_AF_INET6 => (libc::AF_INET6, 8, 16),
+        // Darwin's ifreq contains a 16-byte sockaddr.
         _ => return Err(einval()),
     };
     let (addr, rest) = take(rest, len)?;
@@ -341,7 +357,7 @@ fn sockaddr_from_buf<'a>(
     data[..2].copy_from_slice(&(host_family as u16).to_ne_bytes());
     #[cfg(target_vendor = "apple")]
     {
-        data[0] = if *family == INET_AF_INET { 16 } else { 28 };
+        data[0] = std::mem::size_of::<libc::sockaddr_in>() as u8;
         data[1] = host_family as u8;
     }
     Ok(rest)
@@ -363,6 +379,12 @@ pub fn ifset(fd: BorrowedFd<'_>, data: &[u8]) -> io::Result<()> {
         buf = rest;
         match *opt {
             INET_IFOPT_ADDR | INET_IFOPT_BROADADDR | INET_IFOPT_DSTADDR | INET_IFOPT_NETMASK => {
+                #[cfg(target_vendor = "apple")]
+                if let [INET_AF_INET6, rest @ ..] = buf {
+                    // The legacy Darwin ioctl uses an IPv4-sized ifreq.
+                    (_, buf) = take(rest, 16)?;
+                    continue;
+                }
                 buf = sockaddr_from_buf(buf, &mut req.data)?;
                 let request = match *opt {
                     INET_IFOPT_ADDR => SIOCSIFADDR,
@@ -454,13 +476,14 @@ fn push_ifaddr(out: &mut Vec<u8>, opt: u8, addr: &SelectedIfaddr) {
                 out.extend_from_slice(&seg.to_be_bytes());
             }
         }
-        SelectedIfaddr::Packet { addr, .. } => {
-            out.push(opt);
-            out.extend_from_slice(&(addr.len() as u16).to_be_bytes());
-            out.extend_from_slice(addr);
-        }
-        SelectedIfaddr::Inet(SockAddrOwned::Other) => {}
+        _ => {}
     }
+}
+
+fn push_hwaddr(out: &mut Vec<u8>, addr: &[u8]) {
+    out.push(INET_IFOPT_HWADDR);
+    out.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+    out.extend_from_slice(addr);
 }
 
 /// `INET_REQ_GETIFADDRS`: one record per `getifaddrs(3)` entry, each its
@@ -499,10 +522,12 @@ pub fn getifaddrs() -> io::Result<Vec<u8>> {
                 }
             }
             // `sockaddr_bufsz_need` above three: at least two address bytes.
-            Some(hwaddr @ SelectedIfaddr::Packet { addr, .. }) if addr.len() >= 2 => {
-                push_ifaddr(&mut out, INET_IFOPT_HWADDR, hwaddr);
+            Some(link) => {
+                if let Some(addr) = link.hardware_address().filter(|addr| addr.len() >= 2) {
+                    push_hwaddr(&mut out, addr);
+                }
             }
-            _ => {}
+            None => {}
         }
         out.push(0);
     }
@@ -558,6 +583,25 @@ mod tests {
     fn loopback_flags(reply: &[u8], at: usize) -> u32 {
         assert_eq!(reply[at], INET_IFOPT_FLAGS);
         u32::from_be_bytes([reply[at + 1], reply[at + 2], reply[at + 3], reply[at + 4]])
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn ifset_skips_ipv6_and_parses_following_options() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for opt in [
+            INET_IFOPT_ADDR,
+            INET_IFOPT_NETMASK,
+            INET_IFOPT_BROADADDR,
+            INET_IFOPT_DSTADDR,
+        ] {
+            let mut request = b"\x06nosuch".to_vec();
+            request.extend([opt, INET_AF_INET6]);
+            request.extend([0; 16]);
+            request.extend([INET_IFOPT_MTU, 0, 0, 5, 220]);
+            assert!(ifset(socket.as_fd(), &request).is_ok());
+            assert!(ifset(socket.as_fd(), &request[..request.len() - 1]).is_err());
+        }
     }
 
     #[test]

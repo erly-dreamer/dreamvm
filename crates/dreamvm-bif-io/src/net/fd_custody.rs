@@ -15,14 +15,18 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dreamvm_core_heap::cold_resources::ColdHandleId;
 
-/// `(st_dev, st_ino)` of an open socket. Some hosts (FreeBSD) report `(0, 0)`
-/// for sockets, which identifies nothing.
+/// `(st_dev, st_ino)` of an open socket.
 pub(crate) type FdIdentity = (u64, u64);
+
+fn known_identity(identity: Option<FdIdentity>) -> Option<FdIdentity> {
+    identity.filter(|&id| id != (0, 0))
+}
 
 /// One lifetime of a descriptor number, the unit OTP selects on. A new
 /// `generation` starts whenever a number comes to refer to a different open
@@ -79,6 +83,16 @@ enum FdSelectionOwner {
     Nif { sock: ColdHandleId, watch: WatchId },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FdOpen {
+    Fresh,
+    Borrowed,
+    /// A classic port does its I/O on an owned duplicate. It also reserves
+    /// the donor number for select ownership.
+    #[cfg(feature = "ports")]
+    DuplicatedDonor,
+}
+
 /// The open socket a descriptor number refers to in its current generation.
 struct FdLifetime {
     generation: u64,
@@ -86,8 +100,8 @@ struct FdLifetime {
     handles: usize,
     /// The socket's identity, when known.
     identity: Option<FdIdentity>,
-    /// A borrowed descriptor whose identity cannot tell it from a recycled
-    /// number: nobody may join it.
+    /// A classic port reserved an unidentified donor number. Other handles
+    /// cannot join that reservation.
     exclusive: bool,
     /// The watch NIF handles select under. It passes from handle to handle,
     /// also across a time without a select, until a classic port selects.
@@ -120,7 +134,7 @@ pub(crate) struct FdCustodyInner {
     classic_waker: std::sync::Weak<ReactorWaker>,
     /// The reactors that lost a descriptor under the current lock.
     evicted: Evicted,
-    /// Reports every identity as `(0, 0)`, as FreeBSD does for some sockets.
+    /// Reports every identity as `(0, 0)`, as some Unix hosts do for sockets.
     #[cfg(test)]
     pub(crate) ambiguous_identity: bool,
 }
@@ -128,40 +142,45 @@ pub(crate) struct FdCustodyInner {
 impl FdCustodyInner {
     /// Registers a handle on descriptor number `fd`, returning its key.
     ///
-    /// A `fresh` descriptor (a new or accepted socket, or a duplicate) was free
+    /// A fresh descriptor (a new or accepted socket, or a duplicate) was free
     /// until now, so whatever the number referred to before is closed and it
     /// starts a generation. A borrowed one (a donor) joins the current
     /// generation only while the number still refers to the same socket, and
     /// otherwise starts its own.
     ///
-    /// `None` refuses a donor: either its identity is unknown or ambiguous and
-    /// the number is already in use, or the number is held by such a donor.
+    /// A borrowed handle requires a known identity. A classic port holding a
+    /// duplicate can reserve an unidentified donor number while it is free.
     pub(crate) fn open_fd(
         &mut self,
         fd: i32,
-        fresh: bool,
+        kind: FdOpen,
         identity: Option<FdIdentity>,
-    ) -> Option<FdKey> {
+    ) -> io::Result<FdKey> {
         #[cfg(test)]
         let identity = if self.ambiguous_identity {
             identity.map(|_| (0, 0))
         } else {
             identity
         };
-        let exclusive = !fresh && identity.is_none_or(|id| id == (0, 0));
+        let identity = known_identity(identity);
+        if matches!(kind, FdOpen::Borrowed) && identity.is_none() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
+        let fresh = matches!(kind, FdOpen::Fresh);
+        let exclusive = !fresh && identity.is_none();
         if !fresh {
             if exclusive
                 && (self.lifetimes.contains_key(&fd) || self.owners.keys().any(|k| k.fd == fd))
             {
-                return None;
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
             if let Some(life) = self.lifetimes.get_mut(&fd) {
                 if life.exclusive {
-                    return None;
+                    return Err(io::Error::from_raw_os_error(libc::EBUSY));
                 }
                 if life.identity == identity {
                     life.handles += 1;
-                    return Some(FdKey {
+                    return Ok(FdKey {
                         fd,
                         generation: life.generation,
                     });
@@ -180,7 +199,7 @@ impl FdCustodyInner {
                 nif_watch: None,
             },
         );
-        Some(FdKey { fd, generation })
+        Ok(FdKey { fd, generation })
     }
 
     /// Unregisters a closed handle on `key`, retiring the generation with the
@@ -555,7 +574,7 @@ pub(crate) struct FdHandle {
 pub(crate) enum DonorRefused {
     /// Its number changed lifetimes since it was examined.
     Changed,
-    /// It cannot be told from another holder of the number.
+    /// Its identity cannot be distinguished from another holder of the number.
     Ambiguous,
 }
 
@@ -567,7 +586,7 @@ impl FdHandle {
         fd: i32,
         identity: Option<FdIdentity>,
     ) -> Option<Self> {
-        let key = custody.lock().open_fd(fd, true, identity)?;
+        let key = custody.lock().open_fd(fd, FdOpen::Fresh, identity).ok()?;
         Some(Self {
             custody: std::sync::Arc::clone(custody),
             key,
@@ -588,8 +607,8 @@ impl FdHandle {
             return Err(DonorRefused::Changed);
         }
         let key = table
-            .open_fd(fd, false, identity)
-            .ok_or(DonorRefused::Ambiguous)?;
+            .open_fd(fd, FdOpen::DuplicatedDonor, identity)
+            .map_err(|_| DonorRefused::Ambiguous)?;
         Ok(Self {
             custody: std::sync::Arc::clone(custody),
             key,
@@ -623,7 +642,7 @@ mod unix {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-    use super::FdIdentity;
+    use super::{FdIdentity, known_identity};
     #[cfg(target_os = "linux")]
     use crate::net::raw_sockopt::EpollPoller;
     use crate::net::raw_sockopt::fd_inode_identity;
@@ -665,10 +684,26 @@ mod unix {
             match self {
                 Self::Owned(_) => true,
                 Self::Unowned { origin_inode, .. } => {
-                    origin_inode.is_some() && fd_inode_identity(fd).ok() == *origin_inode
+                    matches_inode(*origin_inode, || fd_inode_identity(fd).ok())
                 }
             }
         }
+    }
+
+    fn matches_inode(
+        origin: Option<FdIdentity>,
+        current: impl FnOnce() -> Option<FdIdentity>,
+    ) -> bool {
+        known_identity(origin).is_some_and(|id| current() == Some(id))
+    }
+
+    #[test]
+    fn inode_recheck_requires_a_known_identity() {
+        for unknown in [None, Some((0, 0))] {
+            assert!(!matches_inode(unknown, || unknown));
+            assert!(!matches_inode(Some((1, 42)), || unknown));
+        }
+        assert!(matches_inode(Some((1, 42)), || Some((1, 42))));
     }
 
     /// Why `epoll` does not watch a target.
@@ -722,23 +757,14 @@ mod unix {
     }
 
     /// Removes `target` from `poller`. Sets `need_rebuild` when the kernel
-    /// refuses, or when the number may have been removed for another socket
-    /// because the donor's identity cannot tell them apart: the old
-    /// registration then survives as long as its socket does.
+    /// refuses, since the old registration can survive as long as its socket.
     #[cfg(target_os = "linux")]
     pub(crate) fn delete_epoll_watch(
         poller: &EpollPoller,
         target: &PollTargetFd,
         need_rebuild: &mut bool,
     ) {
-        let ambiguous = matches!(
-            target,
-            PollTargetFd::Unowned {
-                origin_inode: Some((0, 0)),
-                ..
-            }
-        );
-        if poller.delete(target.raw_fd()).is_err() || ambiguous {
+        if poller.delete(target.raw_fd()).is_err() {
             *need_rebuild = true;
         }
     }
@@ -854,44 +880,46 @@ mod tests {
     #[test]
     fn a_donor_joins_only_the_socket_it_wraps() {
         let mut custody = FdCustodyInner::default();
-        let owned = custody.open_fd(5, true, SOCKET).unwrap();
-        assert_eq!(custody.open_fd(5, false, SOCKET), Some(owned));
+        let owned = custody.open_fd(5, FdOpen::Fresh, SOCKET).unwrap();
+        assert_eq!(custody.open_fd(5, FdOpen::Borrowed, SOCKET).unwrap(), owned);
         // Another socket on the number, seen first by a donor or by its owner.
-        let other = custody.open_fd(5, false, Some((1, 43))).unwrap();
+        let other = custody.open_fd(5, FdOpen::Borrowed, Some((1, 43))).unwrap();
         assert_ne!(other, owned);
-        let fresh = custody.open_fd(5, true, Some((1, 43))).unwrap();
+        let fresh = custody.open_fd(5, FdOpen::Fresh, Some((1, 43))).unwrap();
         assert_ne!(fresh, other);
         // Handles of earlier sockets do not end the current lifetime.
         custody.close_fd(owned);
         custody.close_fd(owned);
         custody.close_fd(other);
-        assert_eq!(custody.open_fd(5, false, Some((1, 43))), Some(fresh));
+        assert_eq!(
+            custody.open_fd(5, FdOpen::Borrowed, Some((1, 43))).unwrap(),
+            fresh
+        );
     }
 
     #[test]
-    fn an_ambiguous_donor_is_admitted_alone_or_not_at_all() {
+    fn borrowed_registration_requires_a_known_identity() {
+        let mut custody = FdCustodyInner::default();
         for unknown in [None, Some((0, 0))] {
-            let mut custody = FdCustodyInner::default();
-            let sole = custody.open_fd(5, false, unknown).expect("a free number");
-            // Nobody joins it, however well identified.
-            assert_eq!(custody.open_fd(5, false, unknown), None);
-            assert_eq!(custody.open_fd(5, false, SOCKET), None);
-            custody.close_fd(sole);
-            let next = custody.open_fd(5, false, unknown).expect("closed");
-            assert_ne!(next, sole);
+            assert_eq!(
+                custody
+                    .open_fd(5, FdOpen::Borrowed, unknown)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENOTSUP)
+            );
+            assert_eq!(custody.lifetime_generation(5), None);
 
-            // A new socket on the number proves the donor closed; a donor that
-            // cannot show it wraps that socket is refused.
-            let fresh = custody.open_fd(5, true, SOCKET).unwrap();
-            assert_eq!(custody.open_fd(5, false, unknown), None);
-            custody.close_fd(fresh);
-
-            // So is one on a number somebody still selects.
-            let sock = test_handle();
-            custody.claim_nif(sock, fresh);
-            assert_eq!(custody.open_fd(5, false, unknown), None);
-            custody.set_nif_armed(sock, fresh, false);
-            assert!(custody.open_fd(5, false, unknown).is_some());
+            let owned = custody.open_fd(5, FdOpen::Fresh, unknown).unwrap();
+            assert_eq!(
+                custody
+                    .open_fd(5, FdOpen::Borrowed, unknown)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENOTSUP)
+            );
+            assert!(custody.is_current(owned));
+            custody.close_fd(owned);
         }
     }
 
@@ -899,7 +927,7 @@ mod tests {
     #[test]
     fn ports_own_reading_and_writing_separately() {
         let mut custody = FdCustodyInner::default();
-        let key = custody.open_fd(5, true, SOCKET).unwrap();
+        let key = custody.open_fd(5, FdOpen::Fresh, SOCKET).unwrap();
         let a = custody.claim_classic(key, 1, 1, true, true);
         // Selecting again keeps the watch; a new installation replaces it.
         assert_eq!(custody.claim_classic(key, 1, 1, true, true), a);
@@ -923,7 +951,7 @@ mod tests {
     #[test]
     fn a_port_and_a_nif_handle_take_the_descriptor_from_each_other() {
         let mut custody = FdCustodyInner::default();
-        let key = custody.open_fd(5, true, SOCKET).unwrap();
+        let key = custody.open_fd(5, FdOpen::Fresh, SOCKET).unwrap();
         let sock = test_handle();
         assert!(custody.claim_nif(sock, key));
         let (_, first) = custody.nif_owner(key).unwrap();

@@ -6,7 +6,7 @@
 # artifact), or check it after pushing tag v<version> to create/update the
 # draft GitHub Release.
 # Select individual targets to rebuild only their archives. Draft updates
-# retain the checksums of archives produced by earlier runs.
+# verify retained archives before replacing the checksum manifest.
 name: Draft release
 
 on:
@@ -51,7 +51,55 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      checkout_ref: ${{ steps.source.outputs.checkout_ref }}
+      version: ${{ steps.source.outputs.version }}
     steps:
+      - name: Check out the dispatch revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: ${{ inputs.create_draft_release }}
+
+      - name: Resolve release revision and version
+        id: source
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
+        run: |
+          workspace_version() {
+            python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])'
+          }
+
+          checkout_ref="$GITHUB_SHA"
+          version="${INPUT_VERSION:-$(workspace_version < Cargo.toml)}"
+          version="${version#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]; then
+            echo "::error::Invalid release version: $version"
+            exit 1
+          fi
+          if [[ "$CREATE_DRAFT_RELEASE" == true ]]; then
+            tag="v$version"
+            if ! git fetch --no-tags --depth=1 origin "refs/tags/$tag"; then
+              echo "::error::Could not fetch release tag $tag from origin"
+              exit 1
+            fi
+            checkout_ref="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+          fi
+          if [[ ! "$checkout_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected a full commit SHA for the release revision"
+            exit 1
+          fi
+
+          source_version="$(git show "$checkout_ref:Cargo.toml" | workspace_version)"
+          if [[ "$version" != "$source_version" ]]; then
+            printf '::error::Release version %q must match Cargo.toml at %s (%s)\n' \
+              "$version" "$checkout_ref" "$source_version"
+            exit 1
+          fi
+          {
+            echo "checkout_ref=$checkout_ref"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Select release targets
         id: matrix
         env:
@@ -82,47 +130,29 @@ jobs:
     needs: prepare
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    outputs:
-      version: ${{ steps.verify.outputs.version }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       ERL_CRASH_DUMP: /dev/null
       TARGET: ${{ matrix.target }}
+      CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
+      VERSION: ${{ needs.prepare.outputs.version }}
 
     steps:
       - name: Check out dreamvm
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
           persist-credentials: false
 
-      - name: Verify release version
-        id: verify
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
+      - name: Verify build revision
         run: |
-          workspace_version="$(awk -F'"' '
-            /^\[workspace\.package\][[:space:]]*$/ { in_package=1; next }
-            /^\[/ { in_package=0 }
-            in_package && /^version[[:space:]]*=/ { print $2; exit }
-          ' Cargo.toml)"
-          if [[ ! "$workspace_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]]; then
-            echo "::error::Could not read the workspace package version from Cargo.toml"
+          if [[ "$(git rev-parse HEAD)" != "$CHECKOUT_REF" ]]; then
+            echo "::error::Build checkout does not match $CHECKOUT_REF"
             exit 1
           fi
-
-          version="${INPUT_VERSION:-$workspace_version}"
-          version="${version#v}"
-          if [[ "$version" != "$workspace_version" ]]; then
-            printf '::error::Release version %q must match Cargo.toml (%s)\n' "$version" "$workspace_version"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          {
-            echo "VERSION=$version"
-            echo "ARCHIVE=dreamvm-v${version}-${TARGET}"
-          } >> "$GITHUB_ENV"
+          echo "ARCHIVE=dreamvm-v${VERSION}-${TARGET}" >> "$GITHUB_ENV"
 
       # The CLI's default features embed the OTP and Elixir pins in mise.toml.
       - name: Install mise and pinned toolchain
@@ -153,7 +183,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$ARCHIVE.tar.gz" -C "$smoke_root"
           unpacked="$smoke_root/$ARCHIVE"
           mkdir "$smoke_root/home"
-          cd "$smoke_root"
+          cd "$smoke_root" || exit 1
           smoke() {
             env -i PATH=/usr/bin:/bin HOME="$smoke_root/home" LANG=en_US.UTF-8 \
               ERL_CRASH_DUMP=/dev/null "$@"
@@ -175,17 +205,24 @@ jobs:
           compression-level: 0
 
   publish-draft-release:
-    needs: build
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     concurrency:
-      group: draft-release-v${{ needs.build.outputs.version }}
+      group: draft-release-v${{ needs.prepare.outputs.version }}
       cancel-in-progress: false
     env:
-      TAG: v${{ needs.build.outputs.version }}
+      TAG: v${{ needs.prepare.outputs.version }}
+      CHECKOUT_REF: ${{ needs.prepare.outputs.checkout_ref }}
 
     steps:
+      - name: Check out the release revision
+        if: ${{ inputs.create_draft_release }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
       - name: Download release tarballs
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -193,53 +230,11 @@ jobs:
           path: release-bundle
           merge-multiple: true
 
-      - name: Read existing draft checksums
-        id: draft
-        if: ${{ inputs.create_draft_release }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          releases="$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]')"
-          if jq -e 'any(.[]; .draft == false)' <<< "$releases" > /dev/null; then
-            echo "::error::Release $TAG is already published"
-            exit 1
-          fi
-          case "$(jq 'length' <<< "$releases")" in
-            0) echo "exists=false" >> "$GITHUB_OUTPUT" ;;
-            1)
-              echo "exists=true" >> "$GITHUB_OUTPUT"
-              if jq -e 'any(.[0].assets[]; .name == "SHA256SUMS")' <<< "$releases" > /dev/null; then
-                gh release download "$TAG" --pattern SHA256SUMS --output "$RUNNER_TEMP/existing-SHA256SUMS"
-              fi
-              ;;
-            *)
-              echo "::error::Multiple draft releases match $TAG"
-              exit 1
-              ;;
-          esac
-
-      - name: Generate and verify checksums
+      - name: Verify checksums of newly built archives
         working-directory: release-bundle
         run: |
-          existing="$RUNNER_TEMP/existing-SHA256SUMS"
-          if [[ -f "$existing" ]]; then
-            current="$RUNNER_TEMP/current-SHA256SUMS"
-            sha256sum dreamvm-v*.tar.gz > "$current"
-            awk -v prefix="dreamvm-$TAG-" '
-              NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ ||
-              index($2, prefix) != 1 || $2 !~ /^[A-Za-z0-9._+-]+[.]tar[.]gz$/ {
-                print "::error::Invalid SHA256SUMS entry" > "/dev/stderr"
-                exit 1
-              }
-              { sums[$2] = $1 "  " $2 }
-              END { for (archive in sums) print sums[archive] }
-            ' "$existing" "$current" | LC_ALL=C sort -k2,2 > SHA256SUMS
-          else
-            sha256sum dreamvm-v*.tar.gz > SHA256SUMS
-          fi
-          sha256sum -c --strict --ignore-missing SHA256SUMS
+          sha256sum "dreamvm-$TAG-"*.tar.gz | LC_ALL=C sort -k2,2 > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
 
       - name: Create or update draft release
         if: ${{ inputs.create_draft_release }}
@@ -247,14 +242,207 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          DRAFT_EXISTS: ${{ steps.draft.outputs.exists }}
         run: |
-          if [[ "$DRAFT_EXISTS" == true ]]; then
-            gh release upload "$TAG" --clobber dreamvm-v*.tar.gz SHA256SUMS
-          else
-            gh release create "$TAG" --draft --verify-tag --title "DREAM $TAG" \
-              --generate-notes dreamvm-v*.tar.gz SHA256SUMS
+          verify_remote_tag() {
+            local tag_commit
+            if ! git fetch --no-tags --depth=1 origin "refs/tags/$TAG"; then
+              echo "::error::Could not fetch release tag $TAG from origin"
+              exit 1
+            fi
+            tag_commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+            if [[ "$tag_commit" != "$CHECKOUT_REF" ]]; then
+              echo "::error::Release tag $TAG now resolves to $tag_commit, expected $CHECKOUT_REF"
+              exit 1
+            fi
+          }
+
+          require_draft() {
+            if ! jq -e --arg tag "$TAG" '.draft == true and .tag_name == $tag' <<< "$1" > /dev/null; then
+              echo "::error::Release $TAG is no longer a draft matching $TAG"
+              exit 1
+            fi
+            if ! jq -e --arg commit "$CHECKOUT_REF" '
+              [.body // "" | scan("<!-- dreamvm-release-commit: ([0-9a-f]{40}) -->") | .[0]] == [$commit]
+            ' <<< "$1" > /dev/null; then
+              echo "::error::Draft $TAG was built from a different or unrecorded commit; delete and recreate the draft at $CHECKOUT_REF"
+              exit 1
+            fi
+          }
+
+          find_single_release() {
+            local releases count
+            releases="$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100")"
+            count="$(jq --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | length' <<< "$releases")"
+            if (( count > 1 )); then
+              echo "::error::Multiple releases match tag $TAG; delete duplicate drafts before retrying"
+              exit 1
+            fi
+            if (( count == 1 )); then
+              jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)][0]' <<< "$releases"
+            fi
+          }
+
+          list_archive_assets() {
+            jq -r --arg pattern "$archive_pattern" '
+              .assets[] | select(.name | endswith(".tar.gz")) |
+              if (.name | test("\\A" + $pattern + "\\z")) then "\(.id)\t\(.name)"
+              else error("Unexpected release archive name: " + (.name | @json)) end
+            ' <<< "$1"
+          }
+
+          upload_release_asset() {
+            local rel_id="$1"
+            local file_path="$2"
+            local asset_name="$3"
+            local content_type="$4"
+            local current_json="$5"
+            local old_id
+            while IFS= read -r old_id; do
+              [[ -n "$old_id" ]] || continue
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$old_id" > /dev/null
+            done < <(jq -r --arg name "$asset_name" '.assets[] | select(.name == $name) | .id' <<< "$current_json")
+            gh api -X POST \
+              -H "Content-Type: $content_type" \
+              --input "$file_path" \
+              "https://uploads.github.com/repos/$GH_REPO/releases/$rel_id/assets?name=$asset_name" > /dev/null
+          }
+
+          if [[ "$(git rev-parse HEAD)" != "$CHECKOUT_REF" ]]; then
+            echo "::error::Publish checkout does not match the build revision $CHECKOUT_REF"
+            exit 1
           fi
+
+          archive_pattern='[A-Za-z0-9][A-Za-z0-9._+-]*\.tar\.gz'
+          new_archives=("dreamvm-$TAG-"*.tar.gz)
+          declare -A expected_hashes=()
+          for archive in "${new_archives[@]}"; do
+            if [[ ! "$archive" =~ ^$archive_pattern$ ]]; then
+              echo "::error::Unexpected build archive name: $archive"
+              exit 1
+            fi
+            checksum="$(sha256sum -- "$archive")"
+            expected_hashes[$archive]="${checksum%% *}"
+          done
+          verify_dir="$(mktemp -d "$RUNNER_TEMP/dream-checksums.XXXXXX")"
+          trap 'rm -rf "$verify_dir"' EXIT
+
+          verify_remote_tag
+          release="$(find_single_release)"
+          if [[ -n "$release" ]]; then
+            require_draft "$release"
+            release_id="$(jq -r '.id' <<< "$release")"
+            retained_archives=()
+            while IFS=$'\t' read -r _asset_id archive; do
+              if [[ -n "$archive" && -z "${expected_hashes[$archive]:-}" ]]; then
+                retained_archives+=("$archive")
+              fi
+            done < <(list_archive_assets "$release")
+
+            if (( ${#retained_archives[@]} )); then
+              prior_manifest="$verify_dir/prior-SHA256SUMS"
+              prior_ids=()
+              while IFS= read -r id; do
+                [[ -n "$id" ]] && prior_ids+=("$id")
+              done < <(jq -r '.assets[] | select(.name == "SHA256SUMS") | .id' <<< "$release")
+              if (( ${#prior_ids[@]} != 1 )); then
+                echo "::error::Draft $TAG requires exactly one prior SHA256SUMS to retain archives"
+                exit 1
+              fi
+              gh api -H 'Accept: application/octet-stream' \
+                "repos/$GH_REPO/releases/assets/${prior_ids[0]}" > "$prior_manifest"
+              if [[ ! -s "$prior_manifest" ]]; then
+                echo "::error::Draft $TAG prior SHA256SUMS is empty"
+                exit 1
+              fi
+              if IFS= read -r -d '' _ < "$prior_manifest"; then
+                echo "::error::The prior SHA256SUMS for draft $TAG contains a NUL byte"
+                exit 1
+              fi
+              declare -A prior_hashes=()
+              manifest_line="^([[:xdigit:]]{64}) [ *]($archive_pattern)$"
+              while IFS= read -r line || [[ -n "$line" ]]; do
+                if [[ ! "$line" =~ $manifest_line ]]; then
+                  echo "::error::Malformed entry in the prior SHA256SUMS for draft $TAG"
+                  exit 1
+                fi
+                archive="${BASH_REMATCH[2]}"
+                if [[ -n "${prior_hashes[$archive]:-}" ]]; then
+                  echo "::error::Duplicate entry for $archive in the prior SHA256SUMS for draft $TAG"
+                  exit 1
+                fi
+                prior_hashes[$archive]="${BASH_REMATCH[1],,}"
+              done < "$prior_manifest"
+              for archive in "${retained_archives[@]}"; do
+                if [[ -z "${prior_hashes[$archive]:-}" ]]; then
+                  echo "::error::Retained archive $archive is missing from the prior SHA256SUMS for draft $TAG"
+                  exit 1
+                fi
+                expected_hashes[$archive]="${prior_hashes[$archive]}"
+              done
+            fi
+          else
+            gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body \
+              > "$verify_dir/release-notes.md"
+            printf '\n<!-- dreamvm-release-commit: %s -->\n' "$CHECKOUT_REF" >> "$verify_dir/release-notes.md"
+            verify_remote_tag
+            release="$(gh api -X POST "repos/$GH_REPO/releases" \
+              -f tag_name="$TAG" \
+              -f name="DREAM $TAG" \
+              -F body="@$verify_dir/release-notes.md" \
+              -F draft=true)"
+            require_draft "$release"
+            release_id="$(jq -r '.id' <<< "$release")"
+          fi
+
+          for archive in "${new_archives[@]}"; do
+            upload_release_asset "$release_id" "$archive" "$archive" 'application/gzip' "$release"
+          done
+
+          release="$(gh api "repos/$GH_REPO/releases/$release_id")"
+          require_draft "$release"
+          if ! jq -e 'all(.assets[] | select(.name | endswith(".tar.gz")); .state == "uploaded")' \
+            <<< "$release" > /dev/null; then
+            echo "::error::Draft $TAG contains an incomplete archive upload"
+            exit 1
+          fi
+          live_assets="$(list_archive_assets "$release")"
+          (
+            cd "$verify_dir" || exit 1
+            while IFS=$'\t' read -r asset_id archive; do
+              [[ -n "$archive" ]] || continue
+              if [[ -z "${expected_hashes[$archive]:-}" ]]; then
+                echo "::error::Unexpected archive $archive on draft $TAG"
+                exit 1
+              fi
+              gh api -H 'Accept: application/octet-stream' \
+                "repos/$GH_REPO/releases/assets/$asset_id" > "$archive"
+              checksum="$(sha256sum -- "$archive")"
+              if [[ "${checksum%% *}" != "${expected_hashes[$archive]}" ]]; then
+                echo "::error::SHA-256 mismatch for $archive on draft $TAG"
+                exit 1
+              fi
+              printf '%s\n' "$checksum" >> verified-sums
+            done <<< "$live_assets"
+            for archive in "${!expected_hashes[@]}"; do
+              if [[ ! -f "$archive" ]]; then
+                echo "::error::Expected archive $archive is missing from draft $TAG"
+                exit 1
+              fi
+            done
+            LC_ALL=C sort -k2,2 verified-sums > SHA256SUMS
+            sha256sum -c --strict SHA256SUMS
+          )
+
+          verify_remote_tag
+          current_release="$(gh api "repos/$GH_REPO/releases/$release_id")"
+          require_draft "$current_release"
+          asset_ids='[.assets[] | {id, name}] | sort_by(.name)'
+          if [[ "$(jq -c "$asset_ids" <<< "$current_release")" != \
+                "$(jq -c "$asset_ids" <<< "$release")" ]]; then
+            echo "::error::Draft $TAG assets changed while verifying checksums"
+            exit 1
+          fi
+          upload_release_asset "$release_id" "$verify_dir/SHA256SUMS" 'SHA256SUMS' 'text/plain' "$current_release"
 
       - name: Upload dry-run release bundle
         if: ${{ !inputs.create_draft_release }}

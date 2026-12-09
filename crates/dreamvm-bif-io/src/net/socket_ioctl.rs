@@ -25,6 +25,11 @@ pub(crate) enum IoctlShape {
 #[cfg(target_os = "linux")]
 const SIOCATMARK: libc::c_ulong = 0x8905;
 
+/// Darwin <sys/sockio.h> defines this request as `_IOR('s', 7, int)`.
+#[cfg(target_vendor = "apple")]
+const SIOCATMARK: libc::c_ulong =
+    nix::request_code_read!(b's', 7, std::mem::size_of::<libc::c_int>());
+
 /// Every request DREAM's modern host implements, with its Linux request code
 /// and argument shape. `socket:supports(ioctl_requests)` reports these names.
 #[cfg(target_os = "linux")]
@@ -123,7 +128,17 @@ pub(crate) const IOCTL_REQUESTS: &[(&str, libc::c_ulong, IoctlShape)] = &[
     ),
 ];
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_vendor = "apple")]
+pub(crate) const IOCTL_REQUESTS: &[(&str, libc::c_ulong, IoctlShape)] = &[
+    (
+        "nread",
+        libc::FIONREAD as libc::c_ulong,
+        IoctlShape::Nullary,
+    ),
+    ("atmark", SIOCATMARK, IoctlShape::Nullary),
+];
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 pub(crate) const IOCTL_REQUESTS: &[(&str, libc::c_ulong, IoctlShape)] = &[];
 
 /// OTP's `esock_ioctl_flags` table, in declaration order.
@@ -165,27 +180,41 @@ pub(crate) const IOCTL_FLAGS: &[(&str, i32)] = &[
     ("private", 0),
 ];
 
+#[cfg(target_vendor = "apple")]
+macro_rules! apple_flag {
+    ($flag:ident) => {
+        libc::$flag
+    };
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+macro_rules! apple_flag {
+    ($flag:ident) => {
+        0
+    };
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) const IOCTL_FLAGS: &[(&str, i32)] = &[
-    ("up", 0),
-    ("broadcast", 0),
-    ("debug", 0),
-    ("loopback", 0),
-    ("pointopoint", 0),
-    ("notrailers", 0),
+    ("up", apple_flag!(IFF_UP)),
+    ("broadcast", apple_flag!(IFF_BROADCAST)),
+    ("debug", apple_flag!(IFF_DEBUG)),
+    ("loopback", apple_flag!(IFF_LOOPBACK)),
+    ("pointopoint", apple_flag!(IFF_POINTOPOINT)),
+    ("notrailers", apple_flag!(IFF_NOTRAILERS)),
     ("knowsepoch", 0),
-    ("running", 0),
-    ("noarp", 0),
-    ("promisc", 0),
-    ("allmulti", 0),
+    ("running", apple_flag!(IFF_RUNNING)),
+    ("noarp", apple_flag!(IFF_NOARP)),
+    ("promisc", apple_flag!(IFF_PROMISC)),
+    ("allmulti", apple_flag!(IFF_ALLMULTI)),
     ("master", 0),
-    ("oactive", 0),
+    ("oactive", apple_flag!(IFF_OACTIVE)),
     ("slave", 0),
-    ("simplex", 0),
-    ("multicast", 0),
-    ("link0", 0),
-    ("link1", 0),
-    ("link2", 0),
+    ("simplex", apple_flag!(IFF_SIMPLEX)),
+    ("multicast", apple_flag!(IFF_MULTICAST)),
+    ("link0", apple_flag!(IFF_LINK0)),
+    ("link1", apple_flag!(IFF_LINK1)),
+    ("link2", apple_flag!(IFF_LINK2)),
     ("portsel", 0),
     ("automedia", 0),
     ("dynamic", 0),

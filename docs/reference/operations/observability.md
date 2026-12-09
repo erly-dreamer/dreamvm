@@ -189,21 +189,24 @@ in the node's Erlang shell. Its Linux services report host measurements.
   `system_total_memory`. In `get_memory_data/0`, the `Worst` element is
   always `undefined`: the native worker does not sample individual processes,
   so it never reports a worker pid with a VM-wide byte count.
-- **`disksup`:** Reads `/proc/mounts` and calls safe `statvfs(2)`, returning
-  OTP's KiB size and GNU `df` capacity percentage shapes and raising
-  `{disk_almost_full, _}` alarms. It takes a first sample when it starts and
-  then one per check interval, and `get_disk_data/0` returns the last stored
-  sample (`[]` until the first one) without scanning. Network filesystems and
-  `squashfs` mounts are skipped, while `overlay`, `tmpfs`, and `devtmpfs` are
-  retained.
+- **`disksup`:** On Linux, reads `/proc/mounts` and calls safe `statvfs(2)`.
+  On macOS, queries `/bin/df -kP -T ufs,hfs,apfs` on a cancellable worker so
+  periodic and per-path checks stay off the scheduler thread and match Apple
+  APFS accounting. Both return OTP's KiB size and capacity percentage shapes
+  and raise `{disk_almost_full, _}` alarms. It takes a first sample when it
+  starts and then one per check interval, and `get_disk_data/0` returns the
+  last stored sample (`[]` until the first one) without scanning. On Linux,
+  network filesystems and `squashfs` mounts are skipped, while `overlay`,
+  `tmpfs`, and `devtmpfs` are retained.
 
 Operational caveats:
 
-- **Linux-only backend:** Non-Linux operating systems return OTP's dummy
-  fallback shapes (`0`, `[]`, `[{"none", 0, 0}]`).
-- **Unresponsive mounts:** `disksup` invokes `statvfs(2)` synchronously on
-  local mount entries, so an unresponsive local mount can stall the worker's
-  periodic check and `get_disk_info` calls.
+- **Platform coverage:** `memsup` and `cpu_sup` use Linux `/proc` backends;
+  `disksup` supports Linux and macOS. Other operating systems return OTP's
+  dummy fallback shapes (`0`, `[]`, `[{"none", 0, 0}]`).
+- **Unresponsive mounts:** On Linux, `disksup` invokes `statvfs(2)`
+  synchronously on local mount entries, so an unresponsive local mount can
+  stall the worker's periodic check and `get_disk_info` calls.
 
 ## External probes
 

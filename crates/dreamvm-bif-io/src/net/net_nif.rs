@@ -5,23 +5,11 @@ use std::ffi::{CStr, CString};
 #[cfg(not(target_os = "linux"))]
 use std::sync::{Mutex, OnceLock};
 
-pub(crate) fn errno_name(errno: i32) -> &'static str {
-    match errno {
-        libc::ENODEV => "enodev",
-        libc::ENXIO => "enxio",
-        libc::ENOMEM => "enomem",
-        libc::EAFNOSUPPORT => "eafnosupport",
-        libc::ENOENT => "enoent",
-        _ => "einval",
-    }
-}
-
 fn last_errno_name() -> &'static str {
-    errno_name(
-        std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO),
-    )
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .and_then(crate::errno::errno_name)
+        .unwrap_or("einval")
 }
 
 /// Read the full OS hostname using `gethostname(2)`.
@@ -499,6 +487,31 @@ pub(crate) enum SelectedIfaddr {
         pkttype: u8,
         addr: Vec<u8>,
     },
+    #[cfg(target_vendor = "apple")]
+    Link {
+        index: u16,
+        kind: u8,
+        nlen: u8,
+        alen: u8,
+        slen: u8,
+        data: Vec<u8>,
+    },
+}
+
+impl SelectedIfaddr {
+    pub(crate) fn hardware_address(&self) -> Option<&[u8]> {
+        match self {
+            Self::Inet(_) => None,
+            Self::Packet { addr, .. } => Some(addr),
+            #[cfg(target_vendor = "apple")]
+            Self::Link {
+                nlen, alen, data, ..
+            } => {
+                let start = usize::from(*nlen);
+                data.get(start..start + usize::from(*alen))
+            }
+        }
+    }
 }
 
 pub(crate) enum SelectedIfaddrsHost {
@@ -525,28 +538,63 @@ fn selected_copy_ifaddr_bytes(bytes: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(copied)
 }
 
+#[cfg(target_vendor = "apple")]
+fn selected_copy_link_addr(bytes: &[u8]) -> Result<Option<SelectedIfaddr>, ()> {
+    let Some(&[len, _, index0, index1, kind, nlen, alen, slen]) = bytes.first_chunk() else {
+        return Ok(None);
+    };
+    let offset = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
+    let Some(data) = bytes.get(offset..usize::from(len)) else {
+        return Ok(None);
+    };
+    if data.len() < usize::from(nlen) + usize::from(alen) {
+        return Ok(None);
+    }
+    Ok(Some(SelectedIfaddr::Link {
+        index: u16::from_ne_bytes([index0, index1]),
+        kind,
+        nlen,
+        alen,
+        slen,
+        data: selected_copy_ifaddr_bytes(data)?,
+    }))
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn link_address_uses_the_reported_length_and_skips_the_interface_name() {
+    let mut bytes = [0; 24];
+    bytes[..8].copy_from_slice(&[24, libc::AF_LINK as u8, 0, 0, 6, 8, 6, 0]);
+    bytes[8..22].copy_from_slice(b"longname\x01\x02\x03\x04\x05\x06");
+    let link = selected_copy_link_addr(&bytes).unwrap().unwrap();
+    assert_eq!(link.hardware_address(), Some(&[1, 2, 3, 4, 5, 6][..]));
+    bytes[0] = 21;
+    assert!(selected_copy_link_addr(&bytes).unwrap().is_none());
+}
+
 unsafe fn selected_copy_if_sockaddr(
     sa: *const libc::sockaddr,
 ) -> Result<Option<SelectedIfaddr>, ()> {
     if sa.is_null() {
         return Ok(None);
     }
-    // SAFETY: every live sockaddr starts with sa_family.
-    let family = unsafe { (*sa).sa_family } as i32;
-    match family {
-        libc::AF_INET | libc::AF_INET6 => match unsafe { read_sockaddr(sa) } {
-            SockAddrOwned::Other => Ok(None),
-            address => Ok(Some(SelectedIfaddr::Inet(address))),
-        },
+    // SAFETY: the live getifaddrs sockaddr has an initialized family tag.
+    let family = unsafe { (*sa).sa_family };
+    match i32::from(family) {
+        libc::AF_INET | libc::AF_INET6 => {
+            // SAFETY: the family tag identifies an IPv4 or IPv6 sockaddr.
+            match unsafe { read_sockaddr(sa) } {
+                SockAddrOwned::Other => Ok(None),
+                address => Ok(Some(SelectedIfaddr::Inet(address))),
+            }
+        }
         #[cfg(target_os = "linux")]
         libc::AF_PACKET => {
-            // SAFETY: the family tag identifies this live sockaddr_ll node.
-            let packet = unsafe { &*(sa as *const libc::sockaddr_ll) };
-            // `libc::sockaddr_ll` exposes `sll_addr` as 8 bytes. glibc's `getifaddrs`
-            // allocates more (24) for longer link-layer addresses such as InfiniBand's,
-            // but reading them takes pointer arithmetic past the struct, so a longer
-            // `sll_halen` is clamped to the 8 bytes the type holds.
-            let length = (packet.sll_halen as usize).min(packet.sll_addr.len());
+            // SAFETY: AF_PACKET identifies an initialized sockaddr_ll.
+            let packet = unsafe { &*sa.cast::<libc::sockaddr_ll>() };
+            // glibc can allocate extra address storage for InfiniBand.
+            // This typed read is limited to the array libc exposes.
+            let length = usize::from(packet.sll_halen).min(packet.sll_addr.len());
             let addr = selected_copy_ifaddr_bytes(&packet.sll_addr[..length])?;
             Ok(Some(SelectedIfaddr::Packet {
                 protocol: u16::from_be(packet.sll_protocol),
@@ -556,7 +604,35 @@ unsafe fn selected_copy_if_sockaddr(
                 addr,
             }))
         }
+        #[cfg(target_vendor = "apple")]
+        libc::AF_LINK => {
+            // SAFETY: getifaddrs supplies sa_len initialized bytes for AF_LINK.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), usize::from((*sa).sa_len)) };
+            selected_copy_link_addr(bytes)
+        }
         _ => Ok(None),
+    }
+}
+
+/// Interface type atoms used by OTP's `esock_encode_if_type`. The pinned Rust
+/// libc omits these Darwin <net/if_types.h> constants.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn selected_link_type_name(kind: u8) -> Option<&'static str> {
+    match kind {
+        0x01 => Some("other"),
+        0x03 => Some("hdh1822"),
+        0x04 => Some("x25ddn"),
+        0x05 => Some("x25"),
+        0x06 => Some("ether"),
+        0x17 => Some("ppp"),
+        0x18 => Some("loop"),
+        0x37 => Some("gif"),
+        0x38 => Some("faith"),
+        0x39 => Some("stf"),
+        0xd1 => Some("bridge"),
+        0xff => Some("cellular"),
+        _ => None,
     }
 }
 
@@ -594,23 +670,25 @@ pub(crate) fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
                 Err(()) => return SelectedIfaddrsHost::SystemLimit,
             }
         };
-        let addr = match unsafe { selected_copy_if_sockaddr(node.ifa_addr) } {
+        // SAFETY: every address passed here is null or belongs to the live node.
+        let copy_sockaddr = |sa| unsafe { selected_copy_if_sockaddr(sa) };
+        let addr = match copy_sockaddr(node.ifa_addr) {
             Ok(addr) => addr,
             Err(()) => return SelectedIfaddrsHost::SystemLimit,
         };
-        let netmask = match unsafe { selected_copy_if_sockaddr(node.ifa_netmask) } {
+        let netmask = match copy_sockaddr(node.ifa_netmask) {
             Ok(mask) => mask,
             Err(()) => return SelectedIfaddrsHost::SystemLimit,
         };
         let peer_sa = selected_ifaddr_peer(node);
         let peer = if !peer_sa.is_null() && (node.ifa_flags as i32 & libc::IFF_POINTOPOINT) != 0 {
-            match unsafe { selected_copy_if_sockaddr(peer_sa) } {
+            match copy_sockaddr(peer_sa) {
                 Ok(Some(addr)) => Some(("dstaddr", addr)),
                 Ok(None) => None,
                 Err(()) => return SelectedIfaddrsHost::SystemLimit,
             }
         } else if !peer_sa.is_null() && (node.ifa_flags as i32 & libc::IFF_BROADCAST) != 0 {
-            match unsafe { selected_copy_if_sockaddr(peer_sa) } {
+            match copy_sockaddr(peer_sa) {
                 Ok(Some(addr)) => Some(("broadaddr", addr)),
                 Ok(None) => None,
                 Err(()) => return SelectedIfaddrsHost::SystemLimit,

@@ -5,6 +5,21 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 
+/// Read the native sockaddr header. BSD puts its length before the family.
+pub(crate) fn sockaddr_family(bytes: [u8; 2]) -> u16 {
+    if cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        u16::from(bytes[1])
+    } else {
+        u16::from_ne_bytes(bytes)
+    }
+}
+
 /// Preserve OTP's Unix path length, which excludes the terminating zero.
 pub(crate) fn sendto_local_address(path: &[u8]) -> Option<socket2::SockAddr> {
     let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
@@ -1182,8 +1197,9 @@ pub(crate) fn peer_sockaddr_ordinal(fd: i32) -> io::Result<socket2::SockAddr> {
     }
 }
 
-/// Return the `(st_dev, st_ino)` open-file-description identity of `fd` via
-/// `fstat(2)` without forming `BorrowedFd` over a caller-owned descriptor.
+/// Read the `(st_dev, st_ino)` identity via `fstat(2)` without forming a
+/// `BorrowedFd` over a caller-owned descriptor. Some hosts report zero for
+/// both fields on sockets, so reject that result with `ENOTSUP`.
 #[cfg(unix)]
 pub(crate) fn fd_inode_identity(fd: i32) -> io::Result<(u64, u64)> {
     if fd < 0 {
@@ -1197,7 +1213,11 @@ pub(crate) fn fd_inode_identity(fd: i32) -> io::Result<(u64, u64)> {
         return Err(io::Error::last_os_error());
     }
     #[allow(clippy::unnecessary_cast)]
-    Ok((st.st_dev as u64, st.st_ino as u64))
+    let identity = (st.st_dev as u64, st.st_ino as u64);
+    if identity == (0, 0) {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
+    Ok(identity)
 }
 
 /// One readiness event returned by [`EpollPoller::wait`].

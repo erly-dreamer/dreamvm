@@ -127,7 +127,7 @@ pub(crate) fn check_release_prerequisites() -> Result<(), String> {
     }
     check_pinned_rebar3(&root, &mut errors);
     check_pinned_hex(&root, &mut errors);
-    check_hex_registry_cache(&mut errors);
+    check_hex_registry_cache(&root, &mut errors);
     check_hex_fixture_cache(&root, &mut errors);
 
     #[cfg(unix)]
@@ -402,7 +402,7 @@ fn check_hex_fixture_cache(root: &Path, errors: &mut Vec<String>) {
     }
 }
 
-fn check_hex_registry_cache(errors: &mut Vec<String>) {
+fn check_hex_registry_cache(root: &Path, errors: &mut Vec<String>) {
     let hex_home = match hex_home() {
         Ok(hex_home) => hex_home,
         Err(error) => {
@@ -412,9 +412,103 @@ fn check_hex_registry_cache(errors: &mut Vec<String>) {
     };
     if !has_hex_registry_cache(&hex_home) {
         errors.push(format!(
-            "the local Hex registry cache is unavailable in {} (expected cache.bin or cache.ets); run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
+            "the local Hex registry cache is unavailable in {} (expected a non-empty cache.bin or cache.ets); run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
             hex_home.display()
         ));
+        return;
+    }
+
+    let locks = match discover_fixture_locks(root) {
+        Ok(locks) => locks,
+        Err(error) => {
+            errors.push(error);
+            return;
+        }
+    };
+    for lock in locks {
+        if lock.with_file_name("mix.exs").is_file()
+            && let Err(error) = resolve_offline_hex_fixture(root, &hex_home, &lock)
+        {
+            errors.push(format!(
+                "the active Mix and Hex could not resolve {} offline using {}: {error}; run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
+                lock.strip_prefix(root).unwrap_or(&lock).display(),
+                hex_home.display()
+            ));
+        }
+    }
+}
+
+fn resolve_offline_hex_fixture(root: &Path, hex_home: &Path, lock: &Path) -> Result<(), String> {
+    let probe = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let probe_hex = probe.path().join("hex");
+    let copy = |source: &Path, destination: &Path| {
+        fs::copy(source, destination)
+            .map_err(|error| format!("could not copy {}: {error}", source.display()))
+    };
+
+    // Hex can migrate or remove a registry file as it opens it. Use a copy
+    // so the prerequisite check leaves the source cache and fixture alone.
+    fs::create_dir(&probe_hex).map_err(|error| error.to_string())?;
+    for name in HEX_REGISTRY_CACHE_FILES
+        .iter()
+        .copied()
+        .chain(["hex.config"])
+    {
+        let source = hex_home.join(name);
+        if source.is_file() {
+            copy(&source, &probe_hex.join(name))?;
+        }
+    }
+    copy(
+        &lock.with_file_name("mix.exs"),
+        &probe.path().join("mix.exs"),
+    )?;
+    copy(lock, &probe.path().join("mix.lock"))?;
+    for package in read_hex_lock(lock)? {
+        let destination = hex_package_path(&probe_hex, &package);
+        fs::create_dir_all(probe_hex.join("packages").join(&package.repository))
+            .map_err(|error| error.to_string())?;
+        copy(&hex_package_path(hex_home, &package), &destination)?;
+    }
+
+    // mise selects the pinned tools at the workspace root. Only Mix runs in
+    // the private fixture directory, which needs no cross-process lock.
+    let output = Command::new("mise")
+        .args([
+            "exec",
+            "--",
+            "bash",
+            "-c",
+            r#"cd "$1" && exec mix deps.get --only prod --check-locked"#,
+            "bash",
+        ])
+        .arg(probe.path())
+        .current_dir(root)
+        .env("HEX_HOME", &probe_hex)
+        .env("HEX_OFFLINE", "true")
+        .env("MIX_ENV", "prod")
+        .env("MIX_OS_CONCURRENCY_LOCK", "0")
+        .env("MIX_EXS", "mix.exs")
+        .env("MIX_DEPS_PATH", probe.path().join("deps"))
+        .env("MIX_BUILD_PATH", probe.path().join("_build"))
+        .output()
+        .map_err(|error| format!("could not run Mix: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        let mut error = format!("mix deps.get failed ({})", output.status);
+        if !detail.is_empty() {
+            error.push_str(": ");
+            error.push_str(detail);
+        }
+        Err(error)
     }
 }
 
@@ -436,16 +530,17 @@ fn hex_home() -> Result<PathBuf, String> {
         })
 }
 
-/// Hex 2.3+ stores its registry cache in `cache.bin`; older Hex releases used `cache.ets`.
+/// Hex 2.7 uses `cache.bin` and can migrate the older `cache.ets` format.
 const HEX_REGISTRY_CACHE_FILES: &[&str] = &["cache.bin", "cache.ets"];
 
 fn has_hex_registry_cache(hex_home: &Path) -> bool {
-    HEX_REGISTRY_CACHE_FILES
-        .iter()
-        .any(|name| hex_home.join(name).is_file())
+    HEX_REGISTRY_CACHE_FILES.iter().any(|name| {
+        fs::metadata(hex_home.join(name))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    })
 }
 
-fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
+fn discover_fixture_locks(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut locks = Vec::new();
     for rel_root in HEX_LOCK_ROOTS {
         let lock_root = root.join(rel_root);
@@ -454,25 +549,32 @@ fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
         }
     }
     locks.sort();
+    locks.dedup();
+    Ok(locks)
+}
 
+fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
     let mut packages = BTreeSet::new();
-    for lock in locks {
-        let contents = fs::read_to_string(&lock)
-            .map_err(|error| format!("could not read {}: {error}", lock.display()))?;
-        for (line_index, line) in contents.lines().enumerate() {
-            match parse_hex_package(line) {
-                Ok(Some(package)) => {
-                    packages.insert(package);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    return Err(format!(
-                        "could not read Hex package entry in {}:{}: {error}",
-                        lock.display(),
-                        line_index + 1
-                    ));
-                }
-            }
+    for lock in discover_fixture_locks(root)? {
+        packages.extend(read_hex_lock(&lock)?);
+    }
+    Ok(packages)
+}
+
+fn read_hex_lock(lock: &Path) -> Result<BTreeSet<HexPackage>, String> {
+    let contents = fs::read_to_string(lock)
+        .map_err(|error| format!("could not read {}: {error}", lock.display()))?;
+    let mut packages = BTreeSet::new();
+    for (line_index, line) in contents.lines().enumerate() {
+        let package = parse_hex_package(line).map_err(|error| {
+            format!(
+                "could not read Hex package entry in {}:{}: {error}",
+                lock.display(),
+                line_index + 1
+            )
+        })?;
+        if let Some(package) = package {
+            packages.insert(package);
         }
     }
     Ok(packages)
@@ -975,12 +1077,15 @@ mod tests {
         assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
 
         fs::write(hex_home.join("cache.bin"), []).unwrap();
+        assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
+
+        fs::write(hex_home.join("cache.bin"), b"registry").unwrap();
         assert!(!release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
 
         fs::remove_file(hex_home.join("cache.bin")).unwrap();
         assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
 
-        fs::write(hex_home.join("cache.ets"), []).unwrap();
+        fs::write(hex_home.join("cache.ets"), b"registry").unwrap();
         assert!(!release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
     }
 }

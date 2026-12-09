@@ -5,6 +5,7 @@
 //! request handlers.
 
 use super::*;
+use crate::net::raw_sockopt::sockaddr_family;
 use crate::net::socket_ioctl::{
     IOCTL_FLAGS, IOCTL_REQUESTS, IoctlRead, IoctlShape, IoctlWrite, hardware_family,
     ioctl_by_index, ioctl_by_name, ioctl_nullary, ioctl_set, ioctl_set_flags,
@@ -33,14 +34,7 @@ fn with_fd<T>(
     res: &CoreSocketResource,
     op: impl FnOnce(i32) -> io::Result<T>,
 ) -> Result<T, &'static str> {
-    let guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(sock) = guard.as_ref() else {
-        return Err("closed");
-    };
-    op(sock.as_raw_fd()).map_err(|e| io_reason(&e))
+    res.with_fd(op).ok_or("closed")?.map_err(|e| io_reason(&e))
 }
 
 /// An interface name: a proper list of bytes.
@@ -80,7 +74,7 @@ fn map(env: &mut CoreBifEnv<'_, '_, '_>, pairs: &[(&str, RawWord)]) -> RawWord {
 
 /// An `ifreq` `struct sockaddr`, as `esock_encode_sockaddr` renders it.
 fn sockaddr(env: &mut CoreBifEnv<'_, '_, '_>, raw: [u8; 16]) -> RawWord {
-    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    let family = sockaddr_family([raw[0], raw[1]]);
     let port = RawWord::small(i64::from(u16::from_be_bytes([raw[2], raw[3]])));
     match i32::from(family) {
         libc::AF_INET => {

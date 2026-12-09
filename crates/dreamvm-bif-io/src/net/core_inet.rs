@@ -54,7 +54,9 @@ use dreamvm_core_word::{
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::net::fd_custody::{CustodyGuard, FdCustodyInner, FdCustodyTable, FdKey};
+use crate::net::fd_custody::{
+    CustodyGuard, FdCustodyInner, FdCustodyTable, FdIdentity, FdKey, FdOpen,
+};
 #[cfg(unix)]
 use crate::net::fd_custody::{PollTargetFd, ReactorWaker, WatchId};
 #[cfg(target_os = "linux")]
@@ -847,127 +849,152 @@ impl Default for CoreSocketOtpOpts {
 ///
 /// Owned handles (`socket:open/3,4`, `accept`, and `socket:open/2` with
 /// `dup => true`) hold a [`socket2::Socket`] with exclusive close authority.
-/// Unowned handles (`socket:open/2` with `dup => false`) store only the raw
-/// integer ordinal so closing or dropping the handle never closes the caller's
+/// Unowned handles (`socket:open/2` with `dup => false`) store the raw integer
+/// ordinal and its identity so closing or dropping the handle never closes the caller's
 /// descriptor and concurrent caller closes never violate Rust's `OwnedFd` or
 /// `BorrowedFd` I/O-safety invariants.
 enum CoreSocketBacking {
     Owned(Socket),
-    Unowned(i32),
+    Unowned(i32, Option<FdIdentity>),
 }
 
 impl CoreSocketBacking {
     fn as_raw_fd(&self) -> i32 {
         match self {
             Self::Owned(sock) => sock.as_raw_fd(),
-            Self::Unowned(fd) => *fd,
+            Self::Unowned(fd, _) => *fd,
+        }
+    }
+
+    /// Keep a verified duplicate alive for the duration of a borrowed socket syscall.
+    fn with_fd<T>(&self, op: impl FnOnce(i32) -> io::Result<T>) -> io::Result<T> {
+        match self {
+            Self::Owned(sock) => op(sock.as_raw_fd()),
+            Self::Unowned(..) => {
+                let dup = self.duplicate()?;
+                op(dup.as_raw_fd())
+            }
         }
     }
 
     fn bind(&self, sa: &SockAddr) -> io::Result<()> {
         match self {
             Self::Owned(sock) => sock.bind(sa),
-            Self::Unowned(fd) => crate::net::raw_sockopt::bind_ordinal(*fd, sa),
+            Self::Unowned(..) => self.with_fd(|fd| crate::net::raw_sockopt::bind_ordinal(fd, sa)),
         }
     }
 
     fn listen(&self, backlog: i32) -> io::Result<()> {
         match self {
             Self::Owned(sock) => sock.listen(backlog),
-            Self::Unowned(fd) => crate::net::raw_sockopt::listen_ordinal(*fd, backlog),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::listen_ordinal(fd, backlog))
+            }
         }
     }
 
     fn accept(&self) -> io::Result<Socket> {
         match self {
             Self::Owned(sock) => sock.accept().map(|(conn, _)| conn),
-            Self::Unowned(fd) => crate::net::raw_sockopt::accept_ordinal(*fd),
+            Self::Unowned(..) => self.with_fd(crate::net::raw_sockopt::accept_ordinal),
         }
     }
 
     fn connect(&self, sa: &SockAddr) -> io::Result<()> {
         match self {
             Self::Owned(sock) => sock.connect(sa),
-            Self::Unowned(fd) => crate::net::raw_sockopt::connect_ordinal(*fd, sa),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::connect_ordinal(fd, sa))
+            }
         }
     }
 
     fn take_error(&self) -> io::Result<Option<io::Error>> {
         match self {
             Self::Owned(sock) => sock.take_error(),
-            Self::Unowned(fd) => crate::net::raw_sockopt::take_error_ordinal(*fd),
+            Self::Unowned(..) => self.with_fd(crate::net::raw_sockopt::take_error_ordinal),
         }
     }
 
     fn send(&self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Owned(sock) => sock.send(buf),
-            Self::Unowned(fd) => crate::net::raw_sockopt::send_ordinal(*fd, buf, 0),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::send_ordinal(fd, buf, 0))
+            }
         }
     }
 
     fn send_with_flags(&self, buf: &[u8], flags: i32) -> io::Result<usize> {
         match self {
             Self::Owned(sock) => sock.send_with_flags(buf, flags),
-            Self::Unowned(fd) => crate::net::raw_sockopt::send_ordinal(*fd, buf, flags),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::send_ordinal(fd, buf, flags))
+            }
         }
     }
 
     fn send_vectored(&self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
         match self {
             Self::Owned(sock) => sock.send_vectored(slices),
-            Self::Unowned(fd) => crate::net::raw_sockopt::send_vectored_ordinal(*fd, slices),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::send_vectored_ordinal(fd, slices))
+            }
         }
     }
 
     fn send_to_with_flags(&self, buf: &[u8], sa: &SockAddr, flags: i32) -> io::Result<usize> {
         match self {
             Self::Owned(sock) => sock.send_to_with_flags(buf, sa, flags),
-            Self::Unowned(fd) => crate::net::raw_sockopt::sendto_ordinal(*fd, buf, sa, flags),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::sendto_ordinal(fd, buf, sa, flags))
+            }
         }
     }
 
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
             Self::Owned(sock) => sock.shutdown(how),
-            Self::Unowned(fd) => crate::net::raw_sockopt::shutdown_ordinal(*fd, how),
+            Self::Unowned(..) => {
+                self.with_fd(|fd| crate::net::raw_sockopt::shutdown_ordinal(fd, how))
+            }
         }
     }
 
     fn local_addr(&self) -> io::Result<SockAddr> {
         match self {
             Self::Owned(sock) => sock.local_addr(),
-            Self::Unowned(fd) => crate::net::raw_sockopt::local_sockaddr_ordinal(*fd),
+            Self::Unowned(..) => self.with_fd(crate::net::raw_sockopt::local_sockaddr_ordinal),
         }
     }
 
     fn peer_addr(&self) -> io::Result<SockAddr> {
         match self {
             Self::Owned(sock) => sock.peer_addr(),
-            Self::Unowned(fd) => crate::net::raw_sockopt::peer_sockaddr_ordinal(*fd),
+            Self::Unowned(..) => self.with_fd(crate::net::raw_sockopt::peer_sockaddr_ordinal),
         }
     }
 
     fn setsockopt(&self, level: i32, optname: i32, val: &[u8]) -> io::Result<()> {
         match self {
             Self::Owned(sock) => raw_setsockopt(sock.as_fd(), level, optname, val),
-            Self::Unowned(fd) => {
-                crate::net::raw_sockopt::raw_setsockopt_ordinal(*fd, level, optname, val)
-            }
+            Self::Unowned(..) => self.with_fd(|fd| {
+                crate::net::raw_sockopt::raw_setsockopt_ordinal(fd, level, optname, val)
+            }),
         }
     }
 
     /// `getsockopt(2)` with no value buffer, as OTP's zero-size native get.
     fn getsockopt_probe(&self, level: i32, optname: i32) -> io::Result<()> {
-        crate::net::raw_sockopt::raw_getsockopt_probe_ordinal(self.as_raw_fd(), level, optname)
+        self.with_fd(|fd| crate::net::raw_sockopt::raw_getsockopt_probe_ordinal(fd, level, optname))
     }
 
     fn getsockopt_into(&self, level: i32, optname: i32, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Owned(sock) => raw_getsockopt_into(sock.as_fd(), level, optname, buf),
-            Self::Unowned(fd) => {
-                crate::net::raw_sockopt::raw_getsockopt_into_ordinal(*fd, level, optname, buf)
-            }
+            Self::Unowned(..) => self.with_fd(|fd| {
+                crate::net::raw_sockopt::raw_getsockopt_into_ordinal(fd, level, optname, buf)
+            }),
         }
     }
 
@@ -976,7 +1003,18 @@ impl CoreSocketBacking {
     fn duplicate(&self) -> io::Result<std::os::fd::OwnedFd> {
         match self {
             Self::Owned(sock) => sock.try_clone().map(std::os::fd::OwnedFd::from),
-            Self::Unowned(fd) => crate::net::raw_sockopt::duplicate_descriptor(*fd),
+            Self::Unowned(fd, origin) => {
+                let dup = crate::net::raw_sockopt::duplicate_descriptor(*fd)?;
+                #[cfg(unix)]
+                if origin.is_some_and(|id| {
+                    crate::net::raw_sockopt::fd_inode_identity(dup.as_raw_fd()).ok() == Some(id)
+                }) {
+                    return Ok(dup);
+                }
+                #[cfg(not(unix))]
+                let _ = (dup, origin);
+                Err(io::Error::from_raw_os_error(libc::EBADF))
+            }
         }
     }
 }
@@ -1329,13 +1367,16 @@ impl CoreSocketResource {
         armed: ArmedSockets,
         sink: Weak<NotificationSink>,
     ) -> io::Result<Self> {
-        let raw_fd = backing.as_raw_fd();
+        let raw_fd = init
+            .from_fd
+            .filter(|from| !from.duplicated)
+            .map_or(backing.as_raw_fd(), |from| from.fd);
         #[cfg(unix)]
         let owned_poll_fd = match backing {
             CoreSocketBacking::Owned(ref sock) => Some(PollTargetFd::Owned(Arc::new(
                 std::os::fd::OwnedFd::from(sock.try_clone()?),
             ))),
-            CoreSocketBacking::Unowned(_) => None,
+            CoreSocketBacking::Unowned(..) => None,
         };
         if let CoreSocketBacking::Owned(ref sock) = backing {
             sock.set_nonblocking(true)?;
@@ -1366,20 +1407,20 @@ impl CoreSocketResource {
             #[cfg(test)]
             armed.pause_open(OPEN_BEFORE_PROBE);
             #[cfg(unix)]
-            let identity = probe
+            let identity = (probe && backing.as_raw_fd() >= 0)
                 .then(|| {
                     #[cfg(test)]
                     armed.probes.fetch_add(1, Ordering::SeqCst);
-                    crate::net::raw_sockopt::fd_inode_identity(raw_fd).ok()
+                    crate::net::raw_sockopt::fd_inode_identity(raw_fd)
                 })
-                .flatten();
+                .transpose();
             #[cfg(not(unix))]
             let identity = None;
             #[cfg(test)]
             armed.pause_open(OPEN_AFTER_PROBE);
             let registry = armed.lock();
             attempts += 1;
-            if fresh || registry.lifetime_generation(raw_fd) == seen {
+            if fresh || backing.as_raw_fd() < 0 || registry.lifetime_generation(raw_fd) == seen {
                 break (identity, registry);
             }
             if attempts >= MAX_BORROWED_PROBE_RETRIES {
@@ -1392,20 +1433,42 @@ impl CoreSocketResource {
             }
         };
         #[cfg(unix)]
+        let (identity, backing) = match identity {
+            Ok(identity) => {
+                let backing = match backing {
+                    CoreSocketBacking::Unowned(fd, origin) => {
+                        if origin.is_some() && origin != identity {
+                            return Err(io::Error::from_raw_os_error(libc::EBADF));
+                        }
+                        CoreSocketBacking::Unowned(fd, identity)
+                    }
+                    owned => owned,
+                };
+                (identity, backing)
+            }
+            Err(_) if fresh => (None, backing),
+            // With explicit hints OTP admits an already closed descriptor.
+            // Keep the reported number, but never direct I/O to its next use.
+            Err(e) if e.raw_os_error() == Some(libc::EBADF) => {
+                (None, CoreSocketBacking::Unowned(-1, None))
+            }
+            Err(e) => return Err(e),
+        };
+        let has_descriptor = backing.as_raw_fd() >= 0;
+        #[cfg(unix)]
         let poll_fd = owned_poll_fd.or_else(|| {
-            (raw_fd >= 0).then_some(PollTargetFd::Unowned {
+            has_descriptor.then_some(PollTargetFd::Unowned {
                 fd: raw_fd,
                 origin_inode: identity,
             })
         });
-        let fd_key = if raw_fd >= 0 {
-            // A borrowed number that cannot be told from one already in use
-            // is refused rather than sharing that socket's selects.
-            Some(
-                registry
-                    .open_fd(raw_fd, fresh, identity)
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EBUSY))?,
-            )
+        let fd_key = if has_descriptor {
+            let kind = if fresh {
+                FdOpen::Fresh
+            } else {
+                FdOpen::Borrowed
+            };
+            Some(registry.open_fd(raw_fd, kind, identity)?)
         } else {
             None
         };
@@ -1630,32 +1693,25 @@ impl CoreSocketResource {
     }
 
     /// A descriptor of its own for the open socket, or `None` once it closed.
-    /// A caller's descriptor is duplicated before it is checked, so the
-    /// duplicate cannot name a socket that has reused its number: that is
-    /// `EBADF`.
     fn duplicate_output(&self) -> Option<io::Result<std::os::fd::OwnedFd>> {
-        let duplicate = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()?
-            .duplicate();
-        #[cfg(unix)]
-        let duplicate = {
-            let target = self
-                .poll_fd
+        Some(
+            self.inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()?;
-            duplicate.and_then(|fd| {
-                if target.admits(fd.as_raw_fd()) {
-                    Ok(fd)
-                } else {
-                    Err(io::Error::from_raw_os_error(libc::EBADF))
-                }
-            })
-        };
-        Some(duplicate)
+                .as_ref()?
+                .duplicate(),
+        )
+    }
+
+    /// Run I/O with the socket locked, returning `None` once it closed.
+    fn with_fd<T>(&self, op: impl FnOnce(i32) -> io::Result<T>) -> Option<io::Result<T>> {
+        Some(
+            self.inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()?
+                .with_fd(op),
+        )
     }
 
     fn push_select_locked(
@@ -1996,7 +2052,7 @@ impl Drop for CoreSocketResource {
 /// Metadata for a socket opened on an existing descriptor `fd`.
 /// `duplicated` mirrors OTP's `closeOnClose`: `dup => true` owns a fresh
 /// `F_DUPFD_CLOEXEC` duplicate (`CoreSocketBacking::Owned`), while `dup => false`
-/// stores only the caller's raw ordinal (`CoreSocketBacking::Unowned`).
+/// records the caller's ordinal and identity (`CoreSocketBacking::Unowned`).
 #[derive(Debug, Clone, Copy)]
 struct CoreSocketFromFd {
     fd: i32,
@@ -4987,6 +5043,7 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
         Some(_) if !reg.is_net_unrestricted() => Err(io::Error::from_raw_os_error(libc::EACCES)),
         // Opening the namespace file can wait (a FIFO's open waits for a
         // writer), so the socket is made on the dirty I/O pool.
+        #[cfg(target_os = "linux")]
         Some(path) => {
             return run_dirty_job(
                 env,
@@ -5001,6 +5058,8 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
                 finish_open_4,
             );
         }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => Socket::new(domain, socktype, proto),
     };
     finish_open_4(env, args, (dom_raw, typ_raw, proto_raw, created))
 }
@@ -5114,27 +5173,19 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
     );
     let debug = bool_option("debug", reg.socket_debug.load(Ordering::Acquire));
 
-    // When duplicating (`dup => true`), acquire the owned duplicate up front so
-    // non-`EBADF` duplication errors (`EMFILE` / `ENFILE`) surface immediately
-    // while `EBADF` is deferred behind `domain`/`type` option validation (as in
-    // OTP 29.1.2 `essio_open_with_fd`). When `dup => false`, query metadata on
-    // non-negative `fd` and adopt without closing on release.
-    let owned = if duplicate {
-        let res = dup_fd(fd);
-        if let Err(ref e) = res
-            && e.raw_os_error() != Some(libc::EBADF)
-        {
-            return alloc_io_error(env.ctx, env.meta.atoms, e);
-        }
-        Some(res)
+    // Pin the donor for metadata probes in either mode. OTP defers EBADF
+    // until after domain and type validation when these are given as hints.
+    let probe = if duplicate {
+        dup_fd(fd)
     } else {
-        None
+        crate::net::raw_sockopt::duplicate_descriptor(fd)
     };
-    let probe_fd = match &owned {
-        Some(Ok(dup)) => Some(std::os::fd::AsRawFd::as_raw_fd(dup)),
-        Some(Err(_)) => None,
-        None => (fd >= 0).then_some(fd),
-    };
+    if let Err(ref e) = probe
+        && e.raw_os_error() != Some(libc::EBADF)
+    {
+        return alloc_io_error(env.ctx, env.meta.atoms, e);
+    }
+    let probe_fd = probe.as_ref().ok().map(AsRawFd::as_raw_fd);
     let host = |opt| {
         let raw = probe_fd?;
         crate::net::raw_sockopt::raw_getsockopt_int_ordinal(raw, libc::SOL_SOCKET, opt).ok()
@@ -5184,17 +5235,32 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
                 .and_then(|v| i32::try_from(v).ok())
         })
         .unwrap_or(0);
-    let backing = match owned {
-        Some(Ok(owned)) => CoreSocketBacking::Owned(Socket::from(owned)),
-        Some(Err(e)) => return alloc_io_error(env.ctx, env.meta.atoms, &e),
-        // OTP `essio_open_with_fd` admits any integer descriptor (including
-        // `fd < 0`) when `domain` and `type` are known, deferring `EBADF` to
-        // actual socket syscalls.
-        None => CoreSocketBacking::Unowned(fd),
+    // OTP restores CONNECTED only; BOUND and LISTENING follow this
+    // handle's own bind and listen calls.
+    let connected =
+        probe_fd.is_some_and(|fd| crate::net::raw_sockopt::peer_sockaddr_ordinal(fd).is_ok());
+    let backing = if duplicate {
+        match probe {
+            Ok(owned) => CoreSocketBacking::Owned(Socket::from(owned)),
+            Err(e) => return alloc_io_error(env.ctx, env.meta.atoms, &e),
+        }
+    } else if let Some(probe_fd) = probe_fd {
+        #[cfg(unix)]
+        let origin = match crate::net::raw_sockopt::fd_inode_identity(probe_fd) {
+            Ok(identity) => Some(identity),
+            Err(e) => return alloc_io_error(env.ctx, env.meta.atoms, &e),
+        };
+        #[cfg(not(unix))]
+        let origin = {
+            let _ = probe_fd;
+            None
+        };
+        CoreSocketBacking::Unowned(fd, origin)
+    } else {
+        // Explicit hints permit an already closed donor. Report its original
+        // ordinal, but never direct I/O to its next use.
+        CoreSocketBacking::Unowned(-1, None)
     };
-    // OTP's `essio_open_with_fd` restores CONNECTED only; BOUND and LISTENING
-    // follow this handle's own bind and listen calls.
-    let connected = backing.peer_addr().is_ok();
     let cold = reg.insert_socket_with_init(
         backing,
         CoreSocketInit {
@@ -5218,13 +5284,13 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
         Ok(cold) => cold,
         Err(e) => return alloc_io_error(env.ctx, env.meta.atoms, &e),
     };
-    if !duplicate {
-        // OTP `essio_open_with_fd` enables `O_NONBLOCK` best-effort when
-        // `fd >= 0`; only once the handle is published, so a refused open
-        // leaves the caller's descriptor as it was.
-        crate::net::raw_sockopt::set_nonblocking_best_effort_ordinal(fd);
-    }
     let id = cold.id();
+    if !duplicate && let Some(probe_fd) = probe_fd {
+        // OTP enables O_NONBLOCK best-effort. The verified probe duplicate
+        // already shares the donor's open file description without needing
+        // another descriptor slot.
+        crate::net::raw_sockopt::set_nonblocking_best_effort_ordinal(probe_fd);
+    }
     if use_registry {
         reg.emit_notifications(&[CoreSocketNotification::Registry {
             add: true,
@@ -5703,7 +5769,7 @@ fn finish_connect<'call>(
         };
         #[cfg(unix)]
         if !was_ready {
-            match crate::net::raw_sockopt::poll_connect_ready_ordinal(sock.as_raw_fd()) {
+            match sock.with_fd(crate::net::raw_sockopt::poll_connect_ready_ordinal) {
                 Ok(true) => {}
                 Ok(false) => {
                     return alloc_error_atom(env.ctx, env.meta.atoms, "einprogress");
@@ -6304,13 +6370,15 @@ fn cbif_prim_socket_nif_sendmsg_5_now<'call>(
         };
         verdict.map(|()| {
             res.counters.write_tried();
-            crate::net::raw_sockopt::sendmsg_ordinal(
-                sock.as_raw_fd(),
-                &chunks,
-                flags | libc::MSG_NOSIGNAL,
-                address.as_ref(),
-                &control,
-            )
+            sock.with_fd(|fd| {
+                crate::net::raw_sockopt::sendmsg_ordinal(
+                    fd,
+                    &chunks,
+                    flags | libc::MSG_NOSIGNAL,
+                    address.as_ref(),
+                    &control,
+                )
+            })
         })
     };
     let sent = match sent {
@@ -6485,11 +6553,9 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
                 }
             }
         }
-        crate::net::raw_sockopt::sendmmsg_ordinal(
-            sock.as_raw_fd(),
-            &batch,
-            flags | libc::MSG_NOSIGNAL,
-        )
+        sock.with_fd(|fd| {
+            crate::net::raw_sockopt::sendmmsg_ordinal(fd, &batch, flags | libc::MSG_NOSIGNAL)
+        })
     };
     match sent {
         Ok(written) => {
@@ -6588,22 +6654,15 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
             let Some(sock) = guard.as_ref() else {
                 return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
             };
-            if res.base_socktype() == libc::SOCK_STREAM {
-                read_stream_now(
-                    sock.as_raw_fd(),
-                    req_len,
-                    zero_plan,
-                    msg_flags,
-                    scratch.as_mut_slice(),
-                )
-            } else {
-                read_message_now(
-                    sock.as_raw_fd(),
-                    req_len,
-                    zero_plan.1,
-                    msg_flags,
-                    scratch.as_mut_slice(),
-                )
+            match sock.with_fd(|fd| {
+                Ok(if res.base_socktype() == libc::SOCK_STREAM {
+                    read_stream_now(fd, req_len, zero_plan, msg_flags, scratch.as_mut_slice())
+                } else {
+                    read_message_now(fd, req_len, zero_plan.1, msg_flags, scratch.as_mut_slice())
+                })
+            }) {
+                Ok(attempt) => attempt,
+                Err(e) => ReadNow::Error(io_reason(&e), Vec::new()),
             }
         };
         match attempt {
@@ -7078,37 +7137,18 @@ fn cbif_prim_socket_nif_recvfrom_safe_4_now<'ctx, 'call, 'vm>(
             }
         };
 
+    let recv = |buf: &mut [u8]| {
+        res.with_fd(|fd| crate::net::raw_sockopt::recvmsg_ordinal(fd, buf, 0, flags))
+    };
     if cap <= TLS_RECV_BUF_LEN {
         TLS_RECV_BUF.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            let recv_res = {
-                let guard = res
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.as_ref().map(|sock| {
-                    crate::net::raw_sockopt::recvmsg_ordinal(
-                        sock.as_raw_fd(),
-                        &mut scratch[..cap],
-                        0,
-                        flags,
-                    )
-                })
-            };
-            finish_recvfrom(recv_res, &scratch[..cap])
+            let buf = &mut scratch[..cap];
+            finish_recvfrom(recv(buf), buf)
         })
     } else {
         let mut buf = vec![0u8; cap];
-        let recv_res = {
-            let guard = res
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.as_ref().map(|sock| {
-                crate::net::raw_sockopt::recvmsg_ordinal(sock.as_raw_fd(), &mut buf, 0, flags)
-            })
-        };
-        finish_recvfrom(recv_res, &buf)
+        finish_recvfrom(recv(&mut buf), &buf)
     }
 }
 
@@ -7221,20 +7261,10 @@ fn receive_messages_now<'call>(
     if batch.is_none() && buf_sz <= TLS_RECV_BUF_LEN {
         return TLS_RECV_BUF.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            let single = {
-                let guard = res
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(sock) = guard.as_ref() else {
-                    return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
-                };
-                crate::net::raw_sockopt::recvmsg_ordinal(
-                    sock.as_raw_fd(),
-                    &mut scratch[..buf_sz],
-                    ctrl_sz,
-                    flags,
-                )
+            let Some(single) = res.with_fd(|fd| {
+                crate::net::raw_sockopt::recvmsg_ordinal(fd, &mut scratch[..buf_sz], ctrl_sz, flags)
+            }) else {
+                return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
             };
             match single {
                 Ok(message) if res.base_socktype() == libc::SOCK_STREAM && message.count == 0 => {
@@ -7266,29 +7296,19 @@ fn receive_messages_now<'call>(
         });
     }
 
-    let received = {
-        let guard = res
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sock) = guard.as_ref() else {
-            return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
-        };
-        let fd = sock.as_raw_fd();
-        match batch {
-            Some(count) => {
-                crate::net::raw_sockopt::recvmmsg_ordinal(fd, count, buf_sz, ctrl_sz, flags)
-            }
-            None => {
-                let mut bytes = vec![0u8; buf_sz];
-                crate::net::raw_sockopt::recvmsg_ordinal(fd, &mut bytes, ctrl_sz, flags).map(
-                    |message| {
-                        bytes.truncate(message.count.min(buf_sz));
-                        vec![crate::net::raw_sockopt::ReceivedBatchMessage { bytes, message }]
-                    },
-                )
-            }
+    let Some(received) = res.with_fd(|fd| match batch {
+        Some(count) => crate::net::raw_sockopt::recvmmsg_ordinal(fd, count, buf_sz, ctrl_sz, flags),
+        None => {
+            let mut bytes = vec![0u8; buf_sz];
+            crate::net::raw_sockopt::recvmsg_ordinal(fd, &mut bytes, ctrl_sz, flags).map(
+                |message| {
+                    bytes.truncate(message.count.min(buf_sz));
+                    vec![crate::net::raw_sockopt::ReceivedBatchMessage { bytes, message }]
+                },
+            )
         }
+    }) else {
+        return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
     };
     match received {
         Ok(messages)
@@ -7911,7 +7931,7 @@ fn execute_setopt_target<'call>(
             let Some(sock) = guard.as_ref() else {
                 return alloc_error_atom(env.ctx, env.meta.atoms, "closed");
             };
-            match write_linger_ordinal(sock.as_raw_fd(), onoff, sec) {
+            match sock.with_fd(|fd| write_linger_ordinal(fd, onoff, sec)) {
                 Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
                 Err(e) => alloc_io_error(env.ctx, env.meta.atoms, &e),
             }
@@ -9423,8 +9443,8 @@ impl ImmutableSendfileYield {
         };
         let output = match (sock, &self.pinned) {
             (CoreSocketBacking::Owned(sock), _) => socket2::SockRef::from(sock),
-            (CoreSocketBacking::Unowned(_), Some(pinned)) => socket2::SockRef::from(pinned),
-            (CoreSocketBacking::Unowned(_), None) => return Some(gone()),
+            (CoreSocketBacking::Unowned(..), Some(pinned)) => socket2::SockRef::from(pinned),
+            (CoreSocketBacking::Unowned(..), None) => return Some(gone()),
         };
         let counters = self.hold.socket.counters.sendfile();
         let quantum_end = self.range.end.min(self.range.start + Self::QUANTUM);
@@ -10149,6 +10169,30 @@ fn encode_selected_ifaddr(
 ) -> RawWord {
     match addr {
         SelectedIfaddr::Inet(sa) => encode_sockaddr_owned(ctx, atoms, &sa),
+        #[cfg(target_vendor = "apple")]
+        SelectedIfaddr::Link {
+            index,
+            kind,
+            nlen,
+            alen,
+            slen,
+            data,
+        } => {
+            let atom = |name| RawWord::atom(atoms.intern(name));
+            let kind = crate::net::net_nif::selected_link_type_name(kind)
+                .map_or_else(|| RawWord::small(i64::from(kind)), atom);
+            let data = alloc_binary_raw(&mut ctx.heap, &data);
+            let pairs = [
+                ("family", atom("link")),
+                ("index", RawWord::small(i64::from(index))),
+                ("type", kind),
+                ("nlen", RawWord::small(i64::from(nlen))),
+                ("alen", RawWord::small(i64::from(alen))),
+                ("slen", RawWord::small(i64::from(slen))),
+                ("data", data),
+            ];
+            alloc_map_from_raw_pairs(ctx, &pairs.map(|(key, value)| (atom(key), value)))
+        }
         SelectedIfaddr::Packet {
             protocol,
             ifindex,
@@ -10189,6 +10233,7 @@ fn encode_selected_ifaddr(
 
 /// A flat Latin-1 charlist, as `enif_get_string` reads one; `None` for any
 /// other term or a list exceeding `MAX_INET_LIST_ELEMS`.
+#[cfg(target_os = "linux")]
 fn read_latin1_charlist(ctx: &BifCtx<'_>, mut w: RawWord) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     while w.0 != NIL_RAW {
@@ -10205,7 +10250,7 @@ fn read_latin1_charlist(ctx: &BifCtx<'_>, mut w: RawWord) -> Option<Vec<u8>> {
 /// `prim_net:getifaddrs/1` & `nif_getifaddrs/1`
 ///
 /// The options map's `netns` key, when present, names a network namespace
-/// file as a string; the interfaces are listed inside that namespace.
+/// file as a string. On Linux, the interfaces are listed inside that namespace.
 /// Always runs on the dirty I/O pool (matching OTP's `ERL_NIF_DIRTY_JOB_IO_BOUND`)
 /// because netlink `getifaddrs(3)` and namespace opening can block.
 pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
@@ -10218,27 +10263,31 @@ pub fn cbif_prim_net_getifaddrs_1<'ctx, 'call, 'vm>(
     if !is_map_word(env, opts_v.raw(BIF_RAW)) {
         return BifRet::err(BifErr::BadArg);
     }
-    let netns = match map_lookup(&env.ctx.heap, env.meta.atoms, opts_v.raw(BIF_RAW), "netns") {
-        None => None,
+    let netns = map_lookup(&env.ctx.heap, env.meta.atoms, opts_v.raw(BIF_RAW), "netns");
+    #[cfg(target_os = "linux")]
+    let netns = match netns {
         Some(w) => match read_latin1_charlist(env.ctx, w) {
             Some(path) => Some(path),
             None => return BifRet::err(BifErr::BadArg),
         },
+        None => None,
     };
     if netns.is_some() && !socket_registry_from_env(env).is_net_unrestricted() {
         return alloc_error_atom(env.ctx, env.meta.atoms, "eacces");
     }
+    #[cfg(target_os = "linux")]
+    let getifaddrs = move || match netns {
+        None => selected_getifaddrs_host(),
+        Some(path) => crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
+            .unwrap_or_else(SelectedIfaddrsHost::Error),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let getifaddrs = selected_getifaddrs_host;
     run_dirty_job(
         env,
         args,
         TypedDirtySchedule::Io,
-        move || match netns {
-            None => selected_getifaddrs_host(),
-            Some(path) => {
-                crate::net::in_network_namespace(&path, || Ok(selected_getifaddrs_host()))
-                    .unwrap_or_else(SelectedIfaddrsHost::Error)
-            }
-        },
+        getifaddrs,
         reply_getifaddrs,
     )
 }
@@ -11443,17 +11492,15 @@ mod tests {
                     assert_eq!(dup_tup[1], RawWord::atom(atoms.intern(expected_atom)));
                 }
 
-                // open_2 with dup => false on a live socket queries SO_DOMAIN/SO_TYPE
-                // (no domain/type opts needed), preserves the caller's exact fd number,
-                // stores debug => true, and surrenders ownership on close so the caller's
-                // socket remains open.
+                let domain = RawWord::atom(atoms.intern("domain"));
+                let dup = RawWord::atom(atoms.intern("dup"));
+                let orig_fd = res.raw_fd();
+                let fd_v = env.ctx.brand_raw(RawWord::small(i64::from(orig_fd)));
                 let nodup_opts = alloc_map_from_raw_pairs(
                     env.ctx,
                     &[
-                        (
-                            RawWord::atom(atoms.intern("dup")),
-                            RawWord::atom(ATOM_FALSE),
-                        ),
+                        (domain, dom.raw(BIF_RAW)),
+                        (dup, RawWord::atom(ATOM_FALSE)),
                         (
                             RawWord::atom(atoms.intern("debug")),
                             RawWord::atom(ATOM_TRUE),
@@ -11461,31 +11508,52 @@ mod tests {
                     ],
                 );
                 let nodup_v = env.ctx.brand_raw(nodup_opts);
-                let orig_fd = res.raw_fd();
-                let fd_v = env.ctx.brand_raw(RawWord::small(i64::from(orig_fd)));
                 let adopted = cbif_prim_socket_nif_open_2(&mut env, &[fd_v, nodup_v])
                     .into_result()
-                    .expect("adopt open fd");
+                    .expect("borrowed open result");
                 let adopted_tup = read_tuple(&env.ctx.heap, adopted.raw(BIF_RAW)).unwrap();
-                assert_eq!(adopted_tup[0], RawWord::atom(ATOM_OK));
-                let adopted_id =
-                    extract_socket_handle(env.ctx, &atoms, adopted_tup[1]).expect("adopted handle");
-                let adopted_res = reg.get_socket(adopted_id).expect("adopted res");
+                #[cfg(unix)]
+                if crate::net::raw_sockopt::fd_inode_identity(orig_fd).is_err() {
+                    assert_eq!(
+                        adopted_tup,
+                        [
+                            RawWord::atom(atoms.intern("error")),
+                            RawWord::atom(atoms.intern("enotsup")),
+                        ]
+                    );
+                } else {
+                    assert_eq!(adopted_tup[0], RawWord::atom(ATOM_OK));
+                    let adopted_id = extract_socket_handle(env.ctx, &atoms, adopted_tup[1])
+                        .expect("adopted handle");
+                    let adopted_res = reg.get_socket(adopted_id).expect("adopted res");
+                    assert_eq!(adopted_res.raw_fd(), orig_fd);
+                    assert!(adopted_res.control().otp_opts.debug);
+                    assert!(adopted_res.close_socket());
+                }
+
+                // An owned duplicate must succeed even if fd custody cannot
+                // identify the underlying socket.
+                reg.armed.lock().ambiguous_identity = true;
+                let refused = cbif_prim_socket_nif_open_2(&mut env, &[fd_v, nodup_v])
+                    .into_result()
+                    .expect("ambiguous borrowed open result");
                 assert_eq!(
-                    adopted_res.raw_fd(),
-                    orig_fd,
-                    "dup => false must report the caller's exact descriptor"
+                    read_tuple(&env.ctx.heap, refused.raw(BIF_RAW)).unwrap(),
+                    [
+                        RawWord::atom(atoms.intern("error")),
+                        RawWord::atom(atoms.intern("enotsup")),
+                    ]
                 );
-                assert!(
-                    adopted_res.control().otp_opts.debug,
-                    "open_2 must store debug => true"
+                let dup_opts = alloc_map_from_raw_pairs(
+                    env.ctx,
+                    &[(domain, dom.raw(BIF_RAW)), (dup, RawWord::atom(ATOM_TRUE))],
                 );
-                assert!(adopted_res.close_socket());
-                // Default dup => true allocates a distinct owned duplicate.
-                let dup_opened = cbif_prim_socket_nif_open_2(&mut env, &[fd_v, empty_opts])
+                let dup_v = env.ctx.brand_raw(dup_opts);
+                let dup_opened = cbif_prim_socket_nif_open_2(&mut env, &[fd_v, dup_v])
                     .into_result()
                     .expect("dup open fd");
                 let dup_tup = read_tuple(&env.ctx.heap, dup_opened.raw(BIF_RAW)).unwrap();
+                assert_eq!(dup_tup[0], RawWord::atom(ATOM_OK));
                 let dup_id =
                     extract_socket_handle(env.ctx, &atoms, dup_tup[1]).expect("dup handle");
                 let dup_res = reg.get_socket(dup_id).expect("dup res");
@@ -12333,7 +12401,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn try_publish_nodup(reg: &Arc<CoreSocketRegistry>, fd: i32) -> io::Result<ColdRef> {
         reg.insert_socket_with_init(
-            CoreSocketBacking::Unowned(fd),
+            CoreSocketBacking::Unowned(fd, None),
             CoreSocketInit {
                 domain: libc::AF_UNIX,
                 socktype: libc::SOCK_DGRAM,
@@ -13127,45 +13195,61 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn ambiguous_identity_keeps_a_closed_sockets_sample_from_its_reused_number() {
-        let (reg, notes) = recording_registry(|_| {});
+    fn borrowed_socket_open_refuses_an_ambiguous_identity() {
+        let (reg, _notes) = recording_registry(|_| {});
         reg.armed.lock().ambiguous_identity = true;
-        let (donor, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (donor, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         let fd = donor.as_raw_fd();
-        let a_ref = publish_nodup(&reg, fd);
-        let a = reg.get_socket(a_ref.id()).unwrap();
-        // Nothing proves a second handle wraps the same socket, so it is refused.
         assert_eq!(
             try_publish_nodup(&reg, fd)
                 .err()
                 .and_then(|e| e.raw_os_error()),
-            Some(libc::EBUSY)
+            Some(libc::ENOTSUP)
         );
+        assert_eq!(reg.armed.lock().lifetime_generation(fd), None);
+        assert!(reg.armed.ids().is_empty());
+    }
 
-        assert!(a.register_select(read_select(1)));
-        sync_reactor(&reg);
-        // As in the reuse test above, but the identity cannot tell the new
-        // socket on `A`'s descriptor number from `A`'s. `A`'s sample must
-        // still not reach the handle on it.
-        let (b_ref, _reused) = {
-            let _dispatch = park_reactor_at(&reg.test_hooks.dispatch, || {
-                assert_eq!(peer.send(b"pkt").unwrap(), 3);
-            });
-            assert!(a.close_socket());
-            drop(donor);
-            let reused = datagram_pair_reusing(fd);
-            let b_ref = publish_nodup(&reg, fd);
-            assert!(
-                reg.get_socket(b_ref.id())
-                    .unwrap()
-                    .register_select(read_select(2))
-            );
-            (b_ref, reused)
-        };
-        sync_reactor(&reg);
-        sync_reactor(&reg);
-        assert_eq!(fired_selects(&notes), []);
-        drop(b_ref);
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fd_custody_refuses_to_receive_on_a_reused_donor() {
+        let reg = Arc::new(CoreSocketRegistry::new());
+        let (donor, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut donor = std::os::fd::OwnedFd::from(donor);
+        let cold = publish_nodup(&reg, donor.as_raw_fd());
+        let res = reg.get_socket(cold.id()).unwrap();
+        let (other, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        rustix::io::dup2(&other, &mut donor).unwrap();
+        peer.send(b"x").unwrap();
+
+        let received = res.with_fd(|fd| {
+            crate::net::raw_sockopt::recvmsg_ordinal(fd, &mut [0], 0, libc::MSG_DONTWAIT)
+        });
+        assert_eq!(
+            received.unwrap().err().unwrap().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        let mut byte = [0];
+        other.set_nonblocking(true).unwrap();
+        assert_eq!(other.recv(&mut byte).unwrap(), 1);
+        assert_eq!(&byte, b"x");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_closed_donor_number_is_reported_but_never_used_for_io() {
+        let (reg, _notes) = recording_registry(|_| {});
+        let donor = std::fs::File::open("/dev/null").unwrap();
+        let fd = donor.as_raw_fd();
+        drop(donor);
+
+        let handle = publish_nodup(&reg, fd);
+        let res = reg.get_socket(handle.id()).unwrap();
+        let (_reused, _peer) = datagram_pair_reusing(fd);
+        assert_eq!(res.raw_fd(), fd);
+        assert_eq!(res.inner.lock().unwrap().as_ref().unwrap().as_raw_fd(), -1);
+        assert!(!res.has_valid_poll_target());
+        assert_eq!(reg.armed.lock().lifetime_generation(fd), None);
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]

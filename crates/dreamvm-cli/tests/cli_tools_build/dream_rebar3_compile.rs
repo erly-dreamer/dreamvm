@@ -973,19 +973,18 @@ fn dream_runs_rebar3_locked_hex_dependency_like_beam() {
     let otp_timeout = Duration::from_secs(30);
     let dream_timeout = support::scaled(Duration::from_secs(20));
 
-    let hex_home_env = std::env::var_os("HEX_HOME").map(PathBuf::from);
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let candidate1 = hex_home_env
+    let source_hex_home = std::env::var_os("HEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".hex")));
+    let hex_tar = source_hex_home
         .as_ref()
-        .map(|p| p.join("packages/hexpm/telemetry-1.4.1.tar"));
-    let candidate2 = home
+        .map(|path| path.join("packages/hexpm/telemetry-1.4.1.tar"));
+    let rebar_tar = home
         .as_ref()
-        .map(|p| p.join(".hex/packages/hexpm/telemetry-1.4.1.tar"));
-    let candidate3 = home
-        .as_ref()
-        .map(|p| p.join(".cache/rebar3/hex/hexpm/packages/telemetry-1.4.1.tar"));
+        .map(|path| path.join(".cache/rebar3/hex/hexpm/packages/telemetry-1.4.1.tar"));
 
-    let telemetry_tar = [candidate1, candidate2, candidate3]
+    let telemetry_tar = [hex_tar, rebar_tar]
         .into_iter()
         .flatten()
         .find(|p| p.is_file());
@@ -1012,13 +1011,16 @@ fn dream_runs_rebar3_locked_hex_dependency_like_beam() {
     std::fs::copy(&telemetry_tar, hex_home_pkg_dir.join("telemetry-1.4.1.tar"))
         .expect("copy telemetry tar to hex home");
 
-    if let Some(h) = &home {
+    if let Some(source) = &source_hex_home {
         for cache_name in ["cache.bin", "cache.ets"] {
-            let cache_file = h.join(".hex").join(cache_name);
+            let cache_file = source.join(cache_name);
             if cache_file.is_file() {
-                let _ = std::fs::copy(&cache_file, hex_home.join(cache_name));
+                std::fs::copy(&cache_file, hex_home.join(cache_name))
+                    .expect("copy Hex registry cache");
             }
         }
+    }
+    if let Some(h) = &home {
         let packages_idx = h.join(".cache/rebar3/hex/packages.idx");
         if packages_idx.is_file() {
             let _ = std::fs::copy(&packages_idx, cache_dir.join("hex/packages.idx"));

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
 #[cfg(unix)]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
@@ -738,11 +738,11 @@ fn wait_writable_or_cancelled(
     file: &std::fs::File,
     cancel_rx: Option<&std::os::fd::OwnedFd>,
     writer: &AsyncFdWriter,
-) -> bool {
+) -> std::io::Result<Option<rustix::event::PollFlags>> {
     use rustix::event::{PollFd, PollFlags, poll};
     loop {
         if lock_poisoned(&writer.state).closed {
-            return false;
+            return Ok(None);
         }
         if let Some(cancel) = cancel_rx {
             let mut fds = [
@@ -752,22 +752,22 @@ fn wait_writable_or_cancelled(
             match poll(&mut fds, None) {
                 Ok(_) => {
                     if !fds[1].revents().is_empty() || lock_poisoned(&writer.state).closed {
-                        return false;
+                        return Ok(None);
                     }
                     if !fds[0].revents().is_empty() {
-                        return true;
+                        return Ok(Some(fds[0].revents()));
                     }
                 }
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return true,
+                Err(err) => return Err(err.into()),
             }
         } else {
             let mut fds = [PollFd::new(file, PollFlags::OUT)];
             match poll(&mut fds, None) {
-                Ok(_) if !fds[0].revents().is_empty() => return true,
+                Ok(_) if !fds[0].revents().is_empty() => return Ok(Some(fds[0].revents())),
                 Ok(_) => continue,
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return true,
+                Err(err) => return Err(err.into()),
             }
         }
     }
@@ -782,10 +782,10 @@ fn wait_writable_or_cancelled(_file: &std::fs::File, writer: &AsyncFdWriter) -> 
     !lock_poisoned(&writer.state).closed
 }
 
-/// Nonblocking I/O strategy chosen once at `open_port({fd, ...})` admission
+/// I/O strategy chosen once at `open_port({fd, ...})` admission
 /// without mutating `O_NONBLOCK` on an inherited host open file description.
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum InheritedIoMode {
     /// Descriptor is already `O_NONBLOCK`, a private `/proc/self/fd/<N>`
     /// `O_NONBLOCK` reopen, a regular file, or a broken anonymous pipe whose
@@ -794,77 +794,72 @@ enum InheritedIoMode {
     /// Socket descriptor using per-call `MSG_DONTWAIT` (and `MSG_NOSIGNAL` on
     /// writes) without setting `O_NONBLOCK` on the shared open file description.
     SocketDontWait,
+    /// Blocking pipe shared by DREAM ports in this direction. The donor
+    /// must leave I/O in this direction to DREAM so readiness holds.
+    #[cfg(any(not(target_os = "linux"), test))]
+    PollGatedBlocking(Arc<Mutex<()>>),
 }
 
-/// Writes `chunk` completely without blocking in the kernel on immediate close
-/// or mutating `O_NONBLOCK` on the caller's inherited open file description.
-/// Polls `(fd POLLOUT, cancel_rx POLLIN)` before each nonblocking write attempt
-/// using the strategy chosen at admission. Returns `Ok(true)` on full
-/// completion and `Ok(false)` when immediate close cancels the wait.
+/// Writes `chunk` without mutating `O_NONBLOCK` on the caller's inherited
+/// open file description. Polls `(fd POLLOUT, cancel_rx POLLIN)` before each
+/// write attempt using the strategy chosen at admission. Returns `Ok(true)`
+/// on full completion and `Ok(false)` when immediate close cancels the wait.
 fn write_chunk_cancellable(
     file: &mut std::fs::File,
     chunk: &[u8],
     #[cfg(unix)] cancel_rx: Option<&std::os::fd::OwnedFd>,
-    #[cfg(unix)] mode: InheritedIoMode,
+    #[cfg(unix)] mode: &InheritedIoMode,
     writer: &AsyncFdWriter,
 ) -> std::io::Result<bool> {
     let mut offset = 0usize;
     while offset < chunk.len() {
         #[cfg(unix)]
-        if !wait_writable_or_cancelled(file, cancel_rx, writer) {
-            return Ok(false);
-        }
+        let result = {
+            use rustix::event::PollFlags;
+            let Some(revents) = wait_writable_or_cancelled(file, cancel_rx, writer)? else {
+                return Ok(false);
+            };
+            if revents.contains(PollFlags::NVAL) {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+            }
+            match mode {
+                InheritedIoMode::SocketDontWait => crate::net::raw_sockopt::send_ordinal(
+                    file.as_raw_fd(),
+                    &chunk[offset..],
+                    libc::MSG_DONTWAIT,
+                ),
+                InheritedIoMode::DirectNonblocking => file.write(&chunk[offset..]),
+                #[cfg(any(not(target_os = "linux"), test))]
+                InheritedIoMode::PollGatedBlocking(lock) => {
+                    let _guard = lock_poisoned(lock);
+                    if lock_poisoned(&writer.state).closed {
+                        return Ok(false);
+                    }
+                    let ready = match poll_pipe(file, PollFlags::OUT) {
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        result => result?,
+                    };
+                    if ready.contains(PollFlags::OUT) {
+                        // 512 is the POSIX minimum PIPE_BUF. Poll again before
+                        // the next write.
+                        let remaining = &chunk[offset..];
+                        file.write(&remaining[..remaining.len().min(512)])
+                    } else if ready.intersects(PollFlags::ERR | PollFlags::HUP) {
+                        Err(std::io::Error::from_raw_os_error(libc::EPIPE))
+                    } else {
+                        Err(ErrorKind::WouldBlock.into())
+                    }
+                }
+            }
+        };
         #[cfg(not(unix))]
         if lock_poisoned(&writer.state).closed {
             return Ok(false);
         }
 
-        #[cfg(unix)]
-        match mode {
-            InheritedIoMode::SocketDontWait => {
-                use rustix::io::Errno;
-                use rustix::net::SendFlags;
-                let flags = SendFlags::DONTWAIT;
-                #[cfg(not(target_vendor = "apple"))]
-                let flags = flags | SendFlags::NOSIGNAL;
-                match rustix::net::send(&*file, &chunk[offset..], flags) {
-                    Ok(0) => {
-                        return Err(std::io::Error::new(
-                            ErrorKind::WriteZero,
-                            "failed to write whole buffer",
-                        ));
-                    }
-                    Ok(n) => {
-                        offset = offset.saturating_add(n);
-                    }
-                    Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK || e == Errno::INTR => {
-                        continue;
-                    }
-                    Err(e) => return Err(std::io::Error::from(e)),
-                }
-            }
-            InheritedIoMode::DirectNonblocking => match file.write(&chunk[offset..]) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::WriteZero,
-                        "failed to write whole buffer",
-                    ));
-                }
-                Ok(n) => {
-                    offset = offset.saturating_add(n);
-                }
-                Err(err)
-                    if err.kind() == ErrorKind::Interrupted
-                        || err.kind() == ErrorKind::WouldBlock =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            },
-        }
-
         #[cfg(not(unix))]
-        match file.write(&chunk[offset..]) {
+        let result = file.write(&chunk[offset..]);
+        match result {
             Ok(0) => {
                 return Err(std::io::Error::new(
                     ErrorKind::WriteZero,
@@ -876,6 +871,7 @@ fn write_chunk_cancellable(
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                #[cfg(not(unix))]
                 if !wait_writable_or_cancelled(file, writer) {
                     return Ok(false);
                 }
@@ -926,7 +922,7 @@ fn run_async_fd_writer(
             #[cfg(unix)]
             cancel_rx.as_ref(),
             #[cfg(unix)]
-            mode,
+            &mode,
             &writer,
         ) {
             Ok(false) => {
@@ -2230,7 +2226,7 @@ impl CorePortHost {
         ));
         let drv_handle = Arc::clone(&drv);
 
-        let mut child = cmd.spawn().map_err(CorePortErr::Io)?;
+        let mut child = spawn_command_cloexec(&mut cmd).map_err(CorePortErr::Io)?;
         let os_pid = child.id();
 
         let stdin_file = if let Some(f) = custom_stdin {
@@ -2813,6 +2809,45 @@ fn make_cancel_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     pipe_with_cloexec(true).map_err(std::io::Error::from)
 }
 
+// On hosts without pipe2, exclude cooperating child spawns until both ends
+// of a new pipe are close-on-exec.
+#[cfg(all(
+    unix,
+    any(
+        target_vendor = "apple",
+        target_os = "aix",
+        target_os = "espidf",
+        target_os = "haiku",
+        target_os = "horizon",
+        target_os = "nto"
+    )
+))]
+static PIPE_SPAWN_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Spawn a child while excluding pipe creation that sets close-on-exec in
+/// a separate syscall. The lock is released before returning the child.
+///
+/// # Errors
+///
+/// Returns any error from [`Command::spawn`].
+pub fn spawn_command_cloexec(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "aix",
+            target_os = "espidf",
+            target_os = "haiku",
+            target_os = "horizon",
+            target_os = "nto"
+        )
+    ))]
+    let _guard = PIPE_SPAWN_LOCK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cmd.spawn()
+}
+
 #[cfg(unix)]
 fn pipe_with_cloexec(nonblocking: bool) -> rustix::io::Result<(OwnedFd, OwnedFd)> {
     #[cfg(not(any(
@@ -2842,10 +2877,15 @@ fn pipe_with_cloexec(nonblocking: bool) -> rustix::io::Result<(OwnedFd, OwnedFd)
         use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
         use rustix::io::{FdFlags, fcntl_setfd};
 
+        let guard = PIPE_SPAWN_LOCK
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (rx, tx) = rustix::pipe::pipe()?;
-        for fd in [&rx, &tx] {
-            fcntl_setfd(fd, FdFlags::CLOEXEC)?;
-            if nonblocking {
+        fcntl_setfd(&rx, FdFlags::CLOEXEC)?;
+        fcntl_setfd(&tx, FdFlags::CLOEXEC)?;
+        drop(guard);
+        if nonblocking {
+            for fd in [&rx, &tx] {
                 fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
             }
         }
@@ -3031,8 +3071,7 @@ fn is_broken_anonymous_pipe(file: &std::fs::File) -> bool {
 }
 
 /// Admits an inherited `{fd, ...}` descriptor once at `open_port` time,
-/// selecting a genuinely nonblocking I/O mode without mutating `O_NONBLOCK` on
-/// the host's open file description.
+/// selecting an I/O mode without mutating the host's open file description.
 ///
 /// Returns `EBADF` on wrong-direction access and `EINVAL` for unsupported
 /// blocking streams (such as a blocking `/dev/ptmx` master descriptor).
@@ -3049,11 +3088,12 @@ fn admit_inherited_fd(
     let st = fstat(&file).map_err(std::io::Error::from)?;
     let kind = FileType::from_raw_mode(st.st_mode);
     if kind == FileType::Socket {
-        #[cfg(target_vendor = "apple")]
-        if write {
-            rustix::net::sockopt::set_socket_nosigpipe(&file, true)?;
-        }
         return Ok((file, InheritedIoMode::SocketDontWait));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if kind == FileType::Fifo {
+        let lock = blocking_pipe_lock(&st, write);
+        return Ok((file, InheritedIoMode::PollGatedBlocking(lock)));
     }
     if kind == FileType::RegularFile || orig_flags.contains(OFlags::NONBLOCK) {
         return Ok((file, InheritedIoMode::DirectNonblocking));
@@ -3072,14 +3112,65 @@ fn admit_inherited_fd(
     Err(std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn blocking_pipe_lock(stat: &rustix::fs::Stat, write: bool) -> Arc<Mutex<()>> {
+    type PipeLocks = HashMap<(u64, u64, bool), Weak<Mutex<()>>>;
+    static LOCKS: OnceLock<Mutex<PipeLocks>> = OnceLock::new();
+    #[allow(clippy::unnecessary_cast)]
+    let key = (stat.st_dev as u64, stat.st_ino as u64, write);
+    let mut locks = lock_poisoned(LOCKS.get_or_init(Mutex::default));
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn poll_pipe(
+    file: &std::fs::File,
+    interest: rustix::event::PollFlags,
+) -> std::io::Result<rustix::event::PollFlags> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let mut fds = [PollFd::new(file, interest)];
+    poll(
+        &mut fds,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    )?;
+    let ready = fds[0].revents();
+    if ready.contains(PollFlags::NVAL) {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    Ok(ready)
+}
+
 #[cfg(unix)]
-fn read_nonblocking_with_mode(
+fn read_with_mode(
     file: &mut std::fs::File,
-    mode: InheritedIoMode,
+    mode: &InheritedIoMode,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
     match mode {
         InheritedIoMode::DirectNonblocking => file.read(buf),
+        #[cfg(any(not(target_os = "linux"), test))]
+        InheritedIoMode::PollGatedBlocking(lock) => {
+            use rustix::event::PollFlags;
+
+            let _guard = lock_poisoned(lock);
+            if poll_pipe(file, PollFlags::IN)?
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            {
+                file.read(buf)
+            } else {
+                Err(ErrorKind::WouldBlock.into())
+            }
+        }
         InheritedIoMode::SocketDontWait => {
             use rustix::io::Errno;
             match rustix::net::recv(&*file, &mut *buf, rustix::net::RecvFlags::DONTWAIT) {
@@ -3474,7 +3565,7 @@ fn run_os_port_reader_loop(
                 break;
             }
             #[cfg(unix)]
-            let read_res = read_nonblocking_with_mode(&mut stdout, reader_mode, &mut buf);
+            let read_res = read_with_mode(&mut stdout, &reader_mode, &mut buf);
             #[cfg(not(unix))]
             let read_res = stdout.read(&mut buf);
             match read_res {
@@ -4487,7 +4578,9 @@ mod tests {
     fn closing_inherited_input_fd_port_cancels_blocked_reader_and_releases_fd() {
         let (host, owner_pid, _dir) = test_host(8);
         let (read_fd, write_fd) = pipe_cloexec().expect("pipe");
-        let reader = std::fs::File::from(read_fd);
+        let reader = std::fs::File::from(read_fd.try_clone().expect("dup read fd"));
+        let flags_before = rustix::fs::fcntl_getfl(&read_fd).expect("getfl");
+        assert!(!flags_before.contains(rustix::fs::OFlags::NONBLOCK));
         let opts = CorePortOpenOpts {
             read: true,
             write: false,
@@ -4504,6 +4597,11 @@ mod tests {
                 &opts,
             )
             .expect("open fd port with blocking pipe reader");
+        assert_eq!(
+            rustix::fs::fcntl_getfl(&read_fd).expect("getfl"),
+            flags_before
+        );
+        drop(read_fd);
 
         // Give the reader thread a moment to park inside poll(2).
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -4512,22 +4610,135 @@ mod tests {
         host.port_close(port, owner_pid, &mut Vec::new())
             .expect("close fd port");
 
-        // Once the reader exits and drops its read end, polling `write_fd`
-        // without writing any bytes reports `PollFlags::ERR`.
+        // After the reader drops its end, the writer sees ERR on Linux or HUP
+        // on Darwin. Darwin needs OUT registered to observe the hangup.
         let timeout = rustix::event::Timespec {
             tv_sec: 0,
             tv_nsec: 500_000_000,
         };
-        let mut fds = [rustix::event::PollFd::new(
-            &write_fd,
-            rustix::event::PollFlags::empty(),
-        )];
-        let ready = rustix::event::poll(&mut fds, Some(&timeout)).expect("poll write_fd");
+        use rustix::event::{PollFd, PollFlags, poll};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut fds = [PollFd::new(&write_fd, PollFlags::OUT)];
+        while std::time::Instant::now() < deadline {
+            poll(&mut fds, Some(&timeout)).expect("poll write_fd");
+            if fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(
-            ready > 0 && fds[0].revents().contains(rustix::event::PollFlags::ERR),
-            "closing inherited input fd port must cancel blocked reader and drop read fd (ready={ready}, revents={:?})",
+            fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP),
+            "closing inherited input fd port must cancel blocked reader and drop read fd (revents={:?})",
             fds[0].revents()
         );
+    }
+
+    #[cfg(unix)]
+    fn blocking_pipe_mode(file: &std::fs::File, write: bool) -> InheritedIoMode {
+        // Linux normally reopens the pipe. Exercise the poll-gated mode there too.
+        #[cfg(target_os = "linux")]
+        let mode = InheritedIoMode::PollGatedBlocking(blocking_pipe_lock(
+            &rustix::fs::fstat(file).unwrap(),
+            write,
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let (_, mode) = admit_inherited_fd(file.try_clone().unwrap(), write).unwrap();
+        assert!(matches!(mode, InheritedIoMode::PollGatedBlocking(_)));
+        mode
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_competing_blocking_pipe_readers_cancels_both() {
+        use std::sync::{Barrier, mpsc};
+        use std::time::Duration;
+
+        let (donor, writer) = pipe_cloexec().unwrap();
+        let ready = Arc::new(Barrier::new(2));
+        let (read_tx, read_rx) = mpsc::channel();
+        let readers = std::array::from_fn::<_, 2, _>(|_| {
+            let mut reader = std::fs::File::from(donor.try_clone().unwrap());
+            let mode = blocking_pipe_mode(&reader, false);
+            let (cancel_rx, cancel_tx) = make_cancel_pipe().unwrap();
+            let ready = Arc::clone(&ready);
+            let read_tx = read_tx.clone();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let cancelled = AtomicBool::new(false);
+                assert!(wait_readable_or_cancelled(&reader, &cancel_rx, &cancelled));
+                // Both readers observed the same byte before either can read it.
+                ready.wait();
+                let result = read_with_mode(&mut reader, &mode, &mut [0]);
+                read_tx.send(result.map_err(|e| e.kind())).unwrap();
+                assert!(!wait_readable_or_cancelled(&reader, &cancel_rx, &cancelled));
+                done_tx.send(()).unwrap();
+            });
+            (cancel_tx, done_rx, worker)
+        });
+
+        rustix::io::write(&writer, b"x").unwrap();
+        let timeout = Duration::from_secs(2);
+        let results = std::array::from_fn::<_, 2, _>(|_| read_rx.recv_timeout(timeout).unwrap());
+        assert!(results.contains(&Ok(1)));
+        assert!(results.contains(&Err(ErrorKind::WouldBlock)));
+        for (cancel, done, worker) in readers {
+            drop(cancel);
+            done.recv_timeout(timeout).expect("reader cancelled");
+            worker.join().unwrap();
+        }
+        assert!(
+            !rustix::fs::fcntl_getfl(&donor)
+                .unwrap()
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_competing_blocking_pipe_writers_cancels_both() {
+        use rustix::event::PollFlags;
+        use rustix::fs::{OFlags, fcntl_getfl};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (_reader, donor) = pipe_cloexec().unwrap();
+        let writers = std::array::from_fn::<_, 2, _>(|_| {
+            let mut file = std::fs::File::from(donor.try_clone().unwrap());
+            let mode = blocking_pipe_mode(&file, true);
+            let (cancel_rx, cancel_tx) = make_cancel_pipe().unwrap();
+            let writer = Arc::new(AsyncFdWriter::new(Some(cancel_tx)));
+            let worker_writer = Arc::clone(&writer);
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let chunk = vec![b'x'; 2 * 1024 * 1024];
+                let result = write_chunk_cancellable(
+                    &mut file,
+                    &chunk,
+                    Some(&cancel_rx),
+                    &mode,
+                    &worker_writer,
+                );
+                tx.send(result).unwrap();
+            });
+            (writer, rx, worker)
+        });
+
+        let probe = std::fs::File::from(donor.try_clone().unwrap());
+        let timeout = Duration::from_secs(2);
+        let deadline = Instant::now() + timeout;
+        while poll_pipe(&probe, PollFlags::OUT)
+            .unwrap()
+            .contains(PollFlags::OUT)
+        {
+            assert!(Instant::now() < deadline, "writers did not fill pipe");
+            std::thread::yield_now();
+        }
+        for (writer, rx, worker) in writers {
+            writer.close();
+            assert!(!rx.recv_timeout(timeout).expect("writer cancelled").unwrap());
+            worker.join().unwrap();
+        }
+        assert!(!fcntl_getfl(&donor).unwrap().contains(OFlags::NONBLOCK));
     }
 
     #[cfg(unix)]
@@ -4659,11 +4870,11 @@ mod tests {
 
         let (mut admitted_read, mode) =
             admit_inherited_fd(std::fs::File::from(read_fd), false).expect("admit pipe reader");
-        assert_eq!(mode, InheritedIoMode::DirectNonblocking);
+        assert!(matches!(mode, InheritedIoMode::DirectNonblocking));
         let (tx, rx) = std::sync::mpsc::channel();
         let probe_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 16];
-            let res = read_nonblocking_with_mode(&mut admitted_read, mode, &mut buf);
+            let res = read_with_mode(&mut admitted_read, &mode, &mut buf);
             let _ = tx.send(res.map_err(|e| e.kind()));
         });
         let outcome = rx.recv_timeout(std::time::Duration::from_millis(250));
@@ -4707,7 +4918,7 @@ mod tests {
                 .expect("admit competing reader");
             let mut b = [0u8; 1];
             while !stop_stealer_bg.load(Ordering::Acquire) {
-                match read_nonblocking_with_mode(&mut f, stealer_mode, &mut b) {
+                match read_with_mode(&mut f, &stealer_mode, &mut b) {
                     Ok(0) => break,
                     Ok(_) => continue,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -5000,14 +5211,12 @@ mod tests {
         let (mut sock_file, sock_mode) =
             admit_inherited_fd(std::fs::File::from(OwnedFd::from(sock_a)), false)
                 .expect("admit unix socket");
-        assert_eq!(sock_mode, InheritedIoMode::SocketDontWait);
+        assert!(matches!(sock_mode, InheritedIoMode::SocketDontWait));
         let (tx, rx) = std::sync::mpsc::channel();
         let sock_probe = std::thread::spawn(move || {
             let mut buf = [0u8; 16];
-            let _ = tx.send(
-                read_nonblocking_with_mode(&mut sock_file, sock_mode, &mut buf)
-                    .map_err(|e| e.kind()),
-            );
+            let _ =
+                tx.send(read_with_mode(&mut sock_file, &sock_mode, &mut buf).map_err(|e| e.kind()));
         });
         let sock_res = rx
             .recv_timeout(std::time::Duration::from_millis(250))
@@ -5015,6 +5224,25 @@ mod tests {
         assert_eq!(sock_res, Err(ErrorKind::WouldBlock));
         sock_probe.join().expect("sock probe joined");
         drop(sock_b);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn inherited_socket_writer_leaves_donor_nosigpipe_unchanged() {
+        use rustix::net::sockopt::{set_socket_nosigpipe, socket_nosigpipe};
+
+        let (donor, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        set_socket_nosigpipe(&donor, false).expect("clear SO_NOSIGPIPE on donor");
+        let file = std::fs::File::from(OwnedFd::from(donor.try_clone().expect("dup socket")));
+        let (mut file, mode) = admit_inherited_fd(file, true).expect("admit socket writer");
+        assert!(matches!(mode, InheritedIoMode::SocketDontWait));
+        assert!(!socket_nosigpipe(&donor).expect("donor SO_NOSIGPIPE"));
+
+        drop(peer);
+        let err = write_chunk_cancellable(&mut file, b"x", None, &mode, &AsyncFdWriter::new(None))
+            .expect_err("closed peer");
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert!(!socket_nosigpipe(&donor).expect("donor SO_NOSIGPIPE"));
     }
 
     #[cfg(target_os = "linux")]
@@ -5077,13 +5305,12 @@ mod tests {
         let (mut direct_slave, direct_mode) =
             admit_inherited_fd(slave_file.try_clone().expect("clone slave"), false)
                 .expect("admit pty slave");
-        assert_eq!(direct_mode, InheritedIoMode::DirectNonblocking);
+        assert!(matches!(direct_mode, InheritedIoMode::DirectNonblocking));
         let (ptx, prx) = std::sync::mpsc::channel();
         let pty_probe = std::thread::spawn(move || {
             let mut buf = [0u8; 16];
             let _ = ptx.send(
-                read_nonblocking_with_mode(&mut direct_slave, direct_mode, &mut buf)
-                    .map_err(|e| e.kind()),
+                read_with_mode(&mut direct_slave, &direct_mode, &mut buf).map_err(|e| e.kind()),
             );
         });
         let pty_outcome = prx.recv_timeout(std::time::Duration::from_millis(250));

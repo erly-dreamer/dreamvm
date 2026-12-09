@@ -58,6 +58,17 @@ pub(super) fn trap_daemon_operator_signals(
 ) -> Vec<dreamvm_resources::os_signal::SignalTrap> {
     use dreamvm_resources::os_signal::{Disposition, OsSignal};
 
+    // The daemon inherits stderr from its launcher. Save the original name
+    // before logrotate can rename the file behind fd 2.
+    #[cfg(unix)]
+    let stderr_log_path = match stderr_log_path() {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!("cannot capture the stderr log path for SIGHUP: {error}");
+            None
+        }
+    };
+
     let traps = [
         (OsSignal::Usr1, "SIGUSR1", owner.trap(OsSignal::Usr1, move |_, disposition| {
             if disposition == Disposition::Default {
@@ -84,9 +95,10 @@ pub(super) fn trap_daemon_operator_signals(
         (
             OsSignal::Hup,
             "SIGHUP",
-            owner.trap(OsSignal::Hup, |_, disposition| {
+            owner.trap(OsSignal::Hup, move |_, disposition| {
                 if disposition == Disposition::Default {
-                    reopen_log_on_sighup();
+                    #[cfg(unix)]
+                    reopen_log_on_sighup(stderr_log_path.as_deref());
                 }
             }),
         ),
@@ -104,78 +116,70 @@ pub(super) fn trap_daemon_operator_signals(
         .collect()
 }
 
-fn reopen_log_on_sighup() {
-    #[cfg(unix)]
-    match reopen_stderr_log_fd() {
-        Ok(true) => tracing::info!(
-            "SIGHUP received -- stderr fd reopened on new log file (rename-and-create logrotate)"
-        ),
-        Ok(false) => {
-            let flushed = {
-                use std::io::Write as _;
-                std::io::stderr().flush().is_ok()
-            };
-            tracing::info!(
-                "SIGHUP received -- stderr {}; fd reopen skipped \
-                 (fd 2 has no supported log path)",
-                if flushed {
-                    "flushed"
-                } else {
-                    "flush incomplete"
-                }
-            );
-        }
+#[cfg(unix)]
+fn reopen_log_on_sighup(path: Option<&Path>) {
+    use std::io::Write as _;
+
+    let flushed = std::io::stderr().flush().is_ok();
+    let Some(path) = path else {
+        tracing::info!(
+            "SIGHUP received: stderr {}; fd reopen skipped (no supported log path at startup)",
+            if flushed {
+                "flushed"
+            } else {
+                "flush incomplete"
+            }
+        );
+        return;
+    };
+    match reopen_stderr_log_fd(path) {
+        Ok(()) => tracing::info!("SIGHUP received: stderr reopened at {}", path.display()),
         Err(e) => {
-            tracing::warn!("SIGHUP received -- stderr fd reopen failed: {e}; continuing on old fd")
+            tracing::warn!("SIGHUP received: stderr reopen failed: {e}; continuing on old fd")
         }
     }
 }
 
-/// Reopen stderr (fd 2) on the same path it currently points to.
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
-    use rustix::fs::{Mode, OFlags, open};
-    use rustix::stdio::dup2_stderr;
-    use std::io::Write as _;
+fn stderr_log_path() -> std::io::Result<Option<PathBuf>> {
+    use rustix::fs::{FileType, fstat};
+    use rustix::stdio::stderr;
 
+    let fd = stderr();
+    if FileType::from_raw_mode(fstat(fd)?.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
     #[cfg(target_os = "linux")]
-    let log_path = {
-        let path = std::fs::read_link("/proc/self/fd/2")?;
-        // Pipes, sockets, and anonymous inodes resolve to non-absolute strings.
-        if !path.is_absolute() {
-            return Ok(false);
-        }
-        path
-    };
+    let path = std::fs::read_link("/proc/self/fd/2")?;
+
     #[cfg(target_vendor = "apple")]
-    let log_path = {
+    let path = {
         use std::os::unix::ffi::OsStrExt as _;
 
-        use rustix::fs::{FileType, fstat, getpath};
-        use rustix::stdio::stderr;
-
-        let fd = stderr();
-        if FileType::from_raw_mode(fstat(fd)?.st_mode) != FileType::RegularFile {
-            return Ok(false);
-        }
-        let path = getpath(fd)?;
-        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()))
+        let path = rustix::fs::getpath(fd)?;
+        PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()))
     };
 
-    let _ = std::io::stderr().flush();
-    let new_fd = open(
-        log_path.as_os_str(),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND,
-        Mode::from_raw_mode(0o644),
-    )?;
-
-    dup2_stderr(new_fd).map_err(std::io::Error::from)?;
-    Ok(true)
+    Ok(path.is_absolute().then_some(path))
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
-pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
-    Ok(false)
+fn stderr_log_path() -> std::io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// Reopen stderr at the original log path saved when the trap was installed.
+#[cfg(unix)]
+fn reopen_stderr_log_fd(path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let new_fd = open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
+
+    rustix::stdio::dup2_stderr(new_fd).map_err(std::io::Error::from)
 }
 
 /// How a launcher's VM routes a handled SIGTERM, during its boot and after.
@@ -933,6 +937,54 @@ mod tests {
         LimitedDump, calling_thread_label, crashdump_created, deadline_in, parse_crash_dump_bytes,
     };
     use std::io::Write as _;
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn stderr_reopens_original_log_after_rename() {
+        use std::{fs, io, process::Command};
+
+        const CHILD: &str = "DREAMVM_TEST_ROTATE_STDERR";
+        const LOG: &str = "vm.log";
+        const ROTATED: &str = "vm.log.1";
+
+        // Run fd 2 redirection in a child so it cannot affect other tests.
+        if std::env::var_os(CHILD).is_some() {
+            let path = super::stderr_log_path().unwrap().unwrap();
+            assert_eq!(path, fs::canonicalize(LOG).unwrap());
+            writeln!(io::stderr(), "before rotation").unwrap();
+            fs::rename(LOG, ROTATED).unwrap();
+            fs::File::create(LOG).unwrap();
+            super::reopen_stderr_log_fd(&path).unwrap();
+            writeln!(io::stderr(), "after rotation").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = fs::File::create(dir.path().join(LOG)).unwrap();
+        let (_, test_name) = concat!(module_path!(), "::stderr_reopens_original_log_after_rename")
+            .split_once("::")
+            .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD, "1")
+            .current_dir(dir.path())
+            .stderr(log)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(ROTATED)).unwrap(),
+            "before rotation\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(LOG)).unwrap(),
+            "after rotation\n"
+        );
+    }
 
     /// OTP's `crash_dump_limited_write` keeps a dump that fits its limit whole and cuts a
     /// longer one at the limit, then appends its `=abort:` line and stops the writer.

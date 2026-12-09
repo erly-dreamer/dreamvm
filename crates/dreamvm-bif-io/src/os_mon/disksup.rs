@@ -1,22 +1,15 @@
-//! Local-filesystem disk usage via `/proc/mounts` and `statvfs(2)`.
+//! Local-filesystem disk usage on Linux and Darwin.
 //!
 //! OTP's `disksup` shells out to `df` and parses the columnar output.
-//! DREAM ships no `df` and spawns no port; instead it enumerates
-//! `/proc/mounts` and `statvfs(2)`-es each local mount directly, the
-//! native equivalent of `df -l -x squashfs` (local mounts, `squashfs`
-//! skipped).
+//! On Linux, DREAM reads `/proc/mounts` and calls `statvfs(2)` on each
+//! eligible local mount, equivalent to `df -lk -x squashfs`. On Darwin,
+//! DREAM reads `/bin/df` for the same UFS, HFS, and APFS mount types as OTP.
+//! An explicit path uses the same usage provider as enumeration.
 //!
 //! Sizes are in KiB (1024-byte blocks), matching `df -k`; contrast
-//! `memsup`, which reports bytes. `Capacity` is the integer percent
-//! used, computed with the same formula GNU coreutils `df` uses so the
-//! value matches `df`'s: `ceil(100 * used / (used + available))` where
-//! `used = blocks - bfree` and `available = bavail` (the
-//! available-to-unprivileged count). This is not `used / total`; `df`
-//! excludes root-reserved blocks from the denominator.
-//!
-//! `statvfs` is a single fast syscall through the workspace `rustix`
-//! crate (safe, no `unsafe`). Network filesystems are skipped, as `df -l`
-//! skips them, so a hung remote mount cannot stall the enumeration.
+//! `memsup`, which reports bytes. For `statvfs` rows, capacity is the
+//! integer percentage rounded up from `100 * used / (used + available)`.
+//! Reserved blocks are excluded from the available count.
 
 use std::io;
 use std::path::Path;
@@ -154,13 +147,12 @@ fn unescape_mount(raw: &[u8]) -> Vec<u8> {
 pub struct DiskUsage {
     /// Mount point (`Id`).
     pub id: String,
-    /// Total size in KiB (`ceil(f_blocks * f_frsize / 1024)`).
+    /// Total size in KiB.
     pub total_kib: u128,
-    /// Available-to-unprivileged size in KiB
-    /// (`ceil(f_bavail * f_frsize / 1024)`). Negative when the filesystem
-    /// reports a reserve overrun, as GNU `df` prints it.
+    /// Available-to-unprivileged size in KiB. May be negative if reserved
+    /// blocks exceed free blocks.
     pub available_kib: i128,
-    /// Integer percent used, computed like GNU `df`.
+    /// Integer percent used.
     pub capacity: u64,
 }
 
@@ -235,8 +227,7 @@ pub fn usage_from_statvfs(
 ///
 /// Returns the `io::Error` produced by `rustix::fs::statvfs` when the
 /// `statvfs(2)` call on `path` fails (e.g. the path does not exist or is
-/// not accessible). On a non-Linux target this always returns
-/// `io::ErrorKind::Unsupported`.
+/// not accessible).
 #[cfg(target_os = "linux")]
 pub fn statvfs_usage(path: &Path) -> io::Result<DiskUsage> {
     let st = rustix::fs::statvfs(path).map_err(io::Error::from)?;
@@ -256,54 +247,187 @@ fn stat_mount(path: &Path) -> io::Result<(u64, DiskUsage)> {
     Ok((dev, statvfs_usage(path)?))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn stat_mount(_path: &Path) -> io::Result<(u64, DiskUsage)> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
-/// Filesystem usage on targets without the Linux disksup implementation.
+/// Filesystem usage on targets without a disksup implementation.
 ///
 /// # Errors
 ///
 /// Returns `Unsupported` on this target.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 pub fn statvfs_usage(_path: &Path) -> io::Result<DiskUsage> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "disksup statvfs is Linux-only",
+        "disksup statvfs requires Linux or Darwin",
     ))
 }
 
-/// Read `/proc/mounts`, statvfs each local mount, and return the usage rows for
-/// every mount whose `statvfs` succeeds and reports a non-zero total. This is
-/// the native equivalent of `df -lk -x squashfs` that disksup parses.
+/// Filesystem usage and mount point for a path, as reported by Darwin `df`.
 ///
-/// On a non-Linux host or a `/proc/mounts` read failure, returns an empty vec
-/// so the BIF can emit OTP's `dummy_reply` shape.
+/// # Errors
+///
+/// Returns an I/O error if `df` fails or returns no matching mount.
+#[cfg(target_vendor = "apple")]
+pub fn statvfs_usage(path: &Path) -> io::Result<DiskUsage> {
+    disk_info_for_path_cancellable(path, &CancelToken::never())
+}
+
+/// Filesystem usage and mount point for a path, with cancellable child I/O.
+///
+/// # Errors
+///
+/// Returns an I/O error if `df` fails, returns no matching mount, or is cancelled.
+#[cfg(target_vendor = "apple")]
+pub fn disk_info_for_path_cancellable(path: &Path, cancel: &CancelToken) -> io::Result<DiskUsage> {
+    darwin_df(Some(path), cancel)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+#[cfg(target_vendor = "apple")]
+fn darwin_df(path: Option<&Path>, cancel: &CancelToken) -> io::Result<Vec<DiskUsage>> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let check_cancel = || {
+        if cancel.is_cancelled() {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    // OTP selects these types for both enumeration and an explicit path.
+    // The POSIX columns retain the usage figures that df computes for APFS.
+    let mut cmd = Command::new("/bin/df");
+    cmd.args(["-kP", "-T", "ufs,hfs,apfs"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(path) = path.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.arg("--").arg(path);
+    }
+    #[cfg(feature = "ports")]
+    let mut child = crate::port::spawn_command_cloexec(&mut cmd)?;
+    #[cfg(not(feature = "ports"))]
+    let mut child = cmd.spawn()?;
+    let result = (|| {
+        let mut stdout = child.stdout.take().expect("piped df stdout");
+        let period = Duration::from_millis(20);
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        };
+        let mut output = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            check_cancel()?;
+            let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(e) => return Err(e.into()),
+            }
+            check_cancel()?;
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        loop {
+            check_cancel()?;
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(io::Error::other("df failed"));
+                }
+                return Ok(parse_darwin_df(cancel, &output));
+            }
+            std::thread::sleep(period);
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+/// Return usage rows for eligible local mounts with non-zero totals.
+///
+/// An unsupported host or a failed mount listing returns an empty vector
+/// so the BIF can emit OTP's fallback reply.
 pub fn enumerate_local_disks() -> Vec<DiskUsage> {
     enumerate_local_disks_cancellable(&CancelToken::never())
 }
 
 /// Read and stat local mounts with cooperative cancellation between syscalls.
 ///
-/// The `/proc/mounts` read and each `statvfs` call are individually bounded
-/// kernel operations. Callers offload this function and cancellation limits
-/// abandoned work to the current syscall rather than the remaining mount set.
+/// Cancellation is checked between Linux mounts and while Darwin runs `df`.
 ///
 /// A cancelled scan returns the rows completed before cancellation, in the same
 /// shape as a finished scan; callers that cancel discard the result.
 #[doc(hidden)]
 pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage> {
-    if !cfg!(target_os = "linux") {
-        return Vec::new();
-    }
     if cancel.is_cancelled() {
         return Vec::new();
     }
-    let Ok(contents) = std::fs::read("/proc/mounts") else {
-        return Vec::new();
-    };
-    enumerate_mounts_with(cancel, &contents, stat_mount)
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(contents) = std::fs::read("/proc/mounts") else {
+            return Vec::new();
+        };
+        enumerate_mounts_with(cancel, &contents, stat_mount)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        darwin_df(None, cancel).unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    Vec::new()
+}
+
+/// Parse POSIX `df -kP` rows. The last column is the entire mount path.
+#[cfg(any(target_vendor = "apple", test))]
+fn parse_darwin_df(cancel: &CancelToken, contents: &[u8]) -> Vec<DiskUsage> {
+    contents
+        .split(|byte| *byte == b'\n')
+        .skip(1)
+        .take_while(|_| !cancel.is_cancelled())
+        .filter_map(|mut row| {
+            let [device, total, used, available, capacity] = std::array::from_fn(|_| {
+                row = row.trim_ascii_start();
+                let end = row
+                    .iter()
+                    .position(u8::is_ascii_whitespace)
+                    .unwrap_or(row.len());
+                let (field, rest) = row.split_at(end);
+                row = rest;
+                field
+            });
+            let mount = row.trim_ascii_start();
+            if device == b"devfs" || !mount.starts_with(b"/") {
+                return None;
+            }
+            let total_kib = std::str::from_utf8(total).ok()?.parse().ok()?;
+            if total_kib == 0 {
+                return None;
+            }
+            std::str::from_utf8(used).ok()?.parse::<u128>().ok()?;
+            Some(DiskUsage {
+                id: String::from_utf8_lossy(mount).into_owned(),
+                total_kib,
+                available_kib: std::str::from_utf8(available).ok()?.parse().ok()?,
+                capacity: std::str::from_utf8(capacity.strip_suffix(b"%")?)
+                    .ok()?
+                    .parse()
+                    .ok()?,
+            })
+        })
+        .collect()
 }
 
 /// Stat every parsed mount in the raw `/proc/mounts` bytes and keep one row per
@@ -314,6 +438,7 @@ pub fn enumerate_local_disks_cancellable(cancel: &CancelToken) -> Vec<DiskUsage>
 /// any other; only the row's `id` text is lossy. `stat` answers the mount's
 /// `st_dev` and its usage; rows that report zero blocks are dropped after the
 /// device selection, so a pseudo mount never hides a real one.
+#[cfg(any(target_os = "linux", test))]
 fn enumerate_mounts_with(
     cancel: &CancelToken,
     contents: &[u8],
@@ -366,6 +491,7 @@ fn enumerate_mounts_with(
 
 /// A mount point's path from the bytes the kernel wrote. Only Unix paths hold
 /// arbitrary bytes.
+#[cfg(any(target_os = "linux", test))]
 fn mount_path(bytes: &[u8]) -> std::path::PathBuf {
     #[cfg(unix)]
     {
@@ -381,6 +507,7 @@ fn mount_path(bytes: &[u8]) -> std::path::PathBuf {
 /// GNU `df`'s choice between two mounts of one device: a real device name
 /// (contains `/`) beats a pseudo name such as `tmpfs`, then the mount nearer
 /// the root (shorter path) wins, and the earlier mount wins a tie.
+#[cfg(any(target_os = "linux", test))]
 fn prefers_new_mount(old: &Mount, new: &Mount) -> bool {
     let (old_real, new_real) = (old.device.contains('/'), new.device.contains('/'));
     if new_real != old_real {
@@ -393,6 +520,46 @@ fn prefers_new_mount(old: &Mount, new: &Mount) -> bool {
 mod tests {
     use super::*;
     use dreamvm_resources::cancel::CancelOnDrop;
+
+    #[test]
+    fn darwin_df_preserves_mount_paths_and_skips_invalid_rows() {
+        let contents = b"\
+Filesystem 1024-blocks Used Available Capacity Mounted on
+
+/dev/disk1 100 39 61 39% /
+devfs 200 200 0 100% /dev
+malformed
+/dev/disk2 30 10 20 33%
+/dev/disk2 bad 10 20 33% /bad
+/dev/disk2 30 10 20 33 /bad
+/dev/disk2 30 bad 20 33% /bad
+/dev/disk2 30 10 20 33% relative
+/dev/disk3 0 0 0 100% /empty
+/dev/disk4 50 42 -2 105% /Volumes/My Disk
+";
+        assert_eq!(
+            parse_darwin_df(&CancelToken::never(), contents),
+            [
+                DiskUsage {
+                    id: "/".into(),
+                    total_kib: 100,
+                    available_kib: 61,
+                    capacity: 39
+                },
+                DiskUsage {
+                    id: "/Volumes/My Disk".into(),
+                    total_kib: 50,
+                    available_kib: -2,
+                    capacity: 105,
+                },
+            ]
+        );
+        assert!(parse_darwin_df(&CancelToken::never(), b"").is_empty());
+
+        let cancel = CancelToken::new();
+        drop(CancelOnDrop::new(cancel.clone()));
+        assert!(parse_darwin_df(&cancel, contents).is_empty());
+    }
 
     /// `df -l` (gnulib `ME_REMOTE`) drops every device whose name contains a colon, not
     /// only `host:path` with a bare host: GNU `df -l` omits a tmpfs mounted from
@@ -672,11 +839,14 @@ rclone:remote /mnt/rclone fuse.rclone rw 0 0
         assert_eq!(rows, [("/mnt", 2), ("/home", 3)]);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[test]
     fn statvfs_reads_a_real_local_directory() {
         let usage = statvfs_usage(Path::new(".")).expect("the crate directory is stat-able");
+        #[cfg(target_os = "linux")]
         assert_eq!(usage.id, ".");
+        #[cfg(target_vendor = "apple")]
+        assert!(Path::new(&usage.id).is_absolute());
         assert!(usage.total_kib > 0);
     }
 }

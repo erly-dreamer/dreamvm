@@ -87,7 +87,16 @@ averages can differ from OTP's, as described in the
 [implementation differences](otp-implementation-differences.md).
 
 On macOS, `inet:getifaddrs/0` and `net:getifaddrs/0` use the host's interface
-list. The modern `socket:ioctl/*` interface request table is available on Linux.
+list, including link-layer addresses. Classic `inet:ifget/2` can read an
+interface's `hwaddr`. Classic `inet:ifset/2` skips IPv6 address changes on
+macOS and continues processing the remaining options.
+
+`socket:ioctl/2` supports `nread` and `atmark` on macOS and Linux. The modern
+interface requests in `socket:ioctl/2,3,4` are available on Linux.
+
+On macOS, `socket:open(Fd, #{domain => inet, dup => false})` returns
+`{error,enotsup}` if the host cannot identify the socket behind the borrowed
+descriptor. Use the default `dup => true` to let DREAM hold its own descriptor.
 
 ### Network namespace paths
 
@@ -96,6 +105,11 @@ On Linux, a `netns` option makes the runtime open the namespace path. `gen_tcp`,
 that off the scheduler. A path whose `open(2)` blocks, such as a FIFO, holds up
 the calling process and one dirty I/O worker until the open returns. In a
 deterministic simulation (`dreamvm test --sim`) it stalls the simulation.
+
+On platforms without network namespace switching, such as macOS,
+`socket:open/4` and `prim_net:getifaddrs/1` run in the current namespace.
+Both enforce the caller's network permissions when `netns` is present.
+`prim_net:getifaddrs/1` ignores the value on these platforms.
 
 ### Explicit Mix partition executable
 
