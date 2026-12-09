@@ -8,8 +8,9 @@
 #                             consumers, integrity checks) via cargo xtask.
 #   allocation-origin safety  clippy plus the layout/refusal properties for
 #                             the selected allocation provider on the pinned
-#                             toolchain, then Miri provenance, refusal and
-#                             conservation checks on the pinned nightly.
+#                             toolchain. Heavy Miri provenance/conservation
+#                             checks live in .github/workflows/miri.yml
+#                             (manual workflow_dispatch).
 #   core JIT and ordinary CLI clippy and interpreter/JIT differential tests
 #                             for dreamvm-core-jit, then the ordinary CLI
 #                             scalar-binary differential against pinned OTP.
@@ -27,7 +28,7 @@
 # so every cargo invocation -- including ones outside the workspace directory
 # -- resolves that pin. Versions live THERE, not here, so this file cannot
 # drift when a pin bumps. The allocator job, which uses no mise, installs
-# the pin explicitly. The dated nightly is used only for the Miri steps.
+# the pin explicitly. Heavy Miri checks live in .github/workflows/miri.yml.
 #
 # Actions are pinned to full commit SHAs so a moved upstream ref cannot
 # change what a given DREAM revision runs. To update a pin, re-resolve the
@@ -104,10 +105,9 @@ jobs:
   # System, jemalloc or mimalloc behind the alloc-* feature gates
   # (`alloc-jemalloc` is a default CLI feature) and verifies that the
   # installed provider can be observed. This job keeps the selected provider
-  # qualified: clippy and the layout/refusal properties on the pinned
-  # toolchain, then Miri provenance, refusal and conservation checks
-  # (dreamvm-alloc plus dreamvm-core-heap origin accounting) on the pinned
-  # nightly.
+  # qualified on every push with fast clippy and layout/refusal property tests
+  # on the pinned toolchain. Heavy Miri provenance, refusal, and conservation
+  # checks live in .github/workflows/miri.yml for manual pre-release runs.
   allocation-origin-evidence:
     name: allocation-origin safety (dreamvm-alloc)
     if: github.event_name != 'schedule'
@@ -124,28 +124,11 @@ jobs:
         with:
           toolchain: "1.100.0"
 
-      - name: Install pinned Rust nightly and Miri
-        # dtolnay/rust-toolchain master
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: nightly-2026-11-09
-          components: miri
-
       - name: Check isolated provider, layout properties and refusal
         run: |
           cargo clippy -p dreamvm-alloc --all-targets -- -D warnings
           cargo test -p dreamvm-alloc --lib \
             --test origin_allocator_uninstalled
-        working-directory: ${{ github.workspace }}
-
-      - name: Miri provenance, refusal and final-release conservation
-        env:
-          MIRIFLAGS: -Zmiri-strict-provenance
-        run: |
-          cargo +nightly-2026-11-09 miri test -p dreamvm-alloc --lib \
-            --test origin_allocator_uninstalled
-          cargo +nightly-2026-11-09 miri test -p dreamvm-core-heap --lib \
-            --test origin_accounting --test oom_and_drop_containment
         working-directory: ${{ github.workspace }}
 
   # Core Tier-2 Cranelift JIT checks and the ordinary CLI scalar-binary
@@ -237,6 +220,10 @@ jobs:
             exit 1
           fi
           echo "ERLY_OTP_VERSION=$version" >> "$GITHUB_ENV"
+        working-directory: ${{ github.workspace }}
+
+      - name: Seed pinned Hex, rebar3, and fixture cache
+        run: mise exec -- bash scripts/seed-hex-fixtures.sh
         working-directory: ${{ github.workspace }}
 
       # Build the release runtimes and run the gated acceptance suite.

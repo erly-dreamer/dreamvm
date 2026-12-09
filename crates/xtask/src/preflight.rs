@@ -89,7 +89,7 @@ fn release_dependencies_need_seed(
 ) -> Result<bool, String> {
     Ok(find_pinned_rebar3(elixir_root).is_err()
         || find_pinned_hex(elixir_root).is_err()
-        || !hex_registry_cache_path(hex_home).is_file()
+        || !has_hex_registry_cache(hex_home)
         || !missing_hex_packages(root, hex_home)?.is_empty())
 }
 
@@ -410,11 +410,10 @@ fn check_hex_registry_cache(errors: &mut Vec<String>) {
             return;
         }
     };
-    let cache = hex_registry_cache_path(&hex_home);
-    if !cache.is_file() {
+    if !has_hex_registry_cache(&hex_home) {
         errors.push(format!(
-            "the local Hex registry cache is unavailable at {}; run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
-            cache.display()
+            "the local Hex registry cache is unavailable in {} (expected cache.bin or cache.ets); run `mise exec -- bash scripts/seed-hex-fixtures.sh` from the workspace root while online",
+            hex_home.display()
         ));
     }
 }
@@ -437,8 +436,13 @@ fn hex_home() -> Result<PathBuf, String> {
         })
 }
 
-fn hex_registry_cache_path(hex_home: &Path) -> PathBuf {
-    hex_home.join("cache.ets")
+/// Hex 2.3+ stores its registry cache in `cache.bin`; older Hex releases used `cache.ets`.
+const HEX_REGISTRY_CACHE_FILES: &[&str] = &["cache.bin", "cache.ets"];
+
+fn has_hex_registry_cache(hex_home: &Path) -> bool {
+    HEX_REGISTRY_CACHE_FILES
+        .iter()
+        .any(|name| hex_home.join(name).is_file())
 }
 
 fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
@@ -709,9 +713,9 @@ fn command_output(root: &Path, program: &str, args: &[&str]) -> Result<Output, S
 #[cfg(test)]
 mod tests {
     use super::{
-        HexPackage, find_pinned_hex, find_pinned_rebar3, hex_package_path, hex_registry_cache_path,
-        missing_hex_packages, parse_hex_package, read_required_pins,
-        release_dependencies_need_seed, required_hex_packages, verify_utf8_charmap,
+        HexPackage, find_pinned_hex, find_pinned_rebar3, hex_package_path, missing_hex_packages,
+        parse_hex_package, read_required_pins, release_dependencies_need_seed,
+        required_hex_packages, verify_utf8_charmap,
     };
     use std::fs;
 
@@ -970,7 +974,13 @@ mod tests {
         fs::write(package_path, []).unwrap();
         assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
 
-        fs::write(hex_registry_cache_path(&hex_home), []).unwrap();
+        fs::write(hex_home.join("cache.bin"), []).unwrap();
+        assert!(!release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
+
+        fs::remove_file(hex_home.join("cache.bin")).unwrap();
+        assert!(release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
+
+        fs::write(hex_home.join("cache.ets"), []).unwrap();
         assert!(!release_dependencies_need_seed(root.path(), &elixir_root, &hex_home).unwrap());
     }
 }

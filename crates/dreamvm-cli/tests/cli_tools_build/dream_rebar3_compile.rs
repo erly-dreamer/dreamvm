@@ -1013,9 +1013,11 @@ fn dream_runs_rebar3_locked_hex_dependency_like_beam() {
         .expect("copy telemetry tar to hex home");
 
     if let Some(h) = &home {
-        let cache_ets = h.join(".hex/cache.ets");
-        if cache_ets.is_file() {
-            let _ = std::fs::copy(&cache_ets, hex_home.join("cache.ets"));
+        for cache_name in ["cache.bin", "cache.ets"] {
+            let cache_file = h.join(".hex").join(cache_name);
+            if cache_file.is_file() {
+                let _ = std::fs::copy(&cache_file, hex_home.join(cache_name));
+            }
         }
         let packages_idx = h.join(".cache/rebar3/hex/packages.idx");
         if packages_idx.is_file() {

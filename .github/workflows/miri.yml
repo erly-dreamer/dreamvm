@@ -1,0 +1,47 @@
+---
+# Miri provenance, refusal, and final-release conservation checks for the
+# allocation-origin provider (`dreamvm-alloc`) and heap origin accounting
+# (`dreamvm-core-heap`).
+#
+# Manual dispatch only: Miri runs slowly under emulation and is intended for
+# pre-release qualification or changes touching allocator/heap provenance.
+# Actions use full commit pins matching .github/workflows/ci.yml.
+
+name: Miri (allocation-origin safety)
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  miri:
+    name: Miri provenance and conservation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out dreamvm
+        # actions/checkout v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install pinned Rust nightly and Miri
+        # dtolnay/rust-toolchain master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: nightly-2026-11-09
+          components: miri
+
+      - name: Miri provenance, refusal and final-release conservation
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          cargo +nightly-2026-11-09 miri test -p dreamvm-alloc --lib \
+            --test origin_allocator_uninstalled
+          cargo +nightly-2026-11-09 miri test -p dreamvm-core-heap --lib \
+            --test origin_accounting --test oom_and_drop_containment
+        working-directory: ${{ github.workspace }}
